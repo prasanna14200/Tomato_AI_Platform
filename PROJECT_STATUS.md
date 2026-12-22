@@ -1,5 +1,13 @@
 # Stage 1.6 status
 
+## Stage 2.2: provider adapter interface
+
+Implemented source files: `services/gateway/providers/__init__.py`, `base.py`, `errors.py`, `registry.py`, and `tests/unit/test_provider_interface.py`. `DECISIONS.md` and this status file were updated. The interface has async completion and async-iterator streaming contracts, model-specific immutable capability metadata, fixed-message normalized errors, and an instance-owned registry. No Gemini or Groq adapter, provider HTTP request, routing, retry execution, or SSE transport was added.
+
+The latest developer-verified checkpoint **before Stage 2.2** was commit `46d579a`: Ruff format and lint passed, 48 pytest tests passed, and one Starlette TestClient deprecation warning remained. Codex read the current Stage 2.1 schema file for this implementation. The sandbox command runner failed with `helper_unknown_error: setup refresh had errors`, but an approved local execution path allowed verification. Codex ran Ruff format check (**22 files already formatted**), Ruff lint (**all checks passed**), pytest (**77 passed, 1 existing Starlette warning in 4.04 seconds**), and `git diff --check` (**exit 0**, with line-ending conversion notices for Markdown). Git status showed only the Stage 2.2 source, test, and documentation changes. Independent review remains pending. Live provider compatibility remains unverified.
+
+## Previous stage history
+
 ## Stage 2.1: OpenAI-compatible schema subset
 
 Implemented source files: `services/gateway/api/__init__.py`, `services/gateway/api/schemas.py`, and `tests/unit/test_chat_schemas.py`. `DECISIONS.md` and this status file were updated. The schemas cover typed chat requests, non-streaming completions, streaming chunks, function tools, token usage, and errors. No endpoint, authentication, routing, or provider call was added.

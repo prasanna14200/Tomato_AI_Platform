@@ -23,3 +23,11 @@ These are design commitments, not implemented production behavior. Deployment an
 - Schema validation checks shape and basic constraints. Future routing/provider adapters decide whether a selected model can perform requested tools, streaming, or structured output. Unknown model names remain valid at this layer.
 - `JSONSchemaDefinition.schema_` uses the wire alias `schema` to avoid shadowing Pydantic's `schema` attribute. Serialize API payloads with `model_dump(mode="json", by_alias=True)` or `model_dump_json(by_alias=True)` so nested output keeps the OpenAI-compatible field name. Validate incoming payloads using `schema`.
 
+## Stage 2.2 provider adapter decisions
+
+- The ABC separates provider-specific HTTP and response normalization from future routing, policy, and team authorization. Callers use `await adapter.complete(request, model=concrete_model)` or `async for chunk in adapter.stream(request, model=concrete_model)`. The routed model is passed separately; adapters must not mutate the incoming request.
+- Capability declarations are immutable per concrete model and cover text, streaming, function tools, streamed tools, JSON object output, JSON Schema output, token usage reporting, and streaming usage reporting. The adapter helper rejects requested features that are not declared. Declarations require live verification and do not promise usage in every response.
+- Future concrete adapters should receive a reusable injected HTTPX `AsyncClient`; the service that owns it closes it at shutdown. Creating a client for each request would add unnecessary connection overhead. Provider adapters receive provider credentials through their own configuration, never team credentials.
+- Normalized exceptions use fixed safe messages, stable codes, optional HTTP status and retry-after metadata, and retryability classification. Concrete adapters must not attach raw provider responses, request content, headers, or credentials. Retryable describes a failure type; a future policy must separately decide whether a particular request can be replayed.
+- Each `ProviderRegistry` instance owns its own provider dictionary. Registration rejects duplicates and invalid names; lookup does not select a provider or make network requests. Names are lowercase identifiers suitable for later provider discovery and chaos identifiers.
+
