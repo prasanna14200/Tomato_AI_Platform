@@ -186,3 +186,36 @@ async def test_usage_only_after_finish_is_allowed_but_later_choice_is_rejected(a
                 )
             ]
     assert invalid.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_type", [GeminiAdapter, GroqAdapter])
+async def test_outer_generator_close_immediately_closes_retained_inner_stream(
+    adapter_type, monkeypatch
+):
+    # Keep more than one HTTPX read chunk pending after the first SSE event.
+    # Otherwise HTTPX can exhaust and close the mock stream before this test
+    # reaches outer.aclose(), hiding a delegation cleanup gap.
+    stream = TrackedStream([event(chunk()) + b": " + b"x" * 5000 + b"\n\n", b"data: [DONE]\n\n"])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+    ) as client:
+        provider = adapter(adapter_type, client)
+        inner_generators = []
+        original_stream = provider._transport.stream
+
+        def retain_inner(*args, **kwargs):
+            inner = original_stream(*args, **kwargs)
+            inner_generators.append(inner)
+            return inner
+
+        monkeypatch.setattr(provider._transport, "stream", retain_inner)
+        outer = provider.stream(request(), model="configured-model")
+        await anext(outer)
+        assert not stream.closed
+        await outer.aclose()
+        try:
+            assert stream.closed
+            assert not client.is_closed
+        finally:
+            await inner_generators[0].aclose()

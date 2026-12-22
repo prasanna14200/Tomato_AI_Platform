@@ -4,6 +4,7 @@ Model identifiers and capabilities are supplied by configuration, not inferred.
 """
 
 from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing
 from types import MappingProxyType
 
 import httpx
@@ -62,5 +63,6 @@ class GroqAdapter(ProviderAdapter):
     ) -> AsyncIterator[ChatCompletionChunk]:
         effective = request.model_copy(update={"stream": True})
         self.validate_capabilities(effective, model=model)
-        async for chunk in self._transport.stream(effective, model=model):
-            yield chunk
+        async with aclosing(self._transport.stream(effective, model=model)) as chunks:
+            async for chunk in chunks:
+                yield chunk
