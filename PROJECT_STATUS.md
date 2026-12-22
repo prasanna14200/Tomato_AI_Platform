@@ -1,4 +1,12 @@
-# Stage 1.6 status
+# Project status
+
+## Stage 2.3: concrete Gemini provider adapter
+
+Implemented `services/gateway/providers/gemini.py` and `tests/unit/test_gemini_adapter.py`; updated `services/gateway/providers/__init__.py`, `docs/PROVIDER_VERIFICATION.md`, `DECISIONS.md`, and this status file. The adapter uses an injected HTTPX `AsyncClient`, a protected `SecretStr` credential, and explicitly configured model capabilities. It normalizes non-streaming and SSE responses, classifies failures, and closes streaming responses without closing the shared client. No live provider request was made.
+
+Codex inspected the current Stage 2.2 contracts and smoke utility. The sandbox command runner reported `helper_unknown_error: setup refresh had errors`; an approved local execution path worked. Verification: Ruff format check **24 files already formatted**; Ruff lint **all checks passed**; pytest **113 passed, 1 existing Starlette TestClient deprecation warning in 2.81 seconds**; `git diff --check` exited 0 with only line-ending conversion notices. Git status showed only the Stage 2.3 files listed above. These are local mocked-transport results, not live Gemini compatibility evidence.
+
+Outstanding: independent Stage 2.3 review and authorized account-specific verification of model availability, quotas, streaming termination, tool calls, usage, and structured output. No Groq adapter, routing, retries, fallback, or gateway SSE transport was implemented.
 
 ## Stage 2.2: provider adapter interface
 

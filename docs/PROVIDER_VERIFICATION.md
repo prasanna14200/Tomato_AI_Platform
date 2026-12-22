@@ -12,3 +12,9 @@ The utility checks chat, SSE content and finish reason, tool name and JSON argum
 Actual capability matrix: **all six checks for both providers are SKIPPED until explicitly executed with eligible account configuration**. No mock test is evidence of real-provider success. Account quotas, free-tier eligibility, usage format, streaming/tool behavior, structured-output mode, and pricing remain unresolved.
 
 Run `python -m scripts.provider_smoke --provider both --capability all --execute` only after private credentials and chosen models are configured. The utility makes at most six requests per provider, with finite timeouts and no retries. Record dated real outcomes here after review.
+
+## Stage 2.3 Gemini adapter
+
+`GeminiAdapter` now implements the documented OpenAI-compatible chat-completions endpoint with an injected HTTPX `AsyncClient`, a `SecretStr` credential, and explicitly configured capabilities per model. It does not choose a model or assume capabilities for any Gemini model. The URL and bearer authorization form were checked against the current [Google AI Studio OpenAI compatibility documentation](https://aistudio.google.com/docs/openai).
+
+Deterministic HTTPX mock tests cover payloads, response normalization, streaming event parsing and cleanup, error mapping, and safe diagnostics. These tests establish only local adapter behavior. **No live Gemini request has been made.** Actual model eligibility, quota, usage reporting, streamed tool calls, JSON Schema behavior, and the assumption that a complete SSE stream ends with `[DONE]` plus a finish reason require separately authorized verification. The Stage 2.7 gateway SSE response transport is not implemented.

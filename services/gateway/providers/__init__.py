@@ -1,4 +1,4 @@
-"""Provider contracts; concrete integrations are intentionally absent."""
+"""Provider contracts and explicitly configured concrete integrations."""
 
 from .base import ModelCapabilities, ProviderAdapter
 from .errors import (
@@ -12,11 +12,13 @@ from .errors import (
     ProviderServerError,
     ProviderTimeoutError,
 )
+from .gemini import GeminiAdapter
 from .registry import ProviderRegistry
 
 __all__ = [
     "ModelCapabilities",
     "ProviderAdapter",
+    "GeminiAdapter",
     "ProviderAuthenticationError",
     "ProviderCapabilityError",
     "ProviderConnectionError",
