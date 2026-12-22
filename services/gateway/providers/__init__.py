@@ -13,12 +13,14 @@ from .errors import (
     ProviderTimeoutError,
 )
 from .gemini import GeminiAdapter
+from .groq import GroqAdapter
 from .registry import ProviderRegistry
 
 __all__ = [
     "ModelCapabilities",
     "ProviderAdapter",
     "GeminiAdapter",
+    "GroqAdapter",
     "ProviderAuthenticationError",
     "ProviderCapabilityError",
     "ProviderConnectionError",

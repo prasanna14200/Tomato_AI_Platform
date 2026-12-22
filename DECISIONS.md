@@ -40,3 +40,11 @@ These are design commitments, not implemented production behavior. Deployment an
 - Streaming parses SSE data events incrementally, including multiline data and fragmented delivery. It requires a finish reason and `[DONE]` marker before treating the stream as complete. The HTTP response is closed on completion, failure, cancellation, and generator closure. Actual Gemini termination behavior still needs live confirmation.
 - HTTP status, timeout, connection, and malformed-response failures map to fixed-message `ProviderError` subclasses. Valid `Retry-After` values are retained for rate limits. The adapter does not retry or replay streams.
 
+## Stage 2.4 shared transport and Groq decisions
+
+- Gemini and Groq use the same OpenAI-compatible wire subset, so one `ProviderTransport` owns alias-aware request construction, direct HTTPX requests, controlled completion/chunk normalization, safe error classification, `Retry-After` parsing, and incremental SSE parsing. This removes duplicated transport logic without adding another adapter inheritance layer.
+- Each adapter retains its provider name, documented endpoint, protected credential, and explicit model capability map. Declared capabilities are configuration, not proof of live support. The two adapters may receive the same application-owned HTTP client while sending only their own provider credential.
+- The request schema does not expose `n`; streaming therefore supports exactly one choice at index 0. A usage-only chunk may follow the finished choice, but any later choice is a protocol error. Completion requires both a finish reason and `[DONE]`; live termination behavior remains unverified for both providers.
+- The SSE parser counts bytes before appending to an event and rejects events above 64 KiB, including oversized individual lines and unterminated events. The response closes on normal completion, protocol failure, cancellation, and explicit generator closure.
+- HTTPX connect/read/write/pool timeouts are finite per-operation limits. They do not bound the entire completion; Stage 3 owns end-to-end deadline policy. No retries, fallback, provider-specific parameter translations, or routing were added. Groq's documented handling of `temperature=0` is left to the provider; the adapter preserves the explicit request value.
+

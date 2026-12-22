@@ -1,5 +1,13 @@
 # Project status
 
+## Stage 2.4: Groq adapter and shared provider transport
+
+Implemented `services/gateway/providers/transport.py`, `groq.py`, `tests/unit/test_groq_adapter.py`, and `tests/unit/test_provider_transport.py`; refactored `gemini.py` and updated provider exports, `docs/PROVIDER_VERIFICATION.md`, `DECISIONS.md`, and this file. The shared transport owns alias-aware payloads, controlled response normalization, safe errors, `Retry-After`, HTTP lifecycle, and incremental SSE parsing. Gemini and Groq retain separate endpoints, credentials, model IDs, and explicit capability declarations. Streaming supports one choice at index 0, usage-only chunks, finish plus `[DONE]`, and a 64 KiB per-event byte limit. No live provider request was made.
+
+Verification checkpoints through the approved local execution path: original baseline **113 passed, 1 existing Starlette warning in 1.37 seconds**; after Gemini extraction **113 passed, 1 warning in 3.48 seconds**; after Groq and shared transport implementation **155 passed, 1 warning in 1.53 seconds**. Final Ruff format check reported **28 files already formatted**, Ruff lint **all checks passed**, and `git diff --check` exited 0 with only line-ending conversion notices. The default sandbox command runner continued to fail with `helper_unknown_error: setup refresh had errors`; the approved path succeeded. Git status showed only Stage 2.4 files. Independent review remains pending.
+
+Outstanding: account-specific live verification of Gemini and Groq model capabilities, quota, response shapes, and SSE termination. HTTPX operation timeouts do not enforce an end-to-end deadline; Stage 3 owns that policy. No routing, retries, fallback, budgets, circuit breakers, or gateway SSE transport were added.
+
 ## Stage 2.3: concrete Gemini provider adapter
 
 Implemented `services/gateway/providers/gemini.py` and `tests/unit/test_gemini_adapter.py`; updated `services/gateway/providers/__init__.py`, `docs/PROVIDER_VERIFICATION.md`, `DECISIONS.md`, and this status file. The adapter uses an injected HTTPX `AsyncClient`, a protected `SecretStr` credential, and explicitly configured model capabilities. It normalizes non-streaming and SSE responses, classifies failures, and closes streaming responses without closing the shared client. No live provider request was made.
