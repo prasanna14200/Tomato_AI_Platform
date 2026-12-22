@@ -14,4 +14,3 @@ def live() -> dict[str, str]:
 def ready() -> dict[str, str]:
     # Stage 1.6 readiness covers only this process and its route registration.
     return {"status": "ready", "scope": "bootstrap"}
-

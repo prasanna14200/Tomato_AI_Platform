@@ -1,5 +1,17 @@
 # Stage 1.6 status
 
+## Stage 2.1: OpenAI-compatible schema subset
+
+Implemented source files: `services/gateway/api/__init__.py`, `services/gateway/api/schemas.py`, and `tests/unit/test_chat_schemas.py`. `DECISIONS.md` and this status file were updated. The schemas cover typed chat requests, non-streaming completions, streaming chunks, function tools, token usage, and errors. No endpoint, authentication, routing, or provider call was added.
+
+Codex attempted `Get-Location` once for this stage. It failed before execution with `helper_unknown_error: setup refresh had errors`; Ruff, pytest, Git checks, and current-file inspection could not run. The new Stage 2.1 tests and all nine existing tests therefore require a developer rerun before independent review. No live provider capability has been verified.
+
+Developer manual verification after the Stage 2.1 implementation reported **47 pytest tests passed in 1.31 seconds** and Ruff lint passed. Nine files still required Ruff formatting. The existing Starlette TestClient deprecation warning remained. A Pydantic warning identified `JSONSchemaDefinition.schema` as shadowing a parent attribute. Codex subsequently renamed the internal field to `schema_` with the external alias `schema` and added an alias round-trip regression test. The command runner remained blocked, so these results **precede the correction**; the warning resolution, formatting, lint, and full test suite need a fresh run.
+
+Outstanding: run the Stage 2.1 verification commands, review any failures, and obtain independent review. Stage 2.2 has not begun.
+
+## Stage 1.6 history
+
 ## Implemented
 
 Project-local Python package and environment configuration; gateway health routes; bounded explicit provider smoke utility; deterministic tests; CI workflow; architecture documents. Git was initialized and a Python 3.11.9 virtual environment was created.

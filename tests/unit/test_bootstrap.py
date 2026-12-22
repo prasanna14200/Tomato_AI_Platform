@@ -43,4 +43,3 @@ def test_import_does_not_call_provider(monkeypatch):
     monkeypatch.setattr(httpx.Client, "stream", forbidden)
     sys.modules.pop("services.gateway.main", None)
     importlib.import_module("services.gateway.main")
-

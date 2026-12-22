@@ -13,3 +13,13 @@
 
 These are design commitments, not implemented production behavior. Deployment and provider assumptions remain unresolved in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
+## Stage 2.1 wire-schema decisions
+
+- The schema layer supports a focused OpenAI Chat Completions text subset: system/user/assistant/tool messages, function tools and tool choice, token limits, sampling controls, JSON response modes, non-streaming completions, streaming chunks, usage, and an error envelope. It does not claim full OpenAI API compatibility.
+- Unsupported request and response fields are rejected (`extra="forbid"`). Multimodal content, legacy `function_call`, log probabilities, audio, images, and other unspecified options are outside this stage. New fields require deliberate schema and test updates.
+- Message roles have specific allowed fields. Assistant `content: null` is valid only with tool calls. Tool messages require textual content and `tool_call_id`. Tool-call arguments remain strings and may contain incomplete or malformed JSON for later handling.
+- Missing usage is represented by `None`, distinct from an explicitly reported zero count. The schemas never synthesize usage or costs.
+- Streaming deltas allow partial tool names and argument fragments. `[DONE]` is an SSE transport marker, not a chunk model. This stage defines no SSE endpoint or transport.
+- Schema validation checks shape and basic constraints. Future routing/provider adapters decide whether a selected model can perform requested tools, streaming, or structured output. Unknown model names remain valid at this layer.
+- `JSONSchemaDefinition.schema_` uses the wire alias `schema` to avoid shadowing Pydantic's `schema` attribute. Serialize API payloads with `model_dump(mode="json", by_alias=True)` or `model_dump_json(by_alias=True)` so nested output keeps the OpenAI-compatible field name. Validate incoming payloads using `schema`.
+
