@@ -1,0 +1,46 @@
+# Stage 1.6 status
+
+## Implemented
+
+Project-local Python package and environment configuration; gateway health routes; bounded explicit provider smoke utility; deterministic tests; CI workflow; architecture documents. Git was initialized and a Python 3.11.9 virtual environment was created.
+
+## Verified by the developer's manual execution
+
+- The existing virtual environment uses Python 3.11.9, and editable dependency installation completed.
+- `pip check` found no broken requirements.
+- Ruff passed after the developer formatted two files.
+- Pytest reported **9 passed, 1 warning in 0.68 seconds**. The Starlette TestClient deprecation warning is non-blocking technical debt.
+- Git ownership access was resolved for this repository, and the repository file listing was checked.
+- `.env`, `.env.local`, and `.venv` were ignored; `.env.example` was explicitly excluded from ignore rules.
+- Uvicorn started. `/health/live` returned HTTP 200 with `{"status":"live"}`; `/health/ready` returned HTTP 200 with `{"status":"ready","scope":"bootstrap"}`. Swagger documentation and OpenAPI schema returned HTTP 200. A favicon 404 is harmless.
+
+These results were reported by the developer. Exact resolved package versions and command output were not provided to Codex. The readiness response covers the bootstrap process only; it does not attest to PostgreSQL, Redis, or provider connections.
+
+After those manual test results, Codex added an SSE `[DONE]` completion check and one truncated-stream test. The command runner remained blocked, so the reported Ruff and pytest results do **not** cover this final source change. Rerun both checks before independent review.
+
+## Verified by Codex execution
+
+Preflight previously identified Windows, PowerShell, Python 3.11.9, Git, and Docker. The virtual environment previously reported Python 3.11.9. On final review, `Get-Location` failed before execution with `helper_unknown_error: setup refresh had errors`. Codex could not rerun installation, Ruff, pytest, Git checks, or endpoint requests. CI and real-provider checks have not run.
+
+## Pending independent review
+
+Stage 1.6 code, documentation, and security posture. No claim of independent acceptance is made.
+
+## Blocked
+
+Independent Codex reruns and current source inspection are blocked by the command-runner error above. Real provider verification requires eligible accounts, model identifiers, credentials kept outside chat, and explicit approval before sending requests. Cloud service checks require provisioned resources.
+
+## Unverified
+
+- Gemini account eligibility and free-tier model availability; Groq account eligibility and actual quotas.
+- Selected model identifiers; streaming and tool-calling compatibility; token usage reporting; structured-output capabilities.
+- Provider pricing and INR conversion configuration.
+- Neon PostgreSQL connectivity and pgvector support; Upstash Redis connectivity and required commands.
+- FastEmbed or another lightweight ONNX runtime; embedding quality, latency and memory.
+- Free cloud hosting suitability and whether a combined cloud profile meets organizer requirements.
+- Whether equivalent commercial cost accounting for free-tier requests is accepted.
+- Whether mock-provider load testing meets the stretch performance requirement.
+- Organizer rules concerning AI-assisted development.
+
+No proposed free-tier limit, quota, or price is treated as a verified current fact.
+
