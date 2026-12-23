@@ -172,4 +172,5 @@ async def test_gateway_health_routes_stay_available_without_auth_configuration()
         missing_route = await client.get("/v1/chat/completions")
     assert live.status_code == 200 and live.json() == {"status": "live"}
     assert ready.status_code == 200 and ready.json() == {"status": "ready", "scope": "bootstrap"}
-    assert missing_route.status_code == 404
+    # Stage 2.6 adds POST at this path; GET now correctly reports method not allowed.
+    assert missing_route.status_code == 405

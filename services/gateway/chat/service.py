@@ -1,0 +1,27 @@
+"""One authenticated, non-streaming provider operation per chat request."""
+
+from services.gateway.api.schemas import ChatCompletionRequest, ChatCompletionResponse
+from services.gateway.auth.models import AuthenticatedTeam
+from services.gateway.providers.registry import ProviderRegistry
+
+from .errors import ChatConfigurationError, ChatRequestError
+from .resolver import ModelResolver
+
+
+class ChatService:
+    def __init__(self, registry: ProviderRegistry, resolver: ModelResolver) -> None:
+        self._registry = registry
+        self._resolver = resolver
+
+    async def complete(
+        self, request: ChatCompletionRequest, *, team: AuthenticatedTeam
+    ) -> ChatCompletionResponse:
+        if request.stream:
+            raise ChatRequestError
+        target = self._resolver.resolve(request, team=team)
+        try:
+            adapter = self._registry.get(target.provider)
+        except LookupError:
+            raise ChatConfigurationError from None
+        adapter.validate_capabilities(request, model=target.model)
+        return await adapter.complete(request, model=target.model)

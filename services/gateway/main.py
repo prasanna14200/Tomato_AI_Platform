@@ -1,19 +1,118 @@
-"""Minimal gateway bootstrap; no provider connections are opened on import."""
+"""Gateway application factory and bootstrap health routes."""
 
+from collections.abc import Callable, Mapping
+from contextlib import asynccontextmanager
+
+import httpx
 from fastapi import FastAPI
 
+from services.gateway.api.chat import router as chat_router
+from services.gateway.api.error_handlers import install_chat_error_handlers
 from services.gateway.auth.dependencies import install_auth_error_handler
+from services.gateway.auth.errors import AuthenticationUnavailableError
+from services.gateway.auth.repository import AuthRepository, InMemoryAuthRepository
+from services.gateway.auth.service import AuthService
+from services.gateway.chat.resolver import ModelResolver, ResolvedTarget
+from services.gateway.chat.service import ChatService
+from services.gateway.providers.base import ModelCapabilities
+from services.gateway.providers.gemini import GeminiAdapter
+from services.gateway.providers.groq import GroqAdapter
+from services.gateway.providers.registry import ProviderRegistry
+from shared.config import Settings
 
-app = FastAPI(title="Tomato AI Gateway")
-install_auth_error_handler(app)
+
+def _new_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0), follow_redirects=False)
 
 
-@app.get("/health/live")
-def live() -> dict[str, str]:
-    return {"status": "live"}
+def create_app(
+    *,
+    settings: Settings | None = None,
+    auth_repository: AuthRepository | None = None,
+    provider_registry: ProviderRegistry | None = None,
+    model_resolver: ModelResolver | None = None,
+    chat_service: ChatService | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    client_factory: Callable[[], httpx.AsyncClient] | None = None,
+    provider_capabilities: Mapping[str, Mapping[str, ModelCapabilities]] | None = None,
+    team_defaults: Mapping[str, ResolvedTarget] | None = None,
+) -> FastAPI:
+    """Build routes now; create reusable resources only inside lifespan startup.
+
+    Capability declarations and team defaults must be injected explicitly. The
+    default production app has neither, so it does not assume provider support.
+    """
+    if http_client is not None and client_factory is not None:
+        raise ValueError("provide either http_client or client_factory")
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        client = http_client
+        owns_client = client is None
+        try:
+            if client is None:
+                client = (client_factory or _new_client)()
+            if not isinstance(client, httpx.AsyncClient):
+                raise TypeError("client_factory must return an HTTPX AsyncClient")
+            configuration = settings if settings is not None else Settings()
+            repository = (
+                auth_repository if auth_repository is not None else InMemoryAuthRepository()
+            )
+            try:
+                auth_service = AuthService.from_settings(repository, configuration)
+            except AuthenticationUnavailableError:
+                auth_service = None
+            registry = provider_registry if provider_registry is not None else ProviderRegistry()
+            if provider_registry is None:
+                declarations = provider_capabilities or {}
+                gemini_caps = declarations.get("gemini", {})
+                if (
+                    configuration.gemini_api_key
+                    and configuration.gemini_api_key.get_secret_value()
+                    and configuration.gemini_model
+                    and configuration.gemini_model in gemini_caps
+                ):
+                    registry.register(
+                        GeminiAdapter(client, configuration.gemini_api_key, gemini_caps)
+                    )
+                groq_caps = declarations.get("groq", {})
+                if (
+                    configuration.groq_api_key
+                    and configuration.groq_api_key.get_secret_value()
+                    and configuration.groq_model
+                    and configuration.groq_model in groq_caps
+                ):
+                    registry.register(GroqAdapter(client, configuration.groq_api_key, groq_caps))
+            resolver = model_resolver or ModelResolver(registry, team_defaults or {})
+            service = chat_service or ChatService(registry, resolver)
+            application.state.http_client = client
+            application.state.auth_repository = repository
+            application.state.auth_service = auth_service
+            application.state.provider_registry = registry
+            application.state.model_resolver = resolver
+            application.state.chat_service = service
+            yield
+        finally:
+            application.state.chat_service = None
+            application.state.auth_service = None
+            if owns_client and client is not None:
+                await client.aclose()
+
+    application = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
+    install_auth_error_handler(application)
+    install_chat_error_handlers(application)
+    application.include_router(chat_router)
+
+    @application.get("/health/live")
+    def live() -> dict[str, str]:
+        return {"status": "live"}
+
+    @application.get("/health/ready")
+    def ready() -> dict[str, str]:
+        # Readiness still covers only bootstrap, not auth or provider connectivity.
+        return {"status": "ready", "scope": "bootstrap"}
+
+    return application
 
 
-@app.get("/health/ready")
-def ready() -> dict[str, str]:
-    # Stage 1.6 readiness covers only this process and its route registration.
-    return {"status": "ready", "scope": "bootstrap"}
+app = create_app()

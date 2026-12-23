@@ -1,6 +1,6 @@
-# Architecture (planned)
+# Architecture
 
-The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Gateway bootstrap, provider adapter foundations, and internal team-key authentication now exist; production chat routing and the other services remain pending. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
+The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Gateway bootstrap, provider adapters, internal team-key authentication, and a non-streaming chat endpoint exist. Production routing and the other services remain pending. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
 
 ## Boundaries and communication
 
@@ -15,26 +15,36 @@ The monorepo will contain independently runnable gateway, control plane, trace w
 
 PostgreSQL with pgvector is planned for durable records and vectors; Redis for operational state and asynchronous queues. Each service owns its schema/tables and migrations. Gateway operational state is distinct from control-plane durable settings, trace storage, and evaluation results. Cross-service data is exchanged through APIs or versioned events, not shared table writes. Exact table mapping remains a later design task.
 
-## Future request lifecycle
+## Future full request lifecycle
 
-Authenticate team key; resolve policy and prompt; apply rate/budget checks and guardrails; select model/provider; check team-isolated cache; call provider with bounded retry/fallback policy; validate output; account for actual usage; emit sanitized versioned trace event; return OpenAI-compatible response or SSE stream. None of this lifecycle is implemented yet.
+Authenticate team key; resolve policy and prompt; apply rate/budget checks and guardrails; select model/provider; check team-isolated cache; call provider with bounded retry/fallback policy; validate output; account for actual usage; emit sanitized versioned trace event; return OpenAI-compatible response or SSE stream. Stage 2.6 implements only authentication, deterministic model selection, capability validation, one provider completion, and response serialization.
 
 ## Organizer API contracts to preserve
 
 | Contract | Required future behavior |
 | --- | --- |
-| `POST /v1/chat/completions` | OpenAI-compatible request/response, bearer team API key, SSE, tools, unknown models routed per team policy. |
+| `POST /v1/chat/completions` | Non-streaming OpenAI-compatible subset implemented. Bearer team API key required. Tools are transported but not executed. Unknown models use a configured team default. SSE and full team policy are pending. |
 | `POST /api/eval/team` | Environment-gated; optional `rpm`, `budget_inr`, `blocked_topics`; returns `api_key`. |
 | `GET /api/eval/providers` | Environment-gated discovery; names match chaos identifiers. |
 | `X-Tomato-Chaos: fail-provider=provider_name` | Request-scoped simulated provider failure. |
 
-These endpoints remain documented contracts, not implemented gateway routes.
+Only the non-streaming chat endpoint is an implemented gateway route. The evaluation and chaos contracts remain future work.
 
 ## Team authentication foundation (Stage 2.5)
 
 The gateway has an internal authentication service, an async repository contract, and a reusable FastAPI dependency. A generated team credential uses 32 cryptographically random bytes and a `tomato_` prefix. Only an HMAC-SHA256 digest is stored with key and team metadata; hashing is not encryption. `API_KEY_PEPPER` is required for auth service construction and must contain at least 32 bytes of protected material generated with a cryptographically secure source. Bootstrap health routes do not require it. No default pepper, development key, public issuance route, or auth cache exists.
 
-Authentication validates one Bearer header, looks up the digest, checks revocation and team status, and returns identity exclusively from server-side records. Unknown, malformed, revoked, and disabled-team credentials share a generic HTTP 401 error with `WWW-Authenticate: Bearer`. Missing configuration or repository failure produces HTTP 503. Both use the OpenAI-shaped `error` envelope. Protected routes must install the auth error handler; the gateway bootstrap already does so. The production chat route will use this dependency in Stage 2.6. Organizer evaluation key issuance belongs to Stage 2.9.
+Authentication validates one Bearer header, looks up the digest, checks revocation and team status, and returns identity exclusively from server-side records. Unknown, malformed, revoked, and disabled-team credentials share a generic HTTP 401 error with `WWW-Authenticate: Bearer`. Missing configuration or repository failure produces HTTP 503. Both use the OpenAI-shaped `error` envelope. The chat route uses this dependency. Organizer evaluation key issuance belongs to Stage 2.9.
+
+## Stage 2.6 chat endpoint
+
+At startup, the application creates one reusable HTTPX client, authentication repository and service, provider registry, model resolver, and chat service. The client has finite connection/read/write/pool timeouts and does not follow redirects. The application closes its own client on shutdown or partial startup failure; externally injected clients remain the injector's responsibility. No startup provider request occurs. Health readiness remains bootstrap-only.
+
+The default application registers a provider only when its key, model ID, and explicit model capability declaration are present. Capabilities are provisional until account-specific live verification. Team defaults are injected trusted configuration keyed by authenticated team ID. An explicit registered model selects its provider. `auto` or an unknown model uses that team's default; a missing default returns 503. Ambiguous model IDs and invalid defaults are rejected at configuration time. This static resolver is not intelligent routing, allowed-provider policy enforcement, or cost/latency/quality selection; those belong to Stage 3.
+
+`POST /v1/chat/completions` validates the existing request schema and team credential, resolves one concrete target, checks model-specific capabilities, calls exactly one adapter, and serializes the normalized response with wire aliases. Assistant `content: null` with tool calls, actual finish reason, and actual usage are retained. Missing usage remains absent. Tool declarations and tool-call responses pass through; the gateway does not execute tools. `stream=true` is authenticated and validated, then returns 400 without a provider call. Gateway SSE belongs to Stage 2.7.
+
+Errors use a top-level OpenAI-style `error` envelope with fixed safe diagnostics. Invalid schema, unsupported capabilities, and deferred streaming return 400; provider rate limits 429 with bounded `Retry-After`; provider timeouts 504; provider connection, server, authentication, protocol, and unclassified request rejection 502; unavailable auth/chat configuration 503; unexpected failures generic 500. Provider authentication failures never become team-authentication 401. No raw provider body, credential, message, or tool argument is included in an error.
 
 The in-memory repository is only for deterministic tests and local development. It is instance-scoped and serialized with an async lock, but loses records on restart and does not coordinate processes. Production authentication requires PostgreSQL-enforced unique identifiers and digests, foreign keys, transactional issuance and revocation, secure pepper operations, and a pepper rotation/migration procedure. Indexed digest lookup is not constant-time; `hmac.compare_digest` is used for direct digest comparison. Distributed revocation races and broader timing side channels remain outside Stage 2.5.
 

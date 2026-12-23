@@ -1,4 +1,4 @@
-# Architecture decisions (proposed, Stage 1.6)
+# Architecture decisions
 
 | Decision | Reason and trade-off |
 | --- | --- |
@@ -56,5 +56,15 @@ These are design commitments, not implemented production behavior. Deployment an
 - The async repository separates authentication logic from storage. Its in-memory implementation uses an instance-owned lock and unique indexes for local tests; production requires PostgreSQL uniqueness, foreign keys, and transactions. Digest-index lookup is not constant-time, while direct digest equality uses `hmac.compare_digest`.
 - Issuance is internal and bounded on duplicate digest/key-ID collisions. Revocation is idempotent and retains its first timestamp; a disabled team blocks all keys. No authentication result is cached, so subsequent checks read current repository state. Multi-process revocation consistency remains a production persistence concern.
 - The FastAPI dependency accepts exactly one Bearer header and returns identity only from stored team records. Invalid, missing, unknown, revoked, and disabled-team keys all map to the same 401 envelope. Configuration or storage unavailability maps to 503. A custom handler emits the top-level OpenAI-style `error` object rather than FastAPI's default `detail` wrapper. No provider credential or caller-supplied team ID is an authentication fallback.
-- Stage 2.6 will attach this dependency to the chat route; Stage 2.9 will handle environment-gated organizer evaluation key issuance. This stage adds neither route.
+- Stage 2.6 attaches this dependency to the chat route; Stage 2.9 will handle environment-gated organizer evaluation key issuance. Stage 2.5 added neither route.
+
+## Stage 2.6 chat endpoint decisions
+
+- `POST /v1/chat/completions` is an authenticated, non-streaming subset of the OpenAI Chat Completions contract. `stream=true` produces a safe 400 error before any provider call; gateway SSE delivery belongs to Stage 2.7. Existing adapter streaming remains available internally.
+- `ModelResolver` builds a static, unambiguous map from registered concrete model IDs and a trusted per-team default map. Explicit registered IDs select their provider. `auto` and unknown IDs use the authenticated team's configured default. Missing defaults fail with 503; ambiguous or invalid configured targets fail at startup. No request field can choose a different team.
+- `ChatService` validates declared model capabilities, then makes one adapter call. It forwards the validated request and concrete model, not the team identity or Tomato credential. Tool declarations and returned tool calls are transported but never executed by the gateway. Provider-reported usage and finish reasons are preserved; missing usage is not invented.
+- Lifespan owns one reusable HTTPX client with finite connect, read, write, and pool timeouts and disabled redirects. It closes an owned client even if startup fails, but leaves an injected client open. Provider adapters are registered only when the matching key, model, and explicit capability declaration exist. Capability declarations are provisional and require live verification; the default app does not invent them.
+- Authentication uses the existing in-memory repository only for local development and tests. Without a valid pepper or available auth service, the protected route returns 503. Production requires durable PostgreSQL authentication records, transactional issuance and revocation, and a pepper lifecycle. Bootstrap health remains independent of these dependencies.
+- Invalid schema, unsupported capabilities, and unimplemented streaming map to 400; provider rate limits to 429 with bounded `Retry-After`; timeout to 504; provider connection, server, authentication, protocol, and unclassified request rejection to 502; unavailable configuration to 503; unexpected failure to generic 500. A provider 4xx is not assumed caller-correctable. Team authentication 401 retains `WWW-Authenticate: Bearer`.
+- Intelligent routing, allowed-provider policy, selection by cost/latency/quality, retries, fallback, budgets, rate limits, cache, guardrails, organizer evaluation routes, and live provider compatibility remain future work.
 
