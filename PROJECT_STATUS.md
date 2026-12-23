@@ -1,5 +1,13 @@
 # Project status
 
+## Stage 2.5: team authentication and API-key security
+
+Implemented the focused `services/gateway/auth/` package and four deterministic test modules for credentials, the in-memory repository, service, and FastAPI dependency. Updated `services/gateway/main.py` to install only the auth error-envelope handler; no production authentication route, chat endpoint, evaluation endpoint, or public key-management endpoint was added. `DECISIONS.md` and `docs/ARCHITECTURE.md` record the security boundaries and production persistence requirements.
+
+Preflight worktree was clean. The existing baseline passed **157 tests with one Starlette warning in 1.89 seconds**. Final Stage 2.5 verification through the approved local execution path: Ruff format check **39 files already formatted**; Ruff lint **all checks passed**; pytest **202 passed, one existing Starlette warning in 1.68 seconds**; `git diff --check` exited 0 with line-ending conversion notices only. A filename-only scan of source/tests found no common Gemini, Groq, or `sk-` credential patterns, and `.env.example` has no nonempty provider-key or pepper assignment. These scans are limited pattern checks; source review found only synthetic test material. No live provider request was made. The default sandbox command runner still reported `helper_unknown_error: setup refresh had errors`, while the approved path succeeded.
+
+Authentication uses a configured `API_KEY_PEPPER` and fails closed without at least 32 bytes; health bootstrap remains available. The in-memory repository is for tests/local development and is neither durable nor multi-process safe. Production requires PostgreSQL constraints and transactions, secure pepper lifecycle and rotation, and operational review of revocation races. Chat-route enforcement belongs to Stage 2.6; organizer evaluation key issuance belongs to Stage 2.9. Independent Stage 2.5 review remains pending.
+
 ## Stage 2.4: Groq adapter and shared provider transport
 
 ### Final resource lifecycle correction

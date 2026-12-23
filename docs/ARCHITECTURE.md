@@ -1,6 +1,6 @@
 # Architecture (planned)
 
-The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Only the gateway bootstrap exists in Stage 1.6. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
+The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Gateway bootstrap, provider adapter foundations, and internal team-key authentication now exist; production chat routing and the other services remain pending. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
 
 ## Boundaries and communication
 
@@ -28,7 +28,15 @@ Authenticate team key; resolve policy and prompt; apply rate/budget checks and g
 | `GET /api/eval/providers` | Environment-gated discovery; names match chaos identifiers. |
 | `X-Tomato-Chaos: fail-provider=provider_name` | Request-scoped simulated provider failure. |
 
-These endpoints are documented contracts, not Stage 1.6 routes.
+These endpoints remain documented contracts, not implemented gateway routes.
+
+## Team authentication foundation (Stage 2.5)
+
+The gateway has an internal authentication service, an async repository contract, and a reusable FastAPI dependency. A generated team credential uses 32 cryptographically random bytes and a `tomato_` prefix. Only an HMAC-SHA256 digest is stored with key and team metadata; hashing is not encryption. `API_KEY_PEPPER` is required for auth service construction and must contain at least 32 bytes of protected material generated with a cryptographically secure source. Bootstrap health routes do not require it. No default pepper, development key, public issuance route, or auth cache exists.
+
+Authentication validates one Bearer header, looks up the digest, checks revocation and team status, and returns identity exclusively from server-side records. Unknown, malformed, revoked, and disabled-team credentials share a generic HTTP 401 error with `WWW-Authenticate: Bearer`. Missing configuration or repository failure produces HTTP 503. Both use the OpenAI-shaped `error` envelope. Protected routes must install the auth error handler; the gateway bootstrap already does so. The production chat route will use this dependency in Stage 2.6. Organizer evaluation key issuance belongs to Stage 2.9.
+
+The in-memory repository is only for deterministic tests and local development. It is instance-scoped and serialized with an async lock, but loses records on restart and does not coordinate processes. Production authentication requires PostgreSQL-enforced unique identifiers and digests, foreign keys, transactional issuance and revocation, secure pepper operations, and a pepper rotation/migration procedure. Indexed digest lookup is not constant-time; `hmac.compare_digest` is used for direct digest comparison. Distributed revocation races and broader timing side channels remain outside Stage 2.5.
 
 ## Deployment profiles (proposed)
 

@@ -2,7 +2,10 @@
 
 from fastapi import FastAPI
 
+from services.gateway.auth.dependencies import install_auth_error_handler
+
 app = FastAPI(title="Tomato AI Gateway")
+install_auth_error_handler(app)
 
 
 @app.get("/health/live")
