@@ -1,8 +1,10 @@
 """Gateway application factory and bootstrap health routes."""
 
+import json
 import logging
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import fields
 
 import httpx
 from fastapi import FastAPI, Request
@@ -70,6 +72,26 @@ def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0), follow_redirects=False)
 
 
+def _configured_capabilities(raw: str | None, model: str | None) -> dict[str, ModelCapabilities]:
+    """Accept only a complete, operator-declared boolean capability record."""
+    if not raw or not model:
+        return {}
+    try:
+        if not model.strip() or model == "auto":
+            raise ValueError
+        values = json.loads(raw)
+        if not isinstance(values, dict) or set(values) != {
+            field.name for field in fields(ModelCapabilities)
+        }:
+            raise ValueError
+        if any(type(value) is not bool for value in values.values()):
+            raise ValueError
+        return {model: ModelCapabilities(**values)}
+    except (TypeError, ValueError):
+        _logger.error("Invalid model capability declaration; provider unavailable")
+        return {}
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -85,8 +107,8 @@ def create_app(
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
-    Capability declarations and team defaults must be injected explicitly. The
-    default production app has neither, so it does not assume provider support.
+    Capability declarations come from operator settings or explicit injection.
+    The default application infers no model capabilities.
     """
     if http_client is not None and client_factory is not None:
         raise ValueError("provide either http_client or client_factory")
@@ -110,11 +132,24 @@ def create_app(
                 auth_service = None
             registry = provider_registry if provider_registry is not None else ProviderRegistry()
             if provider_registry is None:
-                declarations = provider_capabilities or {}
+                declarations = (
+                    provider_capabilities
+                    if provider_capabilities is not None
+                    else {
+                        "gemini": _configured_capabilities(
+                            configuration.gemini_model_capabilities_json,
+                            configuration.gemini_model,
+                        ),
+                        "groq": _configured_capabilities(
+                            configuration.groq_model_capabilities_json,
+                            configuration.groq_model,
+                        ),
+                    }
+                )
                 gemini_caps = declarations.get("gemini", {})
                 if (
                     configuration.gemini_api_key
-                    and configuration.gemini_api_key.get_secret_value()
+                    and configuration.gemini_api_key.get_secret_value().strip()
                     and configuration.gemini_model
                     and configuration.gemini_model in gemini_caps
                 ):
@@ -124,7 +159,7 @@ def create_app(
                 groq_caps = declarations.get("groq", {})
                 if (
                     configuration.groq_api_key
-                    and configuration.groq_api_key.get_secret_value()
+                    and configuration.groq_api_key.get_secret_value().strip()
                     and configuration.groq_model
                     and configuration.groq_model in groq_caps
                 ):
@@ -139,7 +174,28 @@ def create_app(
             application.state.chat_service = service
             if configuration.enable_eval_hooks:
                 application.state.eval_policy_store = EvaluationPolicyStore()
-                application.state.eval_default_target = eval_default_target
+                configured_target = eval_default_target
+                if (
+                    configured_target is None
+                    and configuration.eval_default_provider
+                    and configuration.eval_default_model
+                ):
+                    try:
+                        configured_target = ResolvedTarget(
+                            configuration.eval_default_provider,
+                            configuration.eval_default_model,
+                        )
+                    except ValueError:
+                        _logger.error("Invalid evaluation default target; provisioning unavailable")
+                if configured_target is not None:
+                    try:
+                        adapter = registry.get(configured_target.provider)
+                        if configured_target.model not in adapter.supported_models:
+                            raise LookupError
+                    except LookupError:
+                        _logger.error("Unregistered evaluation default; provisioning unavailable")
+                        configured_target = None
+                application.state.eval_default_target = configured_target
             yield
         finally:
             application.state.chat_service = None

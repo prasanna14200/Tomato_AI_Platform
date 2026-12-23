@@ -14,11 +14,15 @@ class Settings(BaseSettings):
     redis_url: SecretStr | None = None
     gemini_api_key: SecretStr | None = None
     gemini_model: str | None = None
+    gemini_model_capabilities_json: str | None = None
     groq_api_key: SecretStr | None = None
     groq_model: str | None = None
+    groq_model_capabilities_json: str | None = None
     admin_api_key: SecretStr | None = None
     api_key_pepper: SecretStr | None = None
     enable_eval_hooks: bool = False
+    eval_default_provider: str | None = None
+    eval_default_model: str | None = None
     embedding_model: str | None = None
 
 

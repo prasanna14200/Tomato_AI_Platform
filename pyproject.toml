@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tomato-ai-platform"
 version = "0.1.0"
-description = "Stage 1.6 foundations for Tomato AI Platform"
+description = "Tomato AI Platform gateway foundation"
 requires-python = ">=3.11,<3.13"
 dependencies = [
   "fastapi>=0.115,<1",
@@ -21,7 +21,7 @@ dev = ["pytest>=8,<9", "pytest-asyncio>=0.25,<2", "ruff>=0.11,<1"]
 include = ["services*", "shared*", "scripts*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/unit"]
+testpaths = ["tests/unit", "tests/integration"]
 asyncio_mode = "auto"
 
 [tool.ruff]

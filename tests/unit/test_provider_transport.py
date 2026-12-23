@@ -132,6 +132,27 @@ async def test_unterminated_event_is_rejected(adapter_type):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("adapter_type", [GeminiAdapter, GroqAdapter])
+async def test_utf8_code_point_split_across_bytes_is_preserved(adapter_type):
+    expected = "café"
+    data = chunk(choices=[{"index": 0, "delta": {"content": expected}, "finish_reason": "stop"}])
+    wire = b"data: " + json.dumps(data, ensure_ascii=False).encode("utf-8") + b"\n\n"
+    split = wire.index("é".encode()) + 1
+    stream = TrackedStream([wire[:split], wire[split:], b"data: [DONE]\n\n"])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+    ) as client:
+        parts = [
+            part
+            async for part in adapter(adapter_type, client).stream(
+                request(), model="configured-model"
+            )
+        ]
+    assert parts[0].choices[0].delta.content == expected
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_type", [GeminiAdapter, GroqAdapter])
 @pytest.mark.parametrize(
     "invalid_choices",
     [

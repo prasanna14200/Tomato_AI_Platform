@@ -9,6 +9,8 @@ The candidate OpenAI-compatible endpoints are documented by [Google AI Studio](h
 
 The utility checks chat, SSE content and finish reason, tool name and JSON arguments, assembly of streamed tool arguments, provider-reported token usage, and JSON output shape. Valid JSON alone receives `UNVERIFIED` for schema enforcement. HTTP 400/422 receives `UNSUPPORTED` as a provisional classification; model eligibility and request compatibility require inspection without exposing secrets.
 
+Stage 2.10 confirmed that the utility reports `chat`, `stream`, `tools`, `streamed_tools`, `usage`, and `json` separately for each selected provider and configured model. Results retain `PASS`, `FAIL`, `SKIPPED`, `UNSUPPORTED`, and `UNVERIFIED`. HTTP and transport failures use fixed diagnostics without provider bodies or credentials; there are no automatic retries. The `--execute` flag is required for a live request. No live check was run in Stage 2.10.
+
 Actual capability matrix: **all six checks for both providers are SKIPPED until explicitly executed with eligible account configuration**. No mock test is evidence of real-provider success. Account quotas, free-tier eligibility, usage format, streaming/tool behavior, structured-output mode, and pricing remain unresolved.
 
 Run `python -m scripts.provider_smoke --provider both --capability all --execute` only after private credentials and chosen models are configured. The utility makes at most six requests per provider, with finite timeouts and no retries. Record dated real outcomes here after review.
@@ -17,7 +19,7 @@ Run `python -m scripts.provider_smoke --provider both --capability all --execute
 
 `GeminiAdapter` now implements the documented OpenAI-compatible chat-completions endpoint with an injected HTTPX `AsyncClient`, a `SecretStr` credential, and explicitly configured capabilities per model. It does not choose a model or assume capabilities for any Gemini model. The URL and bearer authorization form were checked against the current [Google AI Studio OpenAI compatibility documentation](https://aistudio.google.com/docs/openai).
 
-Deterministic HTTPX mock tests cover payloads, response normalization, streaming event parsing and cleanup, error mapping, and safe diagnostics. These tests establish only local adapter behavior. **No live Gemini request has been made.** Actual model eligibility, quota, usage reporting, streamed tool calls, JSON Schema behavior, and the assumption that a complete SSE stream ends with `[DONE]` plus a finish reason require separately authorized verification. The Stage 2.7 gateway SSE response transport is not implemented.
+Deterministic HTTPX mock tests cover payloads, response normalization, streaming event parsing and cleanup, error mapping, and safe diagnostics. These tests establish only local adapter behavior. **No live Gemini request has been made.** Actual model eligibility, quota, usage reporting, streamed tool calls, JSON Schema behavior, and the assumption that a complete SSE stream ends with `[DONE]` plus a finish reason require separately authorized verification. The Stage 2.7 gateway SSE response transport is implemented and locally tested.
 
 ## Stage 2.4 Groq adapter and shared transport
 

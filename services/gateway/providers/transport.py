@@ -33,7 +33,6 @@ from .errors import (
 )
 
 MAX_SSE_EVENT_BYTES = 64 * 1024
-_READ_CHUNK_BYTES = 4096
 _TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 _PROVIDER_NAME = re.compile(r"[a-z][a-z0-9_-]*\Z")
 
@@ -152,7 +151,7 @@ async def _sse_data(response: httpx.Response, provider: str) -> AsyncIterator[st
     line = bytearray()
     data_lines: list[str] = []
     event_bytes = 0
-    async for block in response.aiter_bytes(chunk_size=_READ_CHUNK_BYTES):
+    async for block in response.aiter_bytes():
         for byte in block:
             event_bytes += 1
             if event_bytes > MAX_SSE_EVENT_BYTES:
