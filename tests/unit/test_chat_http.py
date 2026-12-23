@@ -206,10 +206,6 @@ async def test_bad_keys_and_invalid_requests_never_call_provider():
                 headers=bearer(key),
             )
             assert_error(malformed, 400, "invalid_request")
-            stream = await client.post(
-                "/v1/chat/completions", json=payload(stream=True), headers=bearer(key)
-            )
-            assert_error(stream, 400, "streaming_not_implemented")
             unsupported = await client.post(
                 "/v1/chat/completions",
                 json=payload(

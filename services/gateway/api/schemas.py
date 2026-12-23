@@ -189,6 +189,12 @@ class ChatCompletionChunk(WireModel):
     choices: list[ChatChunkChoice]
     usage: TokenUsage | None = None
 
+    @model_validator(mode="after")
+    def validate_usage_only(self) -> "ChatCompletionChunk":
+        if not self.choices and self.usage is None:
+            raise ValueError("empty choices require usage")
+        return self
+
 
 class ErrorDetail(WireModel):
     message: str

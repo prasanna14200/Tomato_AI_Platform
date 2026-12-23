@@ -1,6 +1,6 @@
 # Tomato AI Platform
 
-An internal multi-provider LLM gateway planned for about 40 product teams. The current gateway has team-key authentication, Gemini and Groq provider adapters, and a non-streaming OpenAI-compatible Chat Completions subset. Production persistence, routing policy, and live provider compatibility remain pending.
+An internal multi-provider LLM gateway planned for about 40 product teams. The current gateway has team-key authentication, Gemini and Groq provider adapters, and a text-only OpenAI-compatible Chat Completions subset with non-streaming and SSE responses. Production persistence, routing policy, and live provider compatibility remain pending.
 
 ## Local setup (Python 3.11)
 
@@ -19,7 +19,9 @@ Invoke-RestMethod http://127.0.0.1:8000/health/live
 Invoke-RestMethod http://127.0.0.1:8000/health/ready
 ```
 
-`POST /v1/chat/completions` accepts the strict Stage 2.1 request subset and a team key in `Authorization: Bearer <key>`. It returns a normalized completion with OpenAI-compatible aliases. `stream=true` returns HTTP 400; gateway SSE delivery is deferred to Stage 2.7. Function tool definitions and returned tool calls pass through, but the gateway does not execute tools. Missing token usage is omitted.
+`POST /v1/chat/completions` accepts the strict Stage 2.1 request subset and a team key in `Authorization: Bearer <key>`. With `stream=false`, it returns a normalized JSON completion. With `stream=true`, it returns `text/event-stream`: each chunk is a UTF-8 `data: {JSON}\n\n` event, followed by one `data: [DONE]\n\n` after successful completion. Function tool definitions and returned tool calls pass through, but the gateway does not execute tools. Missing token usage is omitted.
+
+The gateway validates and fetches the first provider chunk before sending HTTP 200 headers, so initial provider failures retain their mapped HTTP status. After headers are sent, a failure uses a gateway-specific `event: error` with a safe top-level `error` JSON envelope and no `[DONE]`. Clients should treat that event as failure even though HTTP status remains 200. This convention still needs supported-client verification. The upstream stream closes on completion, cancellation, disconnection, or downstream send failure; the shared HTTP client remains open. Proxy buffering and compression behavior need deployment verification.
 
 The default app deliberately has no provider capability declarations or team defaults. A deployment must inject verified model capability declarations and trusted per-team default targets through `create_app`; it also needs valid provider keys/model IDs and provisioned team records. Explicit registered model IDs select their provider. `auto` and unknown model IDs use the authenticated team's configured default; absent defaults return 503. This is static selection, not intelligent routing or allowed-provider policy enforcement. See [architecture](docs/ARCHITECTURE.md) and [decisions](DECISIONS.md).
 
@@ -47,4 +49,4 @@ Without `--execute`, every capability is `SKIPPED` and no provider call occurs. 
 
 ## Current limitations
 
-Production PostgreSQL authentication persistence, distributed revocation, routing, retries, fallback, budgets, cache, guardrails, SSE endpoint delivery, organizer evaluation endpoints, workers, frontend, and deployment remain future work. The complete M1 milestone is not finished.
+Production PostgreSQL authentication persistence, distributed revocation, routing, retries, fallback, budgets, cache, guardrails, organizer evaluation endpoints, workers, frontend, and deployment remain future work. The complete M1 milestone is not finished.

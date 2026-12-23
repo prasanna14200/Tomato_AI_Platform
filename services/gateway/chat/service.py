@@ -1,6 +1,13 @@
-"""One authenticated, non-streaming provider operation per chat request."""
+"""One authenticated provider operation per chat request."""
 
-from services.gateway.api.schemas import ChatCompletionRequest, ChatCompletionResponse
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+
+from services.gateway.api.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+)
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.providers.registry import ProviderRegistry
 
@@ -25,3 +32,17 @@ class ChatService:
             raise ChatConfigurationError from None
         adapter.validate_capabilities(request, model=target.model)
         return await adapter.complete(request, model=target.model)
+
+    async def stream(
+        self, request: ChatCompletionRequest, *, team: AuthenticatedTeam
+    ) -> AsyncIterator[ChatCompletionChunk]:
+        """Resolve and validate before yielding; always close the delegated stream."""
+        target = self._resolver.resolve(request, team=team)
+        try:
+            adapter = self._registry.get(target.provider)
+        except LookupError:
+            raise ChatConfigurationError from None
+        adapter.validate_capabilities(request, model=target.model)
+        async with aclosing(adapter.stream(request, model=target.model)) as chunks:
+            async for chunk in chunks:
+                yield chunk

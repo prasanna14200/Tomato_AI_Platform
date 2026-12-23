@@ -1,6 +1,6 @@
 # Architecture
 
-The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Gateway bootstrap, provider adapters, internal team-key authentication, and a non-streaming chat endpoint exist. Production routing and the other services remain pending. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
+The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Gateway bootstrap, provider adapters, internal team-key authentication, and a chat endpoint with JSON and SSE responses exist. Production routing and the other services remain pending. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
 
 ## Boundaries and communication
 
@@ -23,12 +23,12 @@ Authenticate team key; resolve policy and prompt; apply rate/budget checks and g
 
 | Contract | Required future behavior |
 | --- | --- |
-| `POST /v1/chat/completions` | Non-streaming OpenAI-compatible subset implemented. Bearer team API key required. Tools are transported but not executed. Unknown models use a configured team default. SSE and full team policy are pending. |
+| `POST /v1/chat/completions` | Text-only OpenAI-compatible subset with JSON and SSE responses. Bearer team API key required. Tools are transported but not executed. Unknown models use a configured team default. Full team policy is pending. |
 | `POST /api/eval/team` | Environment-gated; optional `rpm`, `budget_inr`, `blocked_topics`; returns `api_key`. |
 | `GET /api/eval/providers` | Environment-gated discovery; names match chaos identifiers. |
 | `X-Tomato-Chaos: fail-provider=provider_name` | Request-scoped simulated provider failure. |
 
-Only the non-streaming chat endpoint is an implemented gateway route. The evaluation and chaos contracts remain future work.
+Only the chat endpoint is an implemented gateway route. The evaluation and chaos contracts remain future work.
 
 ## Team authentication foundation (Stage 2.5)
 
@@ -42,7 +42,13 @@ At startup, the application creates one reusable HTTPX client, authentication re
 
 The default application registers a provider only when its key, model ID, and explicit model capability declaration are present. Capabilities are provisional until account-specific live verification. Team defaults are injected trusted configuration keyed by authenticated team ID. An explicit registered model selects its provider. `auto` or an unknown model uses that team's default; a missing default returns 503. Ambiguous model IDs and invalid defaults are rejected at configuration time. This static resolver is not intelligent routing, allowed-provider policy enforcement, or cost/latency/quality selection; those belong to Stage 3.
 
-`POST /v1/chat/completions` validates the existing request schema and team credential, resolves one concrete target, checks model-specific capabilities, calls exactly one adapter, and serializes the normalized response with wire aliases. Assistant `content: null` with tool calls, actual finish reason, and actual usage are retained. Missing usage remains absent. Tool declarations and tool-call responses pass through; the gateway does not execute tools. `stream=true` is authenticated and validated, then returns 400 without a provider call. Gateway SSE belongs to Stage 2.7.
+`POST /v1/chat/completions` validates the existing request schema and team credential, resolves one concrete target, checks model-specific capabilities, calls exactly one adapter, and serializes the normalized response with wire aliases. Assistant `content: null` with tool calls, actual finish reason, and actual usage are retained. Missing usage remains absent. Tool declarations and tool-call responses pass through; the gateway does not execute tools. Stage 2.6 implemented non-streaming JSON; Stage 2.7 adds gateway SSE.
+
+## Stage 2.7 SSE response lifecycle
+
+For `stream=true`, ChatService validates the selected model's streaming capabilities and owns the delegated adapter generator. The HTTP layer prefetches and revalidates the first normalized chunk before sending response headers. Empty or invalid first chunks and initial provider errors therefore use the existing safe HTTP error mappings. Once HTTP 200 is committed, each subsequent normalized chunk is serialized as UTF-8 `data: {JSON}\n\n` with external aliases, partial tool arguments, explicit nulls, and actual usage. A successful stream requires a finish reason and ends with exactly one `data: [DONE]\n\n`. A truncated stream produces an error event. A usage-only chunk has empty `choices` and actual usage; empty `choices` without usage is invalid.
+
+The response and application ASGI boundary close the owned generator on completion, cancellation, disconnection, send failure, and response abandonment. The adapter and shared transport close their nested generators and HTTP response; the application-owned HTTPX client remains open. Starlette's receive-side disconnection behavior and send-side disconnect behavior were checked with direct ASGI tests. Consumption is incremental, without an intermediate queue or artificial delay. An upstream failure after headers sends a gateway-specific `event: error` containing a sanitized top-level `error` envelope if the connection is writable; it does not send `[DONE]` or another HTTP response start. Clients need verification of this error convention. Deployment-level buffering and compression remain unverified, as does live Gemini/Groq stream compatibility. Overall deadlines and production concurrency limits remain future work.
 
 Errors use a top-level OpenAI-style `error` envelope with fixed safe diagnostics. Invalid schema, unsupported capabilities, and deferred streaming return 400; provider rate limits 429 with bounded `Retry-After`; provider timeouts 504; provider connection, server, authentication, protocol, and unclassified request rejection 502; unavailable auth/chat configuration 503; unexpected failures generic 500. Provider authentication failures never become team-authentication 401. No raw provider body, credential, message, or tool argument is included in an error.
 

@@ -1,5 +1,13 @@
 # Project status
 
+## Stage 2.7: authenticated SSE chat delivery
+
+Preflight at accepted commit `7e79f18`: clean worktree and **241 passed, one existing Starlette warning in 4.71 seconds** through the approved local execution path. Stage 2.7 adds `ChatService.stream`, gateway first-chunk prefetch and alias-aware SSE serialization, explicit response and upstream ownership, a sanitized mid-stream terminal error event, and the valid usage-only chunk constraint. The prior `stream=true` HTTP 400 assertion was intentionally replaced with positive streaming coverage; non-streaming behavior remains unchanged.
+
+For authenticated `stream=true`, the gateway resolves one concrete provider/model, checks declared capabilities, and fetches a valid first chunk before sending HTTP 200. Initial failures retain their mapped HTTP status. Subsequent chunks are delivered incrementally; a finish reason and successful upstream completion emit one `[DONE]`. A truncated or otherwise failed stream emits a safe gateway-specific `event: error` without `[DONE]` if the connection is writable. Cancellation, disconnection, send failure, and response abandonment close the stream without closing the shared application HTTP client. A cleanup exception is logged with a fixed safe event. This behavior is covered by deterministic fake-provider and direct ASGI tests; live provider compatibility, deployment buffering/compression, and supported-client error-event handling remain unverified.
+
+Final Codex verification through the approved execution path: Ruff format check **54 files already formatted**; Ruff lint **all checks passed**; pytest **266 passed, one existing Starlette warning in 7.68 seconds**; `git diff --check` **exit 0** with line-ending conversion notices only. Changed Markdown files decode as UTF-8 without BOM or null bytes. A filename-only credential-pattern scan of changed files found no matches. No dependency, live provider request, commit, push, or Stage 2.8 work was added.
+
 ## Stage 2.6 final documentation and error security review
 
 At accepted commit `987cff1`, the worktree was clean and the stated baseline was 239 passing tests. README byte inspection found UTF-8 with a BOM and zero null bytes in the accepted revision; its parent revision contained 22 null bytes, explaining Git's binary display for that historical change. Codex removed only the three-byte BOM. Git now reports a normal text diff (`1` insertion, `1` deletion) for `README.md`; all documentation text was preserved.

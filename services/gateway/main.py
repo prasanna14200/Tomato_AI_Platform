@@ -13,6 +13,7 @@ from services.gateway.api.error_handlers import (
     install_chat_error_handlers,
     unexpected_error_handler,
 )
+from services.gateway.api.streaming import STREAM_STATE_KEY
 from services.gateway.auth.dependencies import install_auth_error_handler
 from services.gateway.auth.errors import AuthenticationUnavailableError
 from services.gateway.auth.repository import AuthRepository, InMemoryAuthRepository
@@ -45,15 +46,22 @@ class GatewayApplication(FastAPI):
             await send(message)
 
         try:
-            await super().__call__(scope, receive, tracked_send)
-        except Exception:
-            # Starlette sends the safe 500 response, then re-raises the original
-            # exception. Log a fixed event instead of passing its traceback to
-            # Uvicorn, where exception text may contain sensitive values.
-            _logger.error("Unhandled gateway request; internal_error")
-            if not response_started:
-                response = await unexpected_error_handler(Request(scope), Exception())
-                await response(scope, receive, send)
+            try:
+                await super().__call__(scope, receive, tracked_send)
+            except Exception:
+                # Starlette sends the safe 500 response, then re-raises the
+                # original exception. Do not pass its traceback to Uvicorn.
+                _logger.error("Unhandled gateway request; internal_error")
+                if not response_started:
+                    response = await unexpected_error_handler(Request(scope), Exception())
+                    await response(scope, receive, send)
+        finally:
+            owned_stream = scope.get("state", {}).pop(STREAM_STATE_KEY, None)
+            if owned_stream is not None:
+                try:
+                    await owned_stream.aclose()
+                except Exception:
+                    _logger.error("Streaming cleanup failed; internal_error")
 
 
 def _new_client() -> httpx.AsyncClient:

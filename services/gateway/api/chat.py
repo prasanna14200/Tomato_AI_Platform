@@ -1,15 +1,15 @@
-"""Authenticated non-streaming Chat Completions HTTP endpoint."""
+"""Authenticated Chat Completions HTTP endpoint."""
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse, Response
 
 from services.gateway.api.schemas import ChatCompletionRequest, ChatCompletionResponse
+from services.gateway.api.streaming import STREAM_STATE_KEY, prepare_stream
 from services.gateway.auth.dependencies import get_authenticated_team
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.dependencies import get_chat_service
-from services.gateway.chat.errors import ChatRequestError
 from services.gateway.chat.service import ChatService
 
 router = APIRouter()
@@ -20,9 +20,16 @@ async def create_chat_completion(
     request: ChatCompletionRequest,
     team: Annotated[AuthenticatedTeam, Depends(get_authenticated_team)],
     service: Annotated[ChatService, Depends(get_chat_service)],
-) -> JSONResponse:
+    http_request: Request,
+) -> Response:
     if request.stream:
-        raise ChatRequestError
+        response = await prepare_stream(service, request, team=team)
+        try:
+            http_request.scope.setdefault("state", {})[STREAM_STATE_KEY] = response
+        except BaseException:
+            await response.aclose()
+            raise
+        return response
     response = await service.complete(request, team=team)
     return JSONResponse(
         status_code=200,
