@@ -23,7 +23,7 @@ async def create_chat_completion(
     http_request: Request,
 ) -> Response:
     if request.stream:
-        response = await prepare_stream(service, request, team=team)
+        response = await prepare_stream(service, request, team=team, http_request=http_request)
         try:
             http_request.scope.setdefault("state", {})[STREAM_STATE_KEY] = response
         except BaseException:

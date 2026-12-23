@@ -1,9 +1,12 @@
 """Gateway SSE framing and deterministic ownership of one provider stream."""
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
 
+import anyio
+from fastapi import Request
 from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
@@ -19,6 +22,7 @@ from services.gateway.providers.errors import ProviderError, ProviderProtocolErr
 
 STREAM_STATE_KEY = "_tomato_owned_stream_response"
 _logger = logging.getLogger("tomato.gateway")
+_CLEANUP_TIMEOUT_SECONDS = 5.0
 
 
 def _frame(chunk: ChatCompletionChunk) -> bytes:
@@ -53,7 +57,8 @@ class OwnedStreamingResponse(StreamingResponse):
         self._upstream = upstream
         self._first_event = first_event
         self._first_finished = first_finished
-        self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
+        self._close_complete = False
         super().__init__(
             self._events(),
             media_type="text/event-stream",
@@ -61,9 +66,51 @@ class OwnedStreamingResponse(StreamingResponse):
         )
 
     async def aclose(self) -> None:
-        if not self._closed:
-            self._closed = True
-            await self._upstream.aclose()
+        if self._close_complete:
+            return
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._upstream.aclose())
+        close_task = self._close_task
+        deadline = asyncio.get_running_loop().time() + _CLEANUP_TIMEOUT_SECONDS
+        interrupted = False
+        timed_out = False
+        # AnyIO shields cancellation scopes; asyncio.shield keeps a direct
+        # task.cancel() from cancelling the one shared upstream close operation.
+        with anyio.CancelScope(shield=True):
+            while not close_task.done():
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    close_task.cancel()
+                    timed_out = True
+                    break
+                try:
+                    await asyncio.wait_for(asyncio.shield(close_task), remaining)
+                except asyncio.CancelledError:
+                    interrupted = True
+                    asyncio.current_task().uncancel()
+                except TimeoutError:
+                    close_task.cancel()
+                    timed_out = True
+                    break
+                except Exception:
+                    self._close_complete = close_task.done()
+                    raise
+            if not close_task.done():
+                # Cooperative async generators respond to cancellation here.
+                # Keep the task joined before returning to the ASGI caller.
+                try:
+                    await asyncio.wait_for(close_task, _CLEANUP_TIMEOUT_SECONDS)
+                except asyncio.CancelledError:
+                    if not timed_out:
+                        raise
+        self._close_complete = close_task.done()
+        if interrupted:
+            if not close_task.cancelled() and close_task.exception() is not None:
+                _logger.error("Streaming cleanup failed; internal_error")
+            raise asyncio.CancelledError
+        if timed_out:
+            raise TimeoutError("upstream stream cleanup timed out")
+        await close_task
 
     async def _events(self) -> AsyncIterator[bytes]:
         try:
@@ -79,24 +126,52 @@ class OwnedStreamingResponse(StreamingResponse):
                 yield event
             if not finished:
                 raise ProviderProtocolError("gateway")
+            await self.aclose()
             yield b"data: [DONE]\n\n"
         except Exception as exc:
             yield _terminal_error(exc)
         finally:
-            await self.aclose()
+            try:
+                await self.aclose()
+            except Exception:
+                _logger.error("Streaming cleanup failed; internal_error")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
-        finally:
+        except BaseException:
+            try:
+                await self.aclose()
+            except Exception:
+                _logger.error("Streaming cleanup failed; internal_error")
+            raise
+        else:
             await self.aclose()
 
 
 async def prepare_stream(
-    service: ChatService, request: ChatCompletionRequest, *, team: AuthenticatedTeam
+    service: ChatService,
+    request: ChatCompletionRequest,
+    *,
+    team: AuthenticatedTeam,
+    http_request: Request | None = None,
 ) -> OwnedStreamingResponse:
     """Prefetch and validate the first event before any HTTP response start."""
     upstream = service.stream(request, team=team)
+    disconnect_task = None
+    if http_request is not None:
+        owner_task = asyncio.current_task()
+
+        async def watch_disconnect() -> None:
+            # The request body is fully parsed before this route runs. Starlette's
+            # response-side receive listener has not started yet.
+            while True:
+                event = await http_request.receive()
+                if event["type"] == "http.disconnect":
+                    owner_task.cancel()
+                    return
+
+        disconnect_task = asyncio.create_task(watch_disconnect(), name="tomato-prefetch-disconnect")
     try:
         try:
             first = await anext(upstream)
@@ -106,5 +181,18 @@ async def prepare_stream(
         first_finished = bool(first.choices and first.choices[0].finish_reason is not None)
         return OwnedStreamingResponse(upstream, first_event, first_finished)
     except BaseException:
-        await upstream.aclose()
+        try:
+            await upstream.aclose()
+        except Exception:
+            _logger.error("Streaming cleanup failed; internal_error")
         raise
+    finally:
+        if disconnect_task is not None:
+            disconnect_task.cancel()
+            with anyio.CancelScope(shield=True):
+                try:
+                    await disconnect_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    _logger.error("Streaming disconnect watcher failed; internal_error")

@@ -1,7 +1,7 @@
 """One authenticated provider operation per chat request."""
 
+import logging
 from collections.abc import AsyncIterator
-from contextlib import aclosing
 
 from services.gateway.api.schemas import (
     ChatCompletionChunk,
@@ -13,6 +13,8 @@ from services.gateway.providers.registry import ProviderRegistry
 
 from .errors import ChatConfigurationError, ChatRequestError
 from .resolver import ModelResolver
+
+_logger = logging.getLogger("tomato.gateway")
 
 
 class ChatService:
@@ -43,6 +45,15 @@ class ChatService:
         except LookupError:
             raise ChatConfigurationError from None
         adapter.validate_capabilities(request, model=target.model)
-        async with aclosing(adapter.stream(request, model=target.model)) as chunks:
+        chunks = adapter.stream(request, model=target.model)
+        try:
             async for chunk in chunks:
                 yield chunk
+        except BaseException:
+            try:
+                await chunks.aclose()
+            except Exception:
+                _logger.error("Streaming cleanup failed; internal_error")
+            raise
+        else:
+            await chunks.aclose()

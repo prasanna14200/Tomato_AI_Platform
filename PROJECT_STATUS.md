@@ -1,5 +1,13 @@
 # Project status
 
+## Stage 2.7 final stream lifecycle review
+
+Preflight at accepted commit `665fccf`: clean worktree and **266 passed, one existing Starlette warning in 27.00 seconds** through the approved execution path. Focused regressions reproduced three gaps: cancellation during `OwnedStreamingResponse.aclose` could mark a still-open upstream as closed; an exception raised during cleanup could mask a preceding provider protocol failure; and a client disconnect during first-chunk prefetch did not stop the blocked upstream operation.
+
+The response now uses one shared cleanup task with separate started/completed state. Ordinary asyncio and AnyIO cancellation tests confirm that a suspended cooperative close completes before cancellation propagates. Concurrent close callers share the same operation. A five-second cleanup bound cancels and joins cooperative cleanup; an upstream close that ignores cancellation remains a fundamental asyncio limitation. Prefetch, service, and response cleanup preserve original failures and use fixed safe diagnostics. A request-scoped disconnect watcher runs only after body validation and during prefetch, then joins before Starlette takes over response disconnection handling. Direct ASGI tests confirm no response start, upstream closure, and no remaining watcher task when disconnection occurs before the first chunk.
+
+Final Codex verification through the approved execution path: Ruff format check **55 files already formatted**; Ruff lint **all checks passed**; pytest **277 passed, one existing Starlette warning in 24.35 seconds**; `git diff --check` **exit 0** with line-ending notices only. No live provider call, dependency change, commit, push, or Stage 2.8 work was performed.
+
 ## Stage 2.7: authenticated SSE chat delivery
 
 Preflight at accepted commit `7e79f18`: clean worktree and **241 passed, one existing Starlette warning in 4.71 seconds** through the approved local execution path. Stage 2.7 adds `ChatService.stream`, gateway first-chunk prefetch and alias-aware SSE serialization, explicit response and upstream ownership, a sanitized mid-stream terminal error event, and the valid usage-only chunk constraint. The prior `stream=true` HTTP 400 assertion was intentionally replaced with positive streaming coverage; non-streaming behavior remains unchanged.
