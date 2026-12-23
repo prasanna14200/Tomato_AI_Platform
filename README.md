@@ -1,4 +1,4 @@
-﻿# Tomato AI Platform
+# Tomato AI Platform
 
 An internal multi-provider LLM gateway planned for about 40 product teams. The current gateway has team-key authentication, Gemini and Groq provider adapters, and a non-streaming OpenAI-compatible Chat Completions subset. Production persistence, routing policy, and live provider compatibility remain pending.
 

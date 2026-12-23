@@ -1,13 +1,18 @@
 """Gateway application factory and bootstrap health routes."""
 
+import logging
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from starlette.types import Receive, Scope, Send
 
 from services.gateway.api.chat import router as chat_router
-from services.gateway.api.error_handlers import install_chat_error_handlers
+from services.gateway.api.error_handlers import (
+    install_chat_error_handlers,
+    unexpected_error_handler,
+)
 from services.gateway.auth.dependencies import install_auth_error_handler
 from services.gateway.auth.errors import AuthenticationUnavailableError
 from services.gateway.auth.repository import AuthRepository, InMemoryAuthRepository
@@ -19,6 +24,36 @@ from services.gateway.providers.gemini import GeminiAdapter
 from services.gateway.providers.groq import GroqAdapter
 from services.gateway.providers.registry import ProviderRegistry
 from shared.config import Settings
+
+_logger = logging.getLogger("tomato.gateway")
+
+
+class GatewayApplication(FastAPI):
+    """Keep handled unexpected HTTP errors out of Uvicorn traceback logging."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await super().__call__(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await super().__call__(scope, receive, tracked_send)
+        except Exception:
+            # Starlette sends the safe 500 response, then re-raises the original
+            # exception. Log a fixed event instead of passing its traceback to
+            # Uvicorn, where exception text may contain sensitive values.
+            _logger.error("Unhandled gateway request; internal_error")
+            if not response_started:
+                response = await unexpected_error_handler(Request(scope), Exception())
+                await response(scope, receive, send)
 
 
 def _new_client() -> httpx.AsyncClient:
@@ -98,7 +133,7 @@ def create_app(
             if owns_client and client is not None:
                 await client.aclose()
 
-    application = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
+    application = GatewayApplication(title="Tomato AI Gateway", lifespan=lifespan)
     install_auth_error_handler(application)
     install_chat_error_handlers(application)
     application.include_router(chat_router)

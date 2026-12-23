@@ -68,3 +68,9 @@ These are design commitments, not implemented production behavior. Deployment an
 - Invalid schema, unsupported capabilities, and unimplemented streaming map to 400; provider rate limits to 429 with bounded `Retry-After`; timeout to 504; provider connection, server, authentication, protocol, and unclassified request rejection to 502; unavailable configuration to 503; unexpected failure to generic 500. A provider 4xx is not assumed caller-correctable. Team authentication 401 retains `WWW-Authenticate: Bearer`.
 - Intelligent routing, allowed-provider policy, selection by cost/latency/quality, retries, fallback, budgets, rate limits, cache, guardrails, organizer evaluation routes, and live provider compatibility remain future work.
 
+## Stage 2.6 final documentation and error logging review
+
+- The accepted README was valid UTF-8 with a BOM and no null bytes. Its parent revision contained 22 null bytes, causing Git to classify that historical change as binary. The BOM was removed without changing documentation text; Git now reports a text diff for the current file.
+- Starlette's `ServerErrorMiddleware` sends the configured sanitized HTTP 500 response and then re-raises the original exception. Uvicorn's HTTP cycle logs that exception with traceback details. A synthetic marker test reproduced the distinction: the response was safe, but the server traceback contained the marker.
+- `GatewayApplication` catches unexpected HTTP exceptions at the outer ASGI boundary after Starlette's response, records only a fixed `internal_error` event, and sends the same safe 500 envelope if no response has started. It does not attach the exception, traceback, path, headers, credentials, request body, or provider response to that log event. Non-HTTP failures and `asyncio.CancelledError` still propagate. Uvicorn error logging remains enabled for other ASGI failures. This focused test does not establish comprehensive sanitization for all future logging paths.
+

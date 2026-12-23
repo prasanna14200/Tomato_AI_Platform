@@ -1,5 +1,13 @@
 # Project status
 
+## Stage 2.6 final documentation and error security review
+
+At accepted commit `987cff1`, the worktree was clean and the stated baseline was 239 passing tests. README byte inspection found UTF-8 with a BOM and zero null bytes in the accepted revision; its parent revision contained 22 null bytes, explaining Git's binary display for that historical change. Codex removed only the three-byte BOM. Git now reports a normal text diff (`1` insertion, `1` deletion) for `README.md`; all documentation text was preserved.
+
+A deterministic test against the installed Uvicorn HTTP cycle reproduced an unexpected-error logging leak: Starlette sent the gateway's safe 500 envelope, re-raised the original synthetic exception, and Uvicorn logged its marker in a traceback. The gateway now catches that re-raise at its outer HTTP ASGI boundary and emits a fixed `internal_error` log event without the exception object or request data. The same test confirms the HTTP body and captured server logs omit the marker; another confirms cancellation still propagates. This is a focused boundary correction, not a claim that every future logger is sanitized.
+
+Final Codex verification through the approved execution path: Ruff format check **51 files already formatted**; Ruff lint **all checks passed**; pytest **241 passed, one existing Starlette warning in 5.50 seconds**; `git diff --check` **exit 0** with line-ending notices only. The two new tests cover the reproduced Uvicorn log leak and cancellation propagation. No live provider request, new dependency, commit, push, or Stage 2.7 work was performed.
+
 ## Stage 2.6: authenticated non-streaming chat completion
 
 Implemented `POST /v1/chat/completions` with the existing Stage 2.1 request/response schemas, Stage 2.5 team authentication, deterministic model resolution, one provider completion call, safe error envelopes, and application lifespan resources. Explicit registered model IDs select their provider; `auto` and unknown IDs use the authenticated team's configured default. Missing defaults fail closed. `stream=true` returns 400 before provider execution; SSE delivery remains Stage 2.7. Tool definitions and tool-call responses are transported, not executed. Actual usage is preserved and missing usage remains absent.
