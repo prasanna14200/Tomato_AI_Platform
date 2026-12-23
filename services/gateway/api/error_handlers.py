@@ -1,4 +1,4 @@
-"""Safe OpenAI-shaped HTTP errors for the chat endpoint."""
+"""Safe OpenAI-shaped HTTP errors for gateway endpoints."""
 
 import math
 
@@ -83,11 +83,18 @@ async def provider_error_handler(_request: Request, exc: ProviderError) -> JSONR
 
 
 async def chat_validation_error_handler(request: Request, exc: RequestValidationError) -> Response:
-    if request.url.path != "/v1/chat/completions" or request.method != "POST":
+    if request.method != "POST" or request.url.path not in (
+        "/v1/chat/completions",
+        "/api/eval/team",
+    ):
         return await request_validation_exception_handler(request, exc)
     return _error(
         400,
-        message="Invalid chat completion request.",
+        message=(
+            "Invalid evaluation team request."
+            if request.url.path == "/api/eval/team"
+            else "Invalid chat completion request."
+        ),
         type_="invalid_request_error",
         code="invalid_request",
     )

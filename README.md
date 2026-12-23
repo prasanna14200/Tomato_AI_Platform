@@ -9,7 +9,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e '.[dev]'
 ```
 
-Copy `.env.example` to `.env` when local settings are needed. Keep `.env` private. The app reads `.env` from the working directory or environment variables. `API_KEY_PEPPER` must contain at least 32 bytes of protected material for authentication; no default team, key, or pepper is created. The in-memory team repository is for development and tests, and loses records on restart. There is no public key-management route.
+Copy `.env.example` to `.env` when local settings are needed. Keep `.env` private. The app reads `.env` from the working directory or environment variables. `API_KEY_PEPPER` must contain at least 32 bytes of protected material for authentication; no default team, key, or pepper is created. The in-memory team repository is for development and tests, and loses records on restart. Outside the gated evaluation hook, there is no public key-management route.
 
 ## Gateway
 
@@ -22,6 +22,14 @@ Invoke-RestMethod http://127.0.0.1:8000/health/ready
 `POST /v1/chat/completions` accepts the strict Stage 2.1 request subset and a team key in `Authorization: Bearer <key>`. With `stream=false`, it returns a normalized JSON completion. With `stream=true`, it returns `text/event-stream`: each chunk is a UTF-8 `data: {JSON}\n\n` event, followed by one `data: [DONE]\n\n` after successful completion. Function tool definitions and returned tool calls pass through, but the gateway does not execute tools. Missing token usage is omitted.
 
 The gateway validates and fetches the first provider chunk before sending HTTP 200 headers, so initial provider failures retain their mapped HTTP status. After headers are sent, a failure uses a gateway-specific `event: error` with a safe top-level `error` JSON envelope and no `[DONE]`. Clients should treat that event as failure even though HTTP status remains 200. This convention still needs supported-client verification. The upstream stream closes on completion, cancellation, disconnection, or downstream send failure; the shared HTTP client remains open. Proxy buffering and compression behavior need deployment verification.
+
+## Organizer evaluation hooks
+
+`ENABLE_EVAL_HOOKS` defaults to false. When false, both evaluation routes return 404 and are absent from OpenAPI. For a restricted evaluation deployment, set `ENABLE_EVAL_HOOKS=true`, configure `API_KEY_PEPPER`, register at least one provider with explicit capabilities, and pass a trusted `eval_default_target` to `create_app`. Provisioning fails with 503 if any of these are unavailable or the target is unsupported. Disable the hooks outside the evaluation window. The provisioning route has no additional authentication because the retained organizer contract does not specify one; exposing it publicly would allow arbitrary key creation and is a deployment security risk.
+
+`POST /api/eval/team` accepts a JSON object with optional `rpm` (integer 1–10,000, default 60), `budget_inr` (exact rupees with at most two decimal places, 0–1,000,000, default 1,000), and `blocked_topics` (up to 32 nonblank strings of at most 100 characters, default empty). `0` budget is accepted as an explicit setting; no rate, budget, or topic enforcement exists yet. Extra fields and malformed values return a fixed, sanitized 400 error. A successful request returns HTTP 200 `{"api_key":"tomato_..."}` with `Cache-Control: no-store`. These bounds, defaults, status and response envelope are proposed local assumptions because the retained organizer brief does not specify them. Each call creates a new isolated team and key; the key is delivered once, and only its HMAC digest is stored. Evaluation teams and policies are in memory and disappear on restart.
+
+`GET /api/eval/providers` returns HTTP 200 `{"providers":["gemini","groq"]}` when those names are registered, sorted lexically; an empty registry returns `{"providers":[]}`. This envelope is a proposed assumption. Discovery reports configuration, not live availability, and does not contact providers. The future `X-Tomato-Chaos: fail-provider=<name>` header is currently inert. Stage 3 routing should interpret it only per request in restricted evaluation mode and inject a failure before provider dispatch so fallback can be tested without changing global provider state. No chaos-driven fallback exists yet.
 
 ## Tool calling
 
@@ -53,4 +61,4 @@ Without `--execute`, every capability is `SKIPPED` and no provider call occurs. 
 
 ## Current limitations
 
-Production PostgreSQL authentication persistence, distributed revocation, routing, retries, fallback, budgets, cache, guardrails, organizer evaluation endpoints, workers, frontend, and deployment remain future work. The complete M1 milestone is not finished.
+Production PostgreSQL authentication persistence, distributed revocation, routing, retries, fallback, policy enforcement, cache, guardrails, workers, frontend, and deployment remain future work. The complete M1 milestone is not finished.

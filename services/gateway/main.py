@@ -13,6 +13,8 @@ from services.gateway.api.error_handlers import (
     install_chat_error_handlers,
     unexpected_error_handler,
 )
+from services.gateway.api.eval_hooks import EvaluationPolicyStore
+from services.gateway.api.eval_hooks import router as eval_router
 from services.gateway.api.streaming import STREAM_STATE_KEY
 from services.gateway.auth.dependencies import install_auth_error_handler
 from services.gateway.auth.errors import AuthenticationUnavailableError
@@ -79,6 +81,7 @@ def create_app(
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
     provider_capabilities: Mapping[str, Mapping[str, ModelCapabilities]] | None = None,
     team_defaults: Mapping[str, ResolvedTarget] | None = None,
+    eval_default_target: ResolvedTarget | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -87,6 +90,7 @@ def create_app(
     """
     if http_client is not None and client_factory is not None:
         raise ValueError("provide either http_client or client_factory")
+    configuration = settings if settings is not None else Settings()
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -97,7 +101,6 @@ def create_app(
                 client = (client_factory or _new_client)()
             if not isinstance(client, httpx.AsyncClient):
                 raise TypeError("client_factory must return an HTTPX AsyncClient")
-            configuration = settings if settings is not None else Settings()
             repository = (
                 auth_repository if auth_repository is not None else InMemoryAuthRepository()
             )
@@ -134,6 +137,9 @@ def create_app(
             application.state.provider_registry = registry
             application.state.model_resolver = resolver
             application.state.chat_service = service
+            if configuration.enable_eval_hooks:
+                application.state.eval_policy_store = EvaluationPolicyStore()
+                application.state.eval_default_target = eval_default_target
             yield
         finally:
             application.state.chat_service = None
@@ -145,6 +151,8 @@ def create_app(
     install_auth_error_handler(application)
     install_chat_error_handlers(application)
     application.include_router(chat_router)
+    if configuration.enable_eval_hooks:
+        application.include_router(eval_router)
 
     @application.get("/health/live")
     def live() -> dict[str, str]:

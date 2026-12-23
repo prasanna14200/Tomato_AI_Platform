@@ -52,6 +52,23 @@ class ModelResolver:
             defaults[team_id] = target
         self._explicit = MappingProxyType(explicit)
         self._defaults = MappingProxyType(defaults)
+        self._evaluation_defaults: dict[str, ResolvedTarget] = {}
+
+    def register_evaluation_default(self, team_id: str, target: ResolvedTarget) -> None:
+        """Attach one trusted target to a newly provisioned evaluation team."""
+        validate_identifier(team_id)
+        if team_id in self._defaults or team_id in self._evaluation_defaults:
+            raise ValueError("team default is already configured")
+        if not isinstance(target, ResolvedTarget):
+            raise ValueError("evaluation default must be a ResolvedTarget")
+        registered = self._explicit.get(target.model)
+        if registered != target:
+            raise ValueError("evaluation default is not a registered provider model")
+        self._evaluation_defaults[team_id] = target
+
+    def remove_evaluation_default(self, team_id: str) -> None:
+        """Roll back only a dynamic evaluation default, never a configured one."""
+        self._evaluation_defaults.pop(team_id, None)
 
     def resolve(self, request: ChatCompletionRequest, *, team: AuthenticatedTeam) -> ResolvedTarget:
         if not isinstance(team, AuthenticatedTeam):
@@ -60,6 +77,6 @@ class ModelResolver:
         if target is not None:
             return target
         try:
-            return self._defaults[team.team_id]
+            return self._defaults.get(team.team_id) or self._evaluation_defaults[team.team_id]
         except KeyError:
             raise ChatConfigurationError from None
