@@ -1,6 +1,6 @@
 # Tomato AI Platform
 
-An internal multi-provider LLM gateway planned for about 40 product teams. The current gateway has team-key authentication, Gemini and Groq provider adapters, and a text-only OpenAI-compatible Chat Completions subset with non-streaming and SSE responses. Production persistence, routing policy, and live provider compatibility remain pending.
+An internal multi-provider LLM gateway planned for about 40 product teams. The current gateway has team-key authentication, Gemini and Groq provider adapters, and a text-only OpenAI-compatible Chat Completions subset with non-streaming and SSE responses. Stage 3.1 adds routing contracts and offline candidate discovery; production routing, persistence, and live provider compatibility remain pending.
 
 ## Local setup (Python 3.11)
 
@@ -63,4 +63,6 @@ Without `--execute`, every capability is `SKIPPED` and no provider call occurs. 
 
 ## Current limitations
 
-Production PostgreSQL authentication persistence, distributed revocation, routing, retries, fallback, policy enforcement, cache, guardrails, workers, frontend, and deployment remain future work. The complete M1 milestone is not finished.
+Stage 3.1's `services.gateway.routing` package defines immutable `RoutingPolicy`, `ModelProfile`, `RoutingCandidate`, and `RoutingPlan` values, an in-memory team policy repository, and offline candidate discovery. It is not wired into `ChatService`: the live gateway still uses one static `ModelResolver` target and one provider call. Candidate plans use lexical provider/model order, not cheapest, fastest, or quality ranking. Missing team policy produces an empty plan. Metadata prices are exact INR per million tokens, latency is estimated milliseconds, and quality uses an inclusive 0–100 scale; no real Gemini or Groq values are supplied.
+
+Production PostgreSQL authentication and routing-policy persistence, distributed revocation, ranking, retries, circuit breakers, fallback, health filtering, policy enforcement, chaos injection, cache, guardrails, workers, frontend, and deployment remain future work. The complete M1 milestone is not finished.

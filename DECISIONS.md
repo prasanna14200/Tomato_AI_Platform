@@ -13,6 +13,20 @@
 
 These are design commitments, not implemented production behavior. Deployment and provider assumptions remain unresolved in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
+## Stage 3.1 final routing contract review
+
+- No provider restriction defect was reproduced. `allowed_providers=None` means all registered providers remain eligible for capability checks; an explicit empty collection means none. Unknown but syntactically valid provider names remain in a trusted policy but match no registry entry and cannot add candidates. A missing team policy also yields an empty plan, with `policy=None` to distinguish it from an explicit empty restriction.
+- No cross-model metadata defect was reproduced. `CandidateDiscovery` validates profile-map keys against their `ModelProfile.target` and the registry, snapshots the map, and looks up exact `ResolvedTarget` values. A streamed request with two models retained only the streaming model's price and capabilities. `RoutingPlan` rejects duplicate targets and out-of-order candidate tuples. Standalone `ModelProfile` and `RoutingCandidate` values do not have a registry reference; registration is guaranteed only for candidates emitted by `CandidateDiscovery`.
+- Frozen contracts and tuple/frozenset snapshots prevented caller-owned policy/profile collections from changing stored plans or repository records. Added regressions reject boolean monetary, latency, and quality inputs, invalid or absent metric provenance, negative/nonfinite values, and quality outside the inclusive 0–100 range. Decimal zero remains distinct from missing metadata.
+- Candidate discovery still excludes a `ProviderCapabilityError` for one model without discarding other eligible models. A synthetic unexpected `RuntimeError` from capability validation propagates instead of being treated as an ordinary mismatch. Existing offline adapters record zero complete/stream calls. No production routing source change was needed; ranking and execution remain disconnected from chat.
+
+## Stage 3.1 routing foundation decisions
+
+- Routing contracts live in a separate package and are not connected to the production `ChatService` or `ModelResolver`. The chat path still resolves one static target and calls one adapter. This preserves explicit-model and unknown-model behavior while later routing work is developed.
+- `RoutingPolicy` accepts only `cheapest`, `fastest`, or `quality` and snapshots an optional trusted allowed-provider set. The in-memory repository validates team IDs, serializes access with an async lock, and returns `None` for a missing policy. No public management route, durable store, cross-process policy propagation, or policy enforcement on chat requests exists yet.
+- `ModelProfile` reuses `ResolvedTarget`. Monetary fields are exact Decimal INR per million input or output tokens; latency is an estimated Decimal millisecond value; quality is Decimal on an inclusive 0–100 scale. Metrics must be finite and non-negative, and quality cannot exceed 100. Missing metadata is `None`, distinct from zero. A metric requires nonblank provenance. No actual Gemini/Groq pricing, latency or quality values are supplied.
+- `CandidateDiscovery` reads only the registered provider/model map and trusted team policy. It calls the existing capability validator for each model, excludes unsupported models individually, and applies the policy's optional provider restriction. Missing policy or no eligible candidate yields an empty immutable plan. Candidate order is lexical by provider and model; it does not implement cheapest, fastest or quality ranking. No provider network call, health tracking, retry, circuit breaker, fallback or chaos injection occurs. Future health filtering can enter after capability validation and before candidates are appended.
+
 ## Stage 2.1 wire-schema decisions
 
 - The schema layer supports a focused OpenAI Chat Completions text subset: system/user/assistant/tool messages, function tools and tool choice, token limits, sampling controls, JSON response modes, non-streaming completions, streaming chunks, usage, and an error envelope. It does not claim full OpenAI API compatibility.

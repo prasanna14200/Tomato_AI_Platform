@@ -19,6 +19,14 @@ PostgreSQL with pgvector is planned for durable records and vectors; Redis for o
 
 Authenticate team key; resolve policy and prompt; apply rate/budget checks and guardrails; select model/provider; check team-isolated cache; call provider with bounded retry/fallback policy; validate output; account for actual usage; emit sanitized versioned trace event; return OpenAI-compatible response or SSE stream. Stage 2.6 implements only authentication, deterministic model selection, capability validation, one provider completion, and response serialization.
 
+## Stage 3.1 routing contracts and candidate boundary
+
+`services.gateway.routing` is an offline planning package. `RoutingPolicy` records one trusted team strategy identifier (`cheapest`, `fastest`, or `quality`) and an optional immutable allowed-provider set. No policy-management HTTP route exists. `InMemoryRoutingPolicyRepository` stores separate per-team policies behind an async lock; records disappear on restart and are not shared across processes. Missing policy fails closed as an empty `RoutingPlan` with `policy=None`. An explicitly empty allowed-provider set also yields no candidates.
+
+`ModelProfile` reuses `ResolvedTarget` and stores optional exact `Decimal` prices in INR per million input/output tokens, optional estimated latency in milliseconds, optional quality score on the inclusive 0–100 scale, and required provenance whenever a metric is present. `None` means unknown and is distinct from Decimal zero. No actual provider price, latency, quality, or live capability is inferred. `RoutingCandidate` pairs a profile with existing `ModelCapabilities`; `RoutingPlan` holds an immutable tuple with unique targets in lexical provider/model order. The lexical order is stable discovery order, not a ranking result.
+
+`CandidateDiscovery` takes registered adapters and trusted team policy, then excludes providers outside the allowed set and individual models that fail the existing capability validator. A different eligible model remains available when another is unsupported. It makes no provider call and performs no health filtering. The eligibility loop is the boundary where a future health snapshot can filter candidates before ranking; health tracking is not implemented. The package is not connected to `ChatService` or `ModelResolver`, so current explicit and unknown-model behavior is unchanged. Ranking, retries, circuit breakers, fallback, and request-scoped chaos injection belong to later Stage 3 work.
+
 ## Organizer API contracts to preserve
 
 | Contract | Required future behavior |
