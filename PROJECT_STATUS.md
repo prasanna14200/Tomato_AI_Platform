@@ -1,5 +1,13 @@
 # Project status
 
+## Stage 2.8: OpenAI-compatible tool-calling verification
+
+Preflight at accepted commit `395b0e4`: clean worktree and **277 passed, one existing Starlette warning in 25.07 seconds** through the approved execution path. Existing schemas, shared provider transport, Gemini/Groq adapters, authenticated chat endpoint, and SSE response layer already implement tool definition, tool choice, tool-call response, tool-result message, and streamed fragment transport. Focused deterministic tests found no production contract defect; no production source file was changed.
+
+Added schema-level tests for multiple functions, JSON Schema parameters, `auto`/`none`/`required`/named choices, malformed definitions and IDs, and unchanged argument strings. Added authenticated gateway roundtrips using the real Gemini and Groq adapters over mock HTTP transports: one and multiple tool calls, preserved IDs across application-supplied results, missing versus reported usage, streamed interleaved fragments followed by a tool-result request, capability rejection before provider I/O, and sanitized malformed-provider errors. The gateway does not execute the synthetic function or business payment operations. Mock results do not verify live provider behavior or account-specific model capabilities.
+
+Final Codex verification through the approved execution path: Ruff format check **57 files already formatted**; Ruff lint **all checks passed**; pytest **316 passed, one existing Starlette warning in 25.44 seconds**; `git diff --check` **exit 0** with line-ending notices only. Changed Markdown files decode as UTF-8 without BOM or null bytes. A filename-only credential-pattern scan found no matches. Remaining: live Gemini/Groq tool compatibility and `tool_choice` behavior; application-side argument validation and tool execution in the future refund application; broader PII guardrails; organizer evaluation hooks and deployment verification. No dependency, live provider request, commit, push, or Stage 2.9 work was added.
+
 ## Stage 2.7 final stream lifecycle review
 
 Preflight at accepted commit `665fccf`: clean worktree and **266 passed, one existing Starlette warning in 27.00 seconds** through the approved execution path. Focused regressions reproduced three gaps: cancellation during `OwnedStreamingResponse.aclose` could mark a still-open upstream as closed; an exception raised during cleanup could mask a preceding provider protocol failure; and a client disconnect during first-chunk prefetch did not stop the blocked upstream operation.
