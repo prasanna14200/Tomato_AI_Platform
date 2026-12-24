@@ -13,6 +13,15 @@
 
 These are design commitments, not implemented production behavior. Deployment and provider assumptions remain unresolved in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
+## Stage 3.2 request-aware cheapest routing decisions
+
+- Final review reproduced caller-context-dependent overflow for a valid maximum-bound cost. `estimate_cost_inr()` now uses a fresh 64-digit, round-half-even Decimal context with exponent limits -100 to 100 and traps `Inexact`; zero-price exponents are normalized before arithmetic. The general `ModelProfile` contract permits finite nonnegative Decimal metadata; the tighter magnitude and nonzero scale bounds apply when ranking.
+- Final regressions confirm ranked candidates match discovery candidates including metadata, duplicate targets and invalid scores fail, caller-owned candidate lists cannot mutate plans, and cheapest scores equal estimated costs. Model-facing tool choice and aliased JSON Schema data affect the input heuristic. The heuristic is not an exact tokenizer or guaranteed conservative context-window bound; output limits are estimation inputs, not proof of provider enforcement or actual generation length.
+
+- A standalone immutable `TokenEstimate` distinguishes input heuristic from output token limit. The estimator serializes model-facing messages, tool definitions/calls/results and response-format data as canonical UTF-8 JSON, counts ceil(bytes/4), and adds four tokens per message plus two per request. It excludes transport flags, credentials and sampling controls. Explicit `max_tokens` or `max_completion_tokens` wins over a configurable default of 256. Counts are bounded at one billion; the result is not exact tokenizer output or predicted actual usage.
+- Cheapest ranking consumes Stage 3.1's lexical eligible plan without mutating it. It excludes candidates missing either price, accepts legitimate Decimal zero, computes exact INR estimated cost with a 64-digit context and inexact trap, and sorts by cost with provider/model lexical ties. Supported prices are zero through INR one billion per million tokens with no more than 18 fractional digits for nonzero prices; unsupported bounds raise rather than silently round. `RankedPlan` stores a separate immutable policy-ordered candidate tuple and retains the discovery plan.
+- No real Gemini or Groq pricing was introduced; tests use synthetic Decimal metadata. Cheapest ranking remains offline and disconnected from production `ChatService` and `ModelResolver`. Future fastest/quality strategies, fallback execution, health tracking, and Stage 4 accounting from actual provider usage remain separate work.
+
 ## Stage 3.1 final routing contract review
 
 - No provider restriction defect was reproduced. `allowed_providers=None` means all registered providers remain eligible for capability checks; an explicit empty collection means none. Unknown but syntactically valid provider names remain in a trusted policy but match no registry entry and cannot add candidates. A missing team policy also yields an empty plan, with `policy=None` to distinguish it from an explicit empty restriction.

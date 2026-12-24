@@ -27,6 +27,18 @@ Authenticate team key; resolve policy and prompt; apply rate/budget checks and g
 
 `CandidateDiscovery` takes registered adapters and trusted team policy, then excludes providers outside the allowed set and individual models that fail the existing capability validator. A different eligible model remains available when another is unsupported. It makes no provider call and performs no health filtering. The eligibility loop is the boundary where a future health snapshot can filter candidates before ranking; health tracking is not implemented. The package is not connected to `ChatService` or `ModelResolver`, so current explicit and unknown-model behavior is unchanged. Ranking, retries, circuit breakers, fallback, and request-scoped chaos injection belong to later Stage 3 work.
 
+## Stage 3.2 standalone cheapest ranking
+
+The token-count bounds below are software contracts, not provider context windows. The input estimate is neither an exact tokenizer nor a guaranteed conservative budget bound. The output limit is an estimation input, not proof of the provider's actual generation limit or length. Ranked cost is not a billing record. Tool choice and aliased JSON Schema fields are included in the model-facing estimate.
+
+Cost calculation uses a fresh 64-digit, round-half-even Decimal context with exponent limits -100 to 100 and an `Inexact` trap, independent of caller context. Nonzero ranking prices must have at most 18 fractional digits; zero prices may carry any exponent and are normalized before arithmetic. Generic `ModelProfile` values permit any finite nonnegative Decimal, while ranking applies its documented magnitude and scale bounds.
+
+`TokenEstimate` holds a nonnegative heuristic input count and an output-token **limit**, each capped at one billion. `estimate_tokens()` serializes only model-facing message, tool and response-format fields with stable JSON ordering and UTF-8, counts one token per four bytes rounded up, then adds four tokens per message and two per request. It includes system/user/assistant history, tool definitions and parameters, assistant tool-call arguments, tool responses, and JSON Schema response formats. It omits transport and authentication fields. The output bound comes from `max_tokens`, `max_completion_tokens`, or a configurable positive default of 256. The heuristic is deterministic and Unicode-aware but not an exact provider tokenizer or predicted output usage.
+
+`estimate_cost_inr()` computes `(input_tokens × input_inr_per_million_tokens + output_limit × output_inr_per_million_tokens) / 1,000,000` using Decimal with an inexact-arithmetic trap. Supported ranking prices are zero through INR 1,000,000,000 per million tokens with at most 18 fractional digits for nonzero prices; out-of-range metadata raises a configuration error instead of silently rounding. Missing input or output price makes a candidate unrankable; Decimal zero remains valid. The amount is a request-size estimate using an output limit, not actual billing or a Stage 4 budget debit.
+
+`rank_cheapest()` accepts only a `cheapest` discovery plan, prices each eligible candidate, excludes incomplete pricing, then sorts by exact estimated cost and lexical provider/model ties. It returns an immutable `RankedPlan` that retains the original lexical `RoutingPlan`; an all-unpriced or empty discovery plan yields an empty ranked tuple. The generic ranked contract can carry future strategy scores, but fastest and quality ranking are not implemented. The code makes no provider request and is not connected to `ChatService`; retries, fallback, circuit breakers, health tracking, chaos injection, and actual budget accounting remain deferred.
+
 ## Organizer API contracts to preserve
 
 | Contract | Required future behavior |
