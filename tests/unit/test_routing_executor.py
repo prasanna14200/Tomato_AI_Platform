@@ -8,16 +8,26 @@ from decimal import Decimal
 import anyio
 import pytest
 
+from services.gateway.api.chaos import ChaosAuthorizationError, authorize_chaos_header
+from services.gateway.api.eval_hooks import EvaluationPolicy, EvaluationPolicyStore
 from services.gateway.api.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
 )
+from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
-from services.gateway.providers.errors import ProviderAuthenticationError, ProviderTimeoutError
+from services.gateway.providers.errors import (
+    ProviderAuthenticationError,
+    ProviderProtocolError,
+    ProviderTimeoutError,
+)
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing import (
+    ChaosDirective,
+    ChaosDirectiveError,
+    ChaosEvidence,
     CircuitBreakerPolicy,
     CircuitState,
     InMemoryCircuitBreaker,
@@ -29,6 +39,8 @@ from services.gateway.routing import (
     RoutingPlan,
     RoutingPolicy,
     TokenEstimate,
+    classify_failure,
+    parse_chaos_header,
 )
 from services.gateway.routing.executor import (
     AttemptRecord,
@@ -191,6 +203,8 @@ async def complete(
     authorize=allow,
     replay_permitted=True,
     req=None,
+    chaos=None,
+    on_synthetic=None,
 ):
     return await executor.complete(
         req or request(),
@@ -198,6 +212,8 @@ async def complete(
         authorize=authorize,
         committed=uncommitted,
         replay_permitted=replay_permitted,
+        chaos=chaos,
+        on_synthetic=on_synthetic,
     )
 
 
@@ -209,6 +225,8 @@ def stream(
     authorize=allow,
     replay_permitted=True,
     req=None,
+    chaos=None,
+    on_synthetic=None,
 ):
     return executor.stream(
         req or request(stream=True),
@@ -216,6 +234,8 @@ def stream(
         authorize=authorize,
         committed=uncommitted,
         replay_permitted=replay_permitted,
+        chaos=chaos,
+        on_synthetic=on_synthetic,
     )
 
 
@@ -1313,3 +1333,477 @@ async def test_stream_cleanup_failure_preserves_original_provider_error(caplog):
     assert second.stream_calls == 0
     assert (await breaker.snapshot("gemini")).in_flight == 0
     assert "synthetic-sensitive-marker" not in caplog.text
+
+
+def test_chaos_header_is_exact_bounded_and_registered():
+    registry = ProviderRegistry()
+    registry.register(Adapter("gemini", "model-a"))
+    assert parse_chaos_header([], registry) is None
+    assert parse_chaos_header([(b"X-Tomato-Chaos", b"fail-provider=gemini")], registry) == (
+        ChaosDirective("gemini")
+    )
+    bad = (
+        b"",
+        b"fail-provider=",
+        b"fail-provider=groq",
+        b"fail-provider=*",
+        b"fail-provider=Gemini",
+        b"fail-provider=gemini ",
+        b" fail-provider=gemini",
+        b"fail-provider=gemini,fail-provider=groq",
+        b"fail-provider=gemini;other=1",
+        b"disconnect=gemini",
+        b"fail-provider=" + b"x" * 100,
+        b"fail-provider=\xff",
+    )
+    for value in bad:
+        with pytest.raises(ChaosDirectiveError) as error:
+            parse_chaos_header([(b"x-tomato-chaos", value)], registry)
+        if value:
+            assert value.decode("latin1") not in str(error.value)
+    with pytest.raises(ChaosDirectiveError):
+        parse_chaos_header([(b"x-tomato-chaos", b"fail-provider=gemini")] * 2, registry)
+    with pytest.raises(ChaosDirectiveError):
+        parse_chaos_header(
+            [
+                (b"X-Tomato-Chaos", b"fail-provider=gemini"),
+                (b"x-tomato-chaos", b"fail-provider=gemini"),
+            ],
+            registry,
+        )
+    with pytest.raises(ChaosDirectiveError):
+        parse_chaos_header([(b"X-Tomato-Chaos ", b"fail-provider=gemini")], registry)
+    with pytest.raises(ChaosDirectiveError):
+        parse_chaos_header([(b"x-tomato-chaos", b"fail-provider=gemini,groq")], registry)
+
+
+def test_chaos_authorization_requires_enabled_authenticated_policy_member():
+    registry = ProviderRegistry()
+    registry.register(Adapter("gemini", "model-a"))
+    raw = [(b"x-tomato-chaos", b"fail-provider=gemini")]
+    policies = EvaluationPolicyStore()
+    policies.store("eval_one", EvaluationPolicy(60, 1000, ()))
+    evaluation = AuthenticatedTeam("eval_one", "Evaluation team", "key_one")
+    ordinary = AuthenticatedTeam("ordinary", "Ordinary team", "key_two")
+    forged_prefix = AuthenticatedTeam("eval_unprovisioned", "Other team", "key_three")
+    assert authorize_chaos_header(
+        raw, registry, enable_eval_hooks=True, team=evaluation, policies=policies
+    ) == ChaosDirective("gemini")
+    for enabled, team, store in (
+        (False, evaluation, policies),
+        (True, ordinary, policies),
+        (True, forged_prefix, policies),
+        (True, None, policies),
+        (True, evaluation, None),
+    ):
+        with pytest.raises(ChaosAuthorizationError, match="unavailable"):
+            authorize_chaos_header(
+                raw, registry, enable_eval_hooks=enabled, team=team, policies=store
+            )
+    assert (
+        authorize_chaos_header([], registry, enable_eval_hooks=False, team=None, policies=None)
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_chaos_authorization_keeps_team_membership_isolated():
+    registry = ProviderRegistry()
+    registry.register(Adapter("gemini", "model-a"))
+    policies = EvaluationPolicyStore()
+    policies.store("eval_one", EvaluationPolicy(60, 1000, ()))
+    raw = [(b"x-tomato-chaos", b"fail-provider=gemini")]
+    ready = (asyncio.Event(), asyncio.Event())
+    release = asyncio.Event()
+
+    async def decide(team, index):
+        ready[index].set()
+        await release.wait()
+        try:
+            return authorize_chaos_header(
+                raw, registry, enable_eval_hooks=True, team=team, policies=policies
+            )
+        except ChaosAuthorizationError:
+            return None
+
+    allowed = asyncio.create_task(
+        decide(AuthenticatedTeam("eval_one", "Evaluation team", "key_one"), 0)
+    )
+    denied = asyncio.create_task(
+        decide(AuthenticatedTeam("ordinary", "Ordinary team", "key_two"), 1)
+    )
+    await asyncio.wait_for(asyncio.gather(*(item.wait() for item in ready)), 1)
+    release.set()
+    assert await allowed == ChaosDirective("gemini")
+    assert await denied is None
+
+
+def test_chaos_metadata_is_bounded_and_immutable():
+    directive = ChaosDirective("gemini")
+    evidence = ChaosEvidence("gemini")
+    with pytest.raises(FrozenInstanceError):
+        directive.provider = "groq"
+    with pytest.raises(FrozenInstanceError):
+        evidence.outcome = "success"
+    for invalid in ("*", "Gemini", "g" * 65):
+        with pytest.raises(ChaosDirectiveError):
+            ChaosDirective(invalid)
+        with pytest.raises(ChaosDirectiveError):
+            ChaosEvidence(invalid)
+    with pytest.raises(ChaosDirectiveError):
+        ChaosEvidence("gemini", "provider_timeout")
+    with pytest.raises(ValueError, match="synthetic failure evidence"):
+        ExecutionUnavailableError([evidence])
+    with pytest.raises(ValueError, match="execution result"):
+        ExecutionResult(
+            response("model-a"),
+            (AttemptRecord("gemini", "model-a", 1, "success", False, False),),
+            [evidence],
+        )
+
+
+def test_direct_stream_rejects_invalid_synthetic_evidence_from_factory():
+    async def events():
+        yield chunk("model-a")
+
+    def bad_factory(_records, synthetic):
+        synthetic.append("synthetic-sensitive-marker")
+        return events()
+
+    output = ExecutionStream(bad_factory, include_synthetic=True)
+    with pytest.raises(ValueError, match="synthetic failure evidence") as error:
+        _ = output.synthetic_failures
+    assert "synthetic-sensitive-marker" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_chaos_primary_falls_back_without_actual_attempt_or_circuit_mutation():
+    executor, breaker, _, waits, first, second, candidates = setup()
+    before = await breaker.snapshot("gemini")
+    second.actions = [response("model-b")]
+    req = request()
+    ranked = plan(candidates, "gemini", "groq")
+    result = await executor.complete(
+        req,
+        ranked,
+        authorize=allow,
+        committed=uncommitted,
+        replay_permitted=False,
+        chaos=ChaosDirective("gemini"),
+    )
+    assert (first.calls, second.calls, waits) == (0, 1, [])
+    assert result.response.model == "model-b"
+    assert result.attempts == (AttemptRecord("groq", "model-b", 1, "success", False, False),)
+    assert result.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert await breaker.snapshot("gemini") == before
+    assert req.model == "auto" and ranked.candidates[0].target.provider == "gemini"
+    assert "gemini" not in repr(result.synthetic_failures[0])
+
+
+@pytest.mark.asyncio
+async def test_chaos_explicit_target_has_no_substitution_or_actual_attempt():
+    executor, breaker, _, _, first, second, candidates = setup()
+    with pytest.raises(ExecutionUnavailableError) as error:
+        await complete(
+            executor,
+            candidates,
+            ordered=("gemini",),
+            req=request(model="model-a"),
+            chaos=ChaosDirective("gemini"),
+        )
+    assert error.value.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert (first.calls, second.calls) == (0, 0)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    with pytest.raises(ValueError, match="explicit model"):
+        await complete(
+            executor,
+            candidates,
+            req=request(model="model-a"),
+            chaos=ChaosDirective("gemini"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_chaos_absent_or_unvisited_provider_does_not_change_plan():
+    executor, _, _, _, first, second, candidates = setup()
+    first.actions = [response("model-a"), response("model-a")]
+    without = await complete(executor, candidates)
+    with_unvisited = await complete(executor, candidates, chaos=ChaosDirective("groq"))
+    assert (first.calls, second.calls) == (2, 0)
+    assert without.synthetic_failures == with_unvisited.synthetic_failures == ()
+    assert without.attempts == with_unvisited.attempts
+    second.actions = [response("model-b")]
+    absent = await complete(executor, candidates, ordered=("groq",), chaos=ChaosDirective("gemini"))
+    assert absent.synthetic_failures == () and absent.response.model == "model-b"
+
+
+@pytest.mark.asyncio
+async def test_chaos_injected_alternative_does_not_replay_real_failure():
+    executor, breaker, _, waits, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 30)
+    )
+    first.actions = [ProviderTimeoutError("gemini")]
+    before = await breaker.snapshot("groq")
+    observed = []
+    with pytest.raises(ProviderTimeoutError):
+        await complete(
+            executor,
+            candidates,
+            chaos=ChaosDirective("groq"),
+            on_synthetic=observed.append,
+        )
+    assert (first.calls, second.calls, waits) == (1, 0, [])
+    assert await breaker.snapshot("groq") == before
+    assert observed == [ChaosEvidence("groq")]
+
+
+@pytest.mark.asyncio
+async def test_chaos_observer_error_preserves_prior_provider_failure(caplog):
+    executor, breaker, _, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 30)
+    )
+    first.actions = [ProviderTimeoutError("gemini")]
+
+    def broken(_event):
+        raise RuntimeError("synthetic-sensitive-marker")
+
+    with pytest.raises(ProviderTimeoutError):
+        await complete(executor, candidates, chaos=ChaosDirective("groq"), on_synthetic=broken)
+    assert (first.calls, second.calls) == (1, 0)
+    assert (await breaker.snapshot("groq")).in_flight == 0
+    assert "synthetic-sensitive-marker" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_chaos_observer_deadline_expiry_precedes_no_candidate_error():
+    executor, _, clock, _, first, _, candidates = setup(policy=ExecutionPolicy(RetryPolicy(), 4, 1))
+
+    def expire(_event):
+        clock.now = 1.0
+
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(
+            executor,
+            candidates,
+            ordered=("gemini",),
+            chaos=ChaosDirective("gemini"),
+            on_synthetic=expire,
+        )
+    assert first.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_chaos_observer_cancellation_propagates_without_provider_or_permit():
+    executor, breaker, _, _, first, second, candidates = setup()
+
+    def cancel(_event):
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await complete(executor, candidates, chaos=ChaosDirective("gemini"), on_synthetic=cancel)
+    assert (first.calls, second.calls) == (0, 0)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_untrusted_or_unregistered_chaos_directive_fails_before_io():
+    executor, _, _, _, first, second, candidates = setup()
+    for invalid in ("gemini", ChaosDirective("unknown")):
+        with pytest.raises(ValueError, match="chaos"):
+            await complete(executor, candidates, chaos=invalid)
+    assert (first.calls, second.calls) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_chaos_observer_failure_is_logged_safely_and_fallback_continues(caplog):
+    executor, breaker, _, _, first, second, candidates = setup()
+    second.actions = [response("model-b")]
+
+    def broken(_event):
+        raise RuntimeError("synthetic-sensitive-marker")
+
+    result = await complete(
+        executor, candidates, chaos=ChaosDirective("gemini"), on_synthetic=broken
+    )
+    assert result.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert "Chaos evidence observer failed; internal_error" in caplog.text
+    assert "synthetic-sensitive-marker" not in caplog.text
+    assert (first.calls, second.calls) == (0, 1)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_chaos_skips_all_models_of_injected_provider_once():
+    executor, _, _, _, first, second, candidates = setup()
+    first.extra_models["model-c"] = CAPS
+    candidates["gemini2"] = RoutingCandidate(
+        ModelProfile(ResolvedTarget("gemini", "model-c")), CAPS
+    )
+    second.actions = [response("model-b")]
+    observed = []
+    result = await complete(
+        executor,
+        candidates,
+        ordered=("gemini", "gemini2", "groq"),
+        chaos=ChaosDirective("gemini"),
+        on_synthetic=observed.append,
+    )
+    assert (first.calls, second.calls) == (0, 1)
+    assert result.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert observed == [ChaosEvidence("gemini")]
+    assert len(result.attempts) == 1 and result.attempts[0].sequence == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["closed", "open", "half_open"])
+async def test_chaos_does_not_mutate_any_circuit_state(state):
+    executor, breaker, clock, _, first, _, candidates = setup(
+        breaker_policy=CircuitBreakerPolicy(1, 5)
+    )
+    recovery = None
+    if state != "closed":
+        permit = (await breaker.acquire("gemini")).permit
+        await breaker.record_failure(permit, classify_failure(ProviderTimeoutError("gemini")))
+        if state == "half_open":
+            clock.now = 5.0
+            recovery = (await breaker.acquire("gemini")).permit
+    before = await breaker.snapshot("gemini")
+    with pytest.raises(ExecutionUnavailableError):
+        await complete(executor, candidates, ordered=("gemini",), chaos=ChaosDirective("gemini"))
+    assert await breaker.snapshot("gemini") == before
+    assert first.calls == 0
+    if recovery is not None:
+        assert await breaker.record_success(recovery)
+        assert (await breaker.snapshot("gemini")).state is CircuitState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_real_failure_still_updates_circuit_after_chaos_request():
+    executor, breaker, _, _, first, _, candidates = setup(breaker_policy=CircuitBreakerPolicy(1, 5))
+    with pytest.raises(ExecutionUnavailableError):
+        await complete(executor, candidates, ordered=("gemini",), chaos=ChaosDirective("gemini"))
+    first.actions = [ProviderTimeoutError("gemini")]
+    with pytest.raises(ProviderTimeoutError):
+        await complete(executor, candidates, ordered=("gemini",))
+    assert (await breaker.snapshot("gemini")).state is CircuitState.OPEN
+
+
+@pytest.mark.asyncio
+async def test_chaos_alternative_still_requires_authorization_and_deadline():
+    executor, breaker, clock, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(), 1, 1)
+    )
+
+    async def deny(_target, _sequence):
+        return False
+
+    with pytest.raises(ExecutionAuthorizationError):
+        await complete(executor, candidates, authorize=deny, chaos=ChaosDirective("gemini"))
+    assert (first.calls, second.calls) == (0, 0)
+    assert (await breaker.snapshot("groq")).in_flight == 0
+    clock.now = 0.0
+
+    async def expire(_target, _sequence):
+        clock.now = 1.0
+        return True
+
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates, authorize=expire, chaos=ChaosDirective("gemini"))
+    assert second.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_chaos_stream_fallback_and_early_close_own_permit():
+    executor, breaker, _, _, first, second, candidates = setup()
+    second.stream_actions = [[chunk("model-b"), chunk("model-b", finish="stop")]]
+    output = stream(executor, candidates, chaos=ChaosDirective("gemini"), replay_permitted=False)
+    assert (await anext(output)).model == "model-b"
+    assert output.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert output.attempts == ()
+    await output.aclose()
+    assert output.attempts[0].outcome == "abandoned"
+    assert output.attempts[0].fallback is False
+    assert (first.stream_calls, second.stream_calls) == (0, 1)
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_chaos_stream_terminal_failure_retains_evidence_without_success():
+    executor, breaker, _, _, first, second, candidates = setup()
+    second.stream_actions = [[chunk("model-b")]]
+    output = stream(executor, candidates, chaos=ChaosDirective("gemini"))
+    assert (await anext(output)).model == "model-b"
+    with pytest.raises(ProviderProtocolError):
+        await anext(output)
+    assert output.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert output.attempts[-1].outcome == "provider_protocol_error"
+    assert (first.stream_calls, second.stream_calls) == (0, 1)
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_chaos_stream_observer_cancellation_retains_evidence_without_permit():
+    executor, breaker, _, _, first, second, candidates = setup()
+
+    def cancel(_event):
+        raise asyncio.CancelledError
+
+    output = stream(executor, candidates, chaos=ChaosDirective("gemini"), on_synthetic=cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await anext(output)
+    assert output.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert output.attempts == ()
+    assert (first.stream_calls, second.stream_calls) == (0, 0)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_chaos_and_normal_requests_are_isolated():
+    executor, breaker, _, _, first, second, candidates = setup()
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+
+    async def gemini_action():
+        entered[0].set()
+        await release.wait()
+        return response("model-a")
+
+    async def groq_action():
+        entered[1].set()
+        await release.wait()
+        return response("model-b")
+
+    first.actions = [gemini_action]
+    second.actions = [groq_action]
+    chaos_task = asyncio.create_task(complete(executor, candidates, chaos=ChaosDirective("gemini")))
+    normal_task = asyncio.create_task(complete(executor, candidates))
+    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered)), 1)
+    release.set()
+    chaos_result, normal_result = await asyncio.gather(chaos_task, normal_task)
+    assert chaos_result.response.model == "model-b"
+    assert normal_result.response.model == "model-a"
+    assert (first.calls, second.calls) == (1, 1)
+    assert chaos_result.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert normal_result.synthetic_failures == ()
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_different_chaos_targets_are_request_local():
+    executor, _, _, _, first, second, candidates = setup()
+    first.actions = [response("model-a")]
+    second.actions = [response("model-b")]
+    gemini, groq = await asyncio.gather(
+        complete(executor, candidates, chaos=ChaosDirective("gemini")),
+        complete(
+            executor,
+            candidates,
+            ordered=("groq", "gemini"),
+            chaos=ChaosDirective("groq"),
+        ),
+    )
+    assert gemini.response.model == "model-b"
+    assert groq.response.model == "model-a"
+    assert gemini.synthetic_failures == (ChaosEvidence("gemini"),)
+    assert groq.synthetic_failures == (ChaosEvidence("groq"),)
+    assert (first.calls, second.calls) == (1, 1)

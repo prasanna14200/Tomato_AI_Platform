@@ -1,6 +1,7 @@
 """Foundational routing contracts, separate from the current chat execution path."""
 
 from .backoff import RetryPolicy, RetrySchedule, calculate_backoff_delay, schedule_retry
+from .chaos import ChaosDirective, ChaosDirectiveError, ChaosEvidence, parse_chaos_header
 from .circuit_breaker import (
     CircuitAdmission,
     CircuitBreakerPolicy,
@@ -36,6 +37,9 @@ from .router import CandidateDiscovery
 
 __all__ = [
     "AttemptRecord",
+    "ChaosDirective",
+    "ChaosDirectiveError",
+    "ChaosEvidence",
     "CandidateDiscovery",
     "CircuitAdmission",
     "CircuitBreakerPolicy",
@@ -72,5 +76,6 @@ __all__ = [
     "rank_cheapest",
     "rank_fastest",
     "rank_quality",
+    "parse_chaos_header",
     "schedule_retry",
 ]

@@ -26,6 +26,7 @@ from services.gateway.providers.errors import (
 from services.gateway.providers.registry import ProviderRegistry
 
 from .backoff import RetryPolicy, schedule_retry
+from .chaos import ChaosDirective, ChaosEvidence
 from .circuit_breaker import CircuitPermit, InMemoryCircuitBreaker
 from .policies import RankedPlan
 from .retry import RetryClassification, classify_failure, evaluate_retry
@@ -53,8 +54,15 @@ _OUTCOMES = frozenset(
 
 
 class ExecutionUnavailableError(RuntimeError):
-    def __init__(self) -> None:
+    def __init__(self, synthetic_failures: tuple[ChaosEvidence, ...] = ()) -> None:
+        if (
+            type(synthetic_failures) is not tuple
+            or len(synthetic_failures) > 1
+            or any(type(item) is not ChaosEvidence for item in synthetic_failures)
+        ):
+            raise ValueError("invalid synthetic failure evidence")
         super().__init__("No eligible provider attempt is available.")
+        self.synthetic_failures = synthetic_failures
 
 
 class ExecutionAuthorizationError(RuntimeError):
@@ -122,6 +130,7 @@ class AttemptRecord:
 class ExecutionResult:
     response: ChatCompletionResponse = field(repr=False)
     attempts: tuple[AttemptRecord, ...]
+    synthetic_failures: tuple[ChaosEvidence, ...] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -130,6 +139,9 @@ class ExecutionResult:
             or not self.attempts
             or len(self.attempts) > 32
             or any(type(item) is not AttemptRecord for item in self.attempts)
+            or type(self.synthetic_failures) is not tuple
+            or len(self.synthetic_failures) > 1
+            or any(type(item) is not ChaosEvidence for item in self.synthetic_failures)
         ):
             raise ValueError("invalid execution result")
         if (
@@ -150,12 +162,19 @@ class ExecutionStream:
 
     def __init__(
         self,
-        events_factory: Callable[[list[AttemptRecord]], AsyncIterator[ChatCompletionChunk]],
+        events_factory: Callable[..., AsyncIterator[ChatCompletionChunk]],
+        *,
+        include_synthetic: bool = False,
     ) -> None:
-        if not callable(events_factory):
+        if not callable(events_factory) or type(include_synthetic) is not bool:
             raise ValueError("stream events factory must be callable")
         self._records: list[AttemptRecord] = []
-        events = events_factory(self._records)
+        self._synthetic: list[ChaosEvidence] = []
+        events = (
+            events_factory(self._records, self._synthetic)
+            if include_synthetic
+            else events_factory(self._records)
+        )
         if not callable(getattr(events, "__anext__", None)) or not callable(
             getattr(events, "aclose", None)
         ):
@@ -165,6 +184,13 @@ class ExecutionStream:
     @property
     def attempts(self) -> tuple[AttemptRecord, ...]:
         return tuple(self._records)
+
+    @property
+    def synthetic_failures(self) -> tuple[ChaosEvidence, ...]:
+        evidence = tuple(self._synthetic)
+        if len(evidence) > 1 or any(type(item) is not ChaosEvidence for item in evidence):
+            raise ValueError("invalid synthetic failure evidence")
+        return evidence
 
     def __aiter__(self) -> "ExecutionStream":
         return self
@@ -378,6 +404,31 @@ class ResilienceExecutor:
             raise ValueError("replay permission must be boolean")
         return value
 
+    def _validated_chaos(self, directive: ChaosDirective | None) -> ChaosDirective | None:
+        if directive is None:
+            return None
+        if type(directive) is not ChaosDirective:
+            raise ValueError("invalid trusted chaos directive")
+        try:
+            self._registry.get(directive.provider)
+        except LookupError:
+            raise ValueError("chaos provider is not registered") from None
+        return directive
+
+    @staticmethod
+    def _record_synthetic(
+        provider: str,
+        evidence: list[ChaosEvidence],
+        observer: Callable[[ChaosEvidence], None] | None,
+    ) -> None:
+        event = ChaosEvidence(provider)
+        evidence.append(event)
+        if observer is not None:
+            try:
+                observer(event)
+            except Exception:
+                _logger.error("Chaos evidence observer failed; internal_error")
+
     async def _admit(
         self,
         target: ResolvedTarget,
@@ -462,6 +513,8 @@ class ResilienceExecutor:
         authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
+        chaos: ChaosDirective | None = None,
+        on_synthetic: Callable[[ChaosEvidence], None] | None = None,
     ) -> ExecutionResult:
         """Execute sequential ranked completions with bounded retry and fallback."""
         if (
@@ -473,16 +526,32 @@ class ResilienceExecutor:
             raise ValueError("invalid completion execution inputs")
         if type(replay_permitted) is not bool and not callable(replay_permitted):
             raise ValueError("replay_permitted must be boolean or callback")
+        if on_synthetic is not None and not callable(on_synthetic):
+            raise ValueError("chaos evidence observer must be callable")
         deadline = self._deadline()
+        chaos = self._validated_chaos(chaos)
         candidates = await self._timed(deadline, lambda: self._candidates(request, plan))
         if not candidates:
             raise ExecutionUnavailableError
         records: list[AttemptRecord] = []
+        synthetic: list[ChaosEvidence] = []
         last_error: ProviderError | None = None
         failed_providers: set[str] = set()
         for target, adapter in candidates:
             if target.provider in failed_providers:
                 continue  # Provider-wide quota and health scope; no same-provider fallback.
+            if chaos is not None and target.provider == chaos.provider:
+                self._remaining(deadline)
+                if records and (
+                    self._committed(committed) or not self._replay_allowed(replay_permitted)
+                ):
+                    if last_error is not None:
+                        raise last_error
+                    raise ExecutionUnavailableError(tuple(synthetic))
+                self._record_synthetic(target.provider, synthetic, on_synthetic)
+                self._remaining(deadline)
+                failed_providers.add(target.provider)
+                continue
             for local in range(1, self._policy.retry.max_attempts + 1):
                 if records and (
                     self._committed(committed) or not self._replay_allowed(replay_permitted)
@@ -577,10 +646,10 @@ class ResilienceExecutor:
                             bool(records) and local == 1,
                         )
                     )
-                    return ExecutionResult(response, tuple(records))
+                    return ExecutionResult(response, tuple(records), tuple(synthetic))
         if last_error is not None:
             raise last_error
-        raise ExecutionUnavailableError
+        raise ExecutionUnavailableError(tuple(synthetic))
 
     def stream(
         self,
@@ -590,6 +659,8 @@ class ResilienceExecutor:
         authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
+        chaos: ChaosDirective | None = None,
+        on_synthetic: Callable[[ChaosEvidence], None] | None = None,
     ) -> ExecutionStream:
         """Return an owned stream; its first yield ends transparent replay."""
         if (
@@ -601,10 +672,21 @@ class ResilienceExecutor:
             raise ValueError("invalid streaming execution inputs")
         if type(replay_permitted) is not bool and not callable(replay_permitted):
             raise ValueError("replay_permitted must be boolean or callback")
+        if on_synthetic is not None and not callable(on_synthetic):
+            raise ValueError("chaos evidence observer must be callable")
         return ExecutionStream(
-            lambda records: self._stream_events(
-                request, plan, authorize, committed, replay_permitted, records
-            )
+            lambda records, synthetic: self._stream_events(
+                request,
+                plan,
+                authorize,
+                committed,
+                replay_permitted,
+                records,
+                synthetic,
+                chaos,
+                on_synthetic,
+            ),
+            include_synthetic=True,
         )
 
     async def _stream_events(
@@ -615,8 +697,12 @@ class ResilienceExecutor:
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
         records: list[AttemptRecord],
+        synthetic: list[ChaosEvidence],
+        chaos: ChaosDirective | None,
+        on_synthetic: Callable[[ChaosEvidence], None] | None,
     ) -> AsyncIterator[ChatCompletionChunk]:
         deadline = self._deadline()
+        chaos = self._validated_chaos(chaos)
         candidates = await self._timed(deadline, lambda: self._candidates(request, plan))
         if not candidates:
             raise ExecutionUnavailableError
@@ -624,6 +710,18 @@ class ResilienceExecutor:
         failed_providers: set[str] = set()
         for target, adapter in candidates:
             if target.provider in failed_providers:
+                continue
+            if chaos is not None and target.provider == chaos.provider:
+                self._remaining(deadline)
+                if records and (
+                    self._committed(committed) or not self._replay_allowed(replay_permitted)
+                ):
+                    if last_error is not None:
+                        raise last_error
+                    raise ExecutionUnavailableError(tuple(synthetic))
+                self._record_synthetic(target.provider, synthetic, on_synthetic)
+                self._remaining(deadline)
+                failed_providers.add(target.provider)
                 continue
             for local in range(1, self._policy.retry.max_attempts + 1):
                 if records and (
@@ -747,4 +845,4 @@ class ResilienceExecutor:
                     raise
         if last_error is not None:
             raise last_error
-        raise ExecutionUnavailableError
+        raise ExecutionUnavailableError(tuple(synthetic))
