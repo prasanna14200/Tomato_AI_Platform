@@ -1,6 +1,14 @@
 """Foundational routing contracts, separate from the current chat execution path."""
 
 from .backoff import RetryPolicy, RetrySchedule, calculate_backoff_delay, schedule_retry
+from .circuit_breaker import (
+    CircuitAdmission,
+    CircuitBreakerPolicy,
+    CircuitPermit,
+    CircuitSnapshot,
+    CircuitState,
+    InMemoryCircuitBreaker,
+)
 from .estimator import TokenEstimate, estimate_tokens
 from .models import ModelProfile, RoutingCandidate, RoutingPlan, RoutingPolicy
 from .policies import (
@@ -17,7 +25,13 @@ from .router import CandidateDiscovery
 
 __all__ = [
     "CandidateDiscovery",
+    "CircuitAdmission",
+    "CircuitBreakerPolicy",
+    "CircuitPermit",
+    "CircuitSnapshot",
+    "CircuitState",
     "InMemoryRoutingPolicyRepository",
+    "InMemoryCircuitBreaker",
     "ModelProfile",
     "RankedCandidate",
     "RankedPlan",
