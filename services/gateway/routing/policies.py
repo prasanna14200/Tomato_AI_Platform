@@ -1,4 +1,4 @@
-"""Pure cheapest-policy ranking over an already eligible discovery plan."""
+"""Pure policy ranking over an already eligible discovery plan."""
 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact, localcontext
@@ -13,7 +13,7 @@ _MILLION = Decimal("1000000")
 
 @dataclass(frozen=True, slots=True)
 class RankedCandidate:
-    """One candidate with a policy-specific ascending sort score."""
+    """One candidate with an ascending score: INR cost or latency milliseconds."""
 
     candidate: RoutingCandidate
     score: Decimal
@@ -99,3 +99,25 @@ def rank_cheapest(plan: RoutingPlan, estimate: TokenEstimate) -> RankedPlan:
             priced.append(RankedCandidate(candidate, score=cost, estimated_cost_inr=cost))
     priced.sort(key=lambda item: (item.score, item.target.provider, item.target.model))
     return RankedPlan(plan, estimate, tuple(priced))
+
+
+def rank_fastest(plan: RoutingPlan, estimate: TokenEstimate) -> RankedPlan:
+    """Order latency-known candidates by estimated milliseconds with lexical ties."""
+    if not isinstance(plan, RoutingPlan) or not isinstance(estimate, TokenEstimate):
+        raise TypeError("plan and estimate have invalid types")
+    if plan.policy is None or plan.policy.strategy != "fastest":
+        raise ValueError("fastest ranking requires a fastest routing policy")
+    ranked: list[RankedCandidate] = []
+    for candidate in plan.candidates:
+        latency = candidate.profile.latency_estimate_ms
+        if latency is None:
+            continue
+        ranked.append(
+            RankedCandidate(
+                candidate,
+                score=latency,
+                estimated_cost_inr=estimate_cost_inr(estimate, candidate.profile),
+            )
+        )
+    ranked.sort(key=lambda item: (item.score, item.target.provider, item.target.model))
+    return RankedPlan(plan, estimate, tuple(ranked))

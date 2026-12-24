@@ -1,4 +1,4 @@
-"""Exact cheapest ranking over lexical, capability-eligible discovery plans."""
+"""Exact cheapest and fastest ranking over eligible discovery plans."""
 
 from dataclasses import FrozenInstanceError
 from decimal import ROUND_DOWN, Decimal, Inexact, localcontext
@@ -17,20 +17,22 @@ from services.gateway.routing import (
     TokenEstimate,
     estimate_cost_inr,
     rank_cheapest,
+    rank_fastest,
 )
 
 CAPS = ModelCapabilities(True, True, False, False, False, False, False, False)
 
 
-def candidate(provider, model, input_price=None, output_price=None):
+def candidate(provider, model, input_price=None, output_price=None, latency=None):
     target = ResolvedTarget(provider, model)
     return RoutingCandidate(
         ModelProfile(
             target,
             input_inr_per_million_tokens=input_price,
             output_inr_per_million_tokens=output_price,
+            latency_estimate_ms=latency,
             metadata_provenance="synthetic-test"
-            if input_price is not None or output_price is not None
+            if input_price is not None or output_price is not None or latency is not None
             else None,
         ),
         CAPS,
@@ -170,3 +172,117 @@ def test_ranked_candidate_rejects_invalid_scores(bad):
         RankedCandidate(original, bad)
     with pytest.raises(ValueError):
         RankedCandidate(original, Decimal(0), bad)
+
+
+def test_fastest_orders_decimal_latency_with_lexical_ties_and_keeps_discovery():
+    a = candidate("gemini", "a", Decimal("1"), Decimal("1"), Decimal("20"))
+    b = candidate("gemini", "b", Decimal("10"), Decimal("10"), Decimal("10"))
+    c = candidate("groq", "c", Decimal("0.1"), Decimal("0.1"), Decimal("10"))
+    estimate = TokenEstimate(10, 10)
+    discovery = plan(a, b, c, strategy="fastest")
+    ranked = rank_fastest(discovery, estimate)
+    assert [item.target for item in ranked.candidates] == [b.target, c.target, a.target]
+    assert [item.score for item in ranked.candidates] == [Decimal(10), Decimal(10), Decimal(20)]
+    assert ranked.candidates[0].estimated_cost_inr == Decimal("0.0002")
+    assert ranked.discovery_plan is discovery and ranked.token_estimate is estimate
+    assert discovery.candidates == (a, b, c)
+    assert ranked.candidates[0].candidate is b
+    assert ranked.candidates[0].candidate.profile.metadata_provenance == "synthetic-test"
+    with pytest.raises(FrozenInstanceError):
+        ranked.candidates = ()
+    assert rank_cheapest(plan(a, b, c), estimate).candidates[0].target == c.target
+
+
+def test_fastest_excludes_missing_latency_but_preserves_zero_and_missing_prices():
+    with pytest.raises(ValueError, match="metric provenance"):
+        ModelProfile(ResolvedTarget("gemini", "unproven"), latency_estimate_ms=Decimal("1"))
+    zero = candidate("gemini", "a", latency=Decimal("0"))
+    unmeasured = candidate("gemini", "b", Decimal("0"), Decimal("0"))
+    partial_price = candidate("groq", "a", Decimal("1"), latency=Decimal("2"))
+    priced = candidate("groq", "b", Decimal("1"), Decimal("2"), Decimal("3"))
+    ranked = rank_fastest(
+        plan(zero, unmeasured, partial_price, priced, strategy="fastest"),
+        TokenEstimate(2, 3),
+    )
+    assert [item.target for item in ranked.candidates] == [
+        zero.target,
+        partial_price.target,
+        priced.target,
+    ]
+    assert [item.estimated_cost_inr for item in ranked.candidates] == [
+        None,
+        None,
+        Decimal("0.000008"),
+    ]
+    assert ranked.candidates[0].score == Decimal(0)
+
+
+def test_fastest_empty_and_incorrect_strategy_behavior():
+    estimate = TokenEstimate(1, 1)
+    assert rank_fastest(plan(strategy="fastest"), estimate).candidates == ()
+    assert (
+        rank_fastest(plan(candidate("gemini", "a"), strategy="fastest"), estimate).candidates == ()
+    )
+    for discovery in (
+        RoutingPlan(None, ()),
+        plan(strategy="cheapest"),
+        plan(strategy="quality"),
+    ):
+        with pytest.raises(ValueError, match="fastest routing policy"):
+            rank_fastest(discovery, estimate)
+    with pytest.raises(TypeError):
+        rank_fastest("not a plan", estimate)
+    with pytest.raises(TypeError):
+        rank_fastest(plan(strategy="fastest"), "not an estimate")
+
+
+def test_fastest_optional_cost_keeps_supported_bounds_and_context_isolation():
+    priced = candidate("gemini", "a", Decimal("1000000000"), Decimal("1000000000"), Decimal("0.5"))
+    estimate = TokenEstimate(1_000_000_000, 1_000_000_000)
+    with localcontext() as context:
+        context.prec = 3
+        context.Emin = -2
+        context.Emax = 2
+        context.rounding = ROUND_DOWN
+        ranked = rank_fastest(plan(priced, strategy="fastest"), estimate)
+    assert ranked.candidates[0].score == Decimal("0.5")
+    assert ranked.candidates[0].estimated_cost_inr == Decimal("2000000000000")
+    unsupported = candidate("gemini", "a", Decimal("1000000001"), Decimal(0), Decimal(1))
+    with pytest.raises(ValueError, match="supported ranking bound"):
+        rank_fastest(plan(unsupported, strategy="fastest"), TokenEstimate(1, 1))
+
+
+def test_fastest_preserves_tiny_latency_differences_under_caller_context():
+    slower = candidate("gemini", "a", latency=Decimal("1.000000000000000000000000000001"))
+    faster = candidate("groq", "a", latency=Decimal("1"))
+    discovery = plan(slower, faster, strategy="fastest")
+    with localcontext() as context:
+        context.prec = 2
+        context.Emin = -2
+        context.Emax = 2
+        context.rounding = ROUND_DOWN
+        ranked = rank_fastest(discovery, TokenEstimate(1, 1))
+    assert [item.target for item in ranked.candidates] == [faster.target, slower.target]
+    assert ranked.candidates[1].score == Decimal("1.000000000000000000000000000001")
+    assert discovery.candidates == (slower, faster)
+
+
+def test_fastest_equal_latency_models_from_same_provider_are_lexical():
+    first = candidate("gemini", "a", latency=Decimal("4"))
+    second = candidate("gemini", "b", latency=Decimal("4"))
+    third = candidate("groq", "a", latency=Decimal("4"))
+    ranked = rank_fastest(plan(first, second, third, strategy="fastest"), TokenEstimate(1, 1))
+    assert [item.target for item in ranked.candidates] == [
+        first.target,
+        second.target,
+        third.target,
+    ]
+
+
+def test_fastest_invalid_optional_price_fails_entire_plan():
+    valid = candidate("gemini", "a", Decimal(1), Decimal(1), Decimal("2"))
+    invalid = candidate("groq", "b", Decimal("1000000001"), Decimal(1), Decimal("1"))
+    discovery = plan(valid, invalid, strategy="fastest")
+    with pytest.raises(ValueError, match="price exceeds supported ranking bound"):
+        rank_fastest(discovery, TokenEstimate(1, 1))
+    assert discovery.candidates == (valid, invalid)

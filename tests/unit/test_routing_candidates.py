@@ -14,6 +14,8 @@ from services.gateway.routing import (
     InMemoryRoutingPolicyRepository,
     ModelProfile,
     RoutingPolicy,
+    TokenEstimate,
+    rank_fastest,
 )
 
 
@@ -87,6 +89,33 @@ async def test_registered_candidates_are_lexical_and_missing_metrics_are_preserv
     assert all(item.profile.latency_estimate_ms is None for item in plan.candidates)
     assert gemini.calls == groq.calls == 0
     assert "private request" not in repr(plan)
+
+
+@pytest.mark.asyncio
+async def test_fastest_ranks_discovered_candidates_without_provider_calls():
+    registry = ProviderRegistry()
+    adapter = OfflineAdapter("gemini", {"model-a": caps(), "model-b": caps()})
+    registry.register(adapter)
+    policies = InMemoryRoutingPolicyRepository()
+    await policies.set(TEAM.team_id, RoutingPolicy("fastest"))
+    target_a = ResolvedTarget("gemini", "model-a")
+    target_b = ResolvedTarget("gemini", "model-b")
+    router = CandidateDiscovery(
+        registry,
+        policies,
+        {
+            target_a: ModelProfile(
+                target_a, latency_estimate_ms=Decimal(8), metadata_provenance="synthetic-test"
+            ),
+            target_b: ModelProfile(
+                target_b, latency_estimate_ms=Decimal(3), metadata_provenance="synthetic-test"
+            ),
+        },
+    )
+    discovery_plan = await router.plan_for(request(), team=TEAM)
+    ranked = rank_fastest(discovery_plan, TokenEstimate(10, 10))
+    assert [item.target for item in ranked.candidates] == [target_b, target_a]
+    assert adapter.calls == 0
 
 
 @pytest.mark.asyncio
