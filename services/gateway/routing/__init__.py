@@ -11,6 +11,7 @@ from .policies import (
     rank_quality,
 )
 from .repository import InMemoryRoutingPolicyRepository, RoutingPolicyRepository
+from .retry import RetryClassification, RetryDecision, classify_failure, evaluate_retry
 from .router import CandidateDiscovery
 
 __all__ = [
@@ -23,9 +24,13 @@ __all__ = [
     "RoutingPlan",
     "RoutingPolicy",
     "RoutingPolicyRepository",
+    "RetryClassification",
+    "RetryDecision",
     "TokenEstimate",
+    "classify_failure",
     "estimate_cost_inr",
     "estimate_tokens",
+    "evaluate_retry",
     "rank_cheapest",
     "rank_fastest",
     "rank_quality",
