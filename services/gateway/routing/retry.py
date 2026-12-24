@@ -55,7 +55,9 @@ class RetryClassification:
         delay = self.retry_after_seconds
         # Diagnostic repr must not invoke a caller-defined numeric subclass repr.
         if delay is not None and (
-            type(delay) not in (int, float) or not math.isfinite(delay) or delay < 0
+            type(delay) not in (int, float)
+            or (type(delay) is float and not math.isfinite(delay))
+            or delay < 0
         ):
             raise ValueError("retry_after_seconds must be finite and non-negative")
 

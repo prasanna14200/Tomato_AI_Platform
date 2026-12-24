@@ -58,6 +58,13 @@ def test_retry_after_metadata_is_preserved_without_inventing_or_capping_delay(de
     assert type(result.retry_after_seconds) is type(delay)
 
 
+def test_very_large_finite_built_in_retry_after_is_validated_without_float_overflow():
+    delay = 10**1000
+    error = ProviderRateLimitError("groq", retry_after_seconds=delay)
+    assert classify_failure(error).retry_after_seconds == delay
+    assert RetryClassification("provider_rate_limited", True, delay).retry_after_seconds == delay
+
+
 @pytest.mark.parametrize("delay", [-1, float("nan"), float("inf"), True, "5"])
 def test_invalid_retry_after_cannot_enter_error_or_classification(delay):
     with pytest.raises(ValueError, match="retry_after_seconds"):
@@ -83,10 +90,12 @@ def test_custom_numeric_retry_after_representation_is_rejected():
             return "synthetic-sensitive-marker"
 
     for value in (MarkedFloat(2.5), MarkedInt(2)):
-        with pytest.raises(ValueError, match="retry_after_seconds"):
+        with pytest.raises(ValueError, match="retry_after_seconds") as direct_error:
             RetryClassification("provider_rate_limited", True, value)
-        with pytest.raises(ValueError, match="retry_after_seconds"):
+        with pytest.raises(ValueError, match="retry_after_seconds") as provider_error:
             classify_failure(ProviderRateLimitError("gemini", retry_after_seconds=value))
+        assert "synthetic-sensitive-marker" not in str(direct_error.value)
+        assert "synthetic-sensitive-marker" not in str(provider_error.value)
 
 
 @pytest.mark.parametrize(

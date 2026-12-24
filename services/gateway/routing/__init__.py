@@ -1,5 +1,6 @@
 """Foundational routing contracts, separate from the current chat execution path."""
 
+from .backoff import RetryPolicy, RetrySchedule, calculate_backoff_delay, schedule_retry
 from .estimator import TokenEstimate, estimate_tokens
 from .models import ModelProfile, RoutingCandidate, RoutingPlan, RoutingPolicy
 from .policies import (
@@ -26,12 +27,16 @@ __all__ = [
     "RoutingPolicyRepository",
     "RetryClassification",
     "RetryDecision",
+    "RetryPolicy",
+    "RetrySchedule",
     "TokenEstimate",
     "classify_failure",
+    "calculate_backoff_delay",
     "estimate_cost_inr",
     "estimate_tokens",
     "evaluate_retry",
     "rank_cheapest",
     "rank_fastest",
     "rank_quality",
+    "schedule_retry",
 ]

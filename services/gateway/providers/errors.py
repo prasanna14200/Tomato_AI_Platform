@@ -30,9 +30,8 @@ class ProviderError(Exception):
         ):
             raise ValueError("http_status must be a valid HTTP status")
         if retry_after_seconds is not None and (
-            isinstance(retry_after_seconds, bool)
-            or not isinstance(retry_after_seconds, (int, float))
-            or not math.isfinite(retry_after_seconds)
+            type(retry_after_seconds) not in (int, float)
+            or (type(retry_after_seconds) is float and not math.isfinite(retry_after_seconds))
             or retry_after_seconds < 0
         ):
             raise ValueError("retry_after_seconds must be finite and non-negative")
