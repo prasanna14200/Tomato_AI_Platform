@@ -1,0 +1,1315 @@
+"""Offline resilience execution over authorized ranked plans."""
+
+import asyncio
+from contextlib import suppress
+from dataclasses import FrozenInstanceError
+from decimal import Decimal
+
+import anyio
+import pytest
+
+from services.gateway.api.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+)
+from services.gateway.chat.resolver import ResolvedTarget
+from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
+from services.gateway.providers.errors import ProviderAuthenticationError, ProviderTimeoutError
+from services.gateway.providers.registry import ProviderRegistry
+from services.gateway.routing import (
+    CircuitBreakerPolicy,
+    CircuitState,
+    InMemoryCircuitBreaker,
+    ModelProfile,
+    RankedCandidate,
+    RankedPlan,
+    RetryPolicy,
+    RoutingCandidate,
+    RoutingPlan,
+    RoutingPolicy,
+    TokenEstimate,
+)
+from services.gateway.routing.executor import (
+    AttemptRecord,
+    ExecutionAuthorizationError,
+    ExecutionCleanupError,
+    ExecutionDeadlineError,
+    ExecutionPolicy,
+    ExecutionResult,
+    ExecutionStream,
+    ExecutionUnavailableError,
+    ResilienceExecutor,
+)
+
+CAPS = ModelCapabilities(*(True for _ in range(8)))
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+class Adapter(ProviderAdapter):
+    def __init__(self, name, model):
+        self._name = name
+        self.model = model
+        self.caps = CAPS
+        self.extra_models = {}
+        self.actions = []
+        self.stream_actions = []
+        self.calls = 0
+        self.stream_calls = 0
+        self.closes = 0
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def model_capabilities(self):
+        return {self.model: self.caps, **self.extra_models}
+
+    async def complete(self, request, *, model):
+        self.calls += 1
+        action = self.actions.pop(0)
+        if isinstance(action, BaseException):
+            raise action
+        if callable(action):
+            return await action()
+        return action
+
+    async def stream(self, request, *, model):
+        self.stream_calls += 1
+        action = self.stream_actions.pop(0)
+        try:
+            if isinstance(action, BaseException):
+                raise action
+            for item in action:
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            self.closes += 1
+
+
+def request(*, stream=False, model="auto"):
+    return ChatCompletionRequest.model_validate(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "synthetic-sensitive-marker"}],
+            "stream": stream,
+        }
+    )
+
+
+def response(model):
+    return ChatCompletionResponse.model_validate(
+        {
+            "id": "r1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        }
+    )
+
+
+def chunk(model, *, finish=None):
+    return ChatCompletionChunk.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model,
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": finish}],
+        }
+    )
+
+
+def setup(*, policy=None, breaker_policy=None):
+    registry = ProviderRegistry()
+    first = Adapter("gemini", "model-a")
+    second = Adapter("groq", "model-b")
+    registry.register(first)
+    registry.register(second)
+    clock = Clock()
+    breaker = InMemoryCircuitBreaker(
+        registry, breaker_policy or CircuitBreakerPolicy(2, 5), clock=clock
+    )
+    waits = []
+
+    async def sleep(delay):
+        waits.append(delay)
+        clock.now += delay
+
+    executor = ResilienceExecutor(
+        registry, breaker, policy, clock=clock, sleeper=sleep, jitter=lambda: 1.0
+    )
+    candidates = {}
+    for adapter in (first, second):
+        target = ResolvedTarget(adapter.name, adapter.model)
+        candidates[adapter.name] = RoutingCandidate(ModelProfile(target), CAPS)
+    return executor, breaker, clock, waits, first, second, candidates
+
+
+def plan(candidates, *ordered):
+    lexical = tuple(candidates[name] for name in sorted(ordered))
+    discovery = RoutingPlan(RoutingPolicy("cheapest"), lexical)
+    return RankedPlan(
+        discovery,
+        TokenEstimate(1, 1),
+        tuple(
+            RankedCandidate(candidates[name], Decimal(index)) for index, name in enumerate(ordered)
+        ),
+    )
+
+
+async def allow(_target, _sequence):
+    return True
+
+
+def uncommitted():
+    return False
+
+
+async def complete(
+    executor,
+    candidates,
+    *,
+    ordered=("gemini", "groq"),
+    authorize=allow,
+    replay_permitted=True,
+    req=None,
+):
+    return await executor.complete(
+        req or request(),
+        plan(candidates, *ordered),
+        authorize=authorize,
+        committed=uncommitted,
+        replay_permitted=replay_permitted,
+    )
+
+
+def stream(
+    executor,
+    candidates,
+    *,
+    ordered=("gemini", "groq"),
+    authorize=allow,
+    replay_permitted=True,
+    req=None,
+):
+    return executor.stream(
+        req or request(stream=True),
+        plan(candidates, *ordered),
+        authorize=authorize,
+        committed=uncommitted,
+        replay_permitted=replay_permitted,
+    )
+
+
+def test_policy_and_metadata_contracts_are_bounded_and_safe():
+    assert ExecutionPolicy().max_total_attempts == 4
+    assert ExecutionPolicy().overall_timeout_seconds == 30
+    with pytest.raises(FrozenInstanceError):
+        ExecutionPolicy().max_total_attempts = 9
+    for field, value in (
+        ("max_total_attempts", 0),
+        ("max_total_attempts", 33),
+        ("max_total_attempts", True),
+        ("overall_timeout_seconds", 0),
+        ("overall_timeout_seconds", float("nan")),
+        ("overall_timeout_seconds", 10**1000),
+    ):
+        with pytest.raises(ValueError, match=field):
+            ExecutionPolicy(**{field: value})
+    with pytest.raises(ValueError, match="attempt record"):
+        AttemptRecord("gemini", "model-a", True, "success", False, False)
+    with pytest.raises(ValueError, match="attempt record") as error:
+        AttemptRecord("synthetic-sensitive-marker", "model-a", 1, "raw-error", False, False)
+    assert "synthetic-sensitive-marker" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_first_candidate_success_preserves_response_and_request():
+    executor, breaker, _, _, first, second, candidates = setup()
+    original = request()
+    payload = original.model_dump(mode="json", by_alias=True)
+    answer = response("model-a")
+    first.actions = [answer]
+    result = await complete(executor, candidates, req=original)
+    assert result.response is answer
+    assert result.response.usage.total_tokens == 3
+    assert [item.outcome for item in result.attempts] == ["success"]
+    assert "synthetic-sensitive-marker" not in repr(result)
+    assert original.model_dump(mode="json", by_alias=True) == payload
+    assert second.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_ranked_candidate_order_is_used_without_reordering():
+    executor, _, _, _, first, second, candidates = setup()
+    second.actions = [response("model-b")]
+    result = await complete(executor, candidates, ordered=("groq", "gemini"))
+    assert result.response.model == "model-b"
+    assert (first.calls, second.calls) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_empty_plan_and_explicit_model_restriction_are_safe():
+    executor, _, _, _, first, second, candidates = setup()
+    with pytest.raises(ExecutionUnavailableError):
+        await complete(executor, candidates, ordered=())
+    with pytest.raises(ValueError, match="explicit model"):
+        await complete(executor, candidates, req=request(model="model-a"))
+    assert first.calls == second.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_explicit_model_executes_only_its_sole_ranked_target():
+    executor, _, _, _, first, second, candidates = setup()
+    first.actions = [response("model-a")]
+    result = await complete(executor, candidates, ordered=("gemini",), req=request(model="model-a"))
+    assert result.response.model == "model-a"
+    assert (first.calls, second.calls) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_unknown_model_uses_only_trusted_single_default_target():
+    executor, _, _, _, first, second, candidates = setup()
+    first.actions = [response("model-a")]
+    result = await complete(
+        executor, candidates, ordered=("gemini",), req=request(model="unknown-model")
+    )
+    assert result.response.model == "model-a"
+    assert (first.calls, second.calls) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_unregistered_or_incompatible_ranked_target_fails_before_io():
+    executor, _, _, _, first, second, candidates = setup()
+    rogue = ResolvedTarget("unknown_provider", "rogue-model")
+    candidates["unknown_provider"] = RoutingCandidate(ModelProfile(rogue), CAPS)
+    with pytest.raises(ValueError, match="unregistered provider"):
+        await complete(executor, candidates, ordered=("unknown_provider",))
+    first.caps = ModelCapabilities(False, True, True, True, True, True, True, True)
+    with pytest.raises(ValueError, match="incompatible model"):
+        await complete(executor, candidates, ordered=("gemini",))
+    candidate = candidates["groq"]
+    restricted = RankedPlan(
+        RoutingPlan(RoutingPolicy("cheapest", frozenset()), (candidate,)),
+        TokenEstimate(1, 1),
+        (RankedCandidate(candidate, Decimal(0)),),
+    )
+    with pytest.raises(ValueError, match="allowed providers"):
+        await executor.complete(
+            request(),
+            restricted,
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+        )
+    assert (first.calls, second.calls) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_candidate_traversal_bound_rejects_oversized_ranked_plan():
+    executor, _, _, _, first, _, candidates = setup()
+    names = tuple(f"candidate_{index:03d}" for index in range(257))
+    for name in names:
+        first.extra_models[name] = CAPS
+        candidates[name] = RoutingCandidate(ModelProfile(ResolvedTarget("gemini", name)), CAPS)
+    with pytest.raises(ValueError, match="candidate bound"):
+        await complete(executor, candidates, ordered=names)
+    assert first.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_transient_retry_uses_backoff_and_reacquires_circuit_permit():
+    executor, breaker, _, waits, first, _, candidates = setup()
+    first.actions = [ProviderTimeoutError("gemini"), response("model-a")]
+    result = await complete(executor, candidates)
+    assert first.calls == 2 and waits == [0.5]
+    assert [item.retry for item in result.attempts] == [False, True]
+    assert [item.outcome for item in result.attempts] == ["provider_timeout", "success"]
+    assert (await breaker.snapshot("gemini")).consecutive_failures == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_retry_exhaustion_falls_back_to_next_provider_only():
+    policy = ExecutionPolicy(RetryPolicy(max_attempts=2), 4, 30)
+    executor, _, _, _, first, second, candidates = setup(policy=policy)
+    first.actions = [ProviderTimeoutError("gemini"), ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    result = await complete(executor, candidates)
+    assert result.response.model == "model-b"
+    assert (first.calls, second.calls) == (2, 1)
+    assert [item.fallback for item in result.attempts] == [False, False, True]
+
+
+@pytest.mark.asyncio
+async def test_provider_wide_retry_after_cannot_be_bypassed_by_another_same_provider_model():
+    from services.gateway.providers.errors import ProviderRateLimitError
+
+    executor, _, _, waits, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=2), 4, 2)
+    )
+    first.extra_models["model-alt"] = CAPS
+    target = ResolvedTarget("gemini", "model-alt")
+    candidates["gemini_alt"] = RoutingCandidate(ModelProfile(target), CAPS)
+    first.actions = [ProviderRateLimitError("gemini", retry_after_seconds=3)]
+    second.actions = [response("model-b")]
+    result = await complete(executor, candidates, ordered=("gemini", "gemini_alt", "groq"))
+    assert result.response.model == "model-b"
+    assert (first.calls, second.calls, waits) == (1, 1, [])
+
+
+@pytest.mark.asyncio
+async def test_interleaved_ranked_targets_cannot_revisit_failed_provider():
+    from services.gateway.providers.errors import ProviderRateLimitError
+
+    executor, _, _, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 2)
+    )
+    first.extra_models["model-alt"] = CAPS
+    target = ResolvedTarget("gemini", "model-alt")
+    candidates["gemini_alt"] = RoutingCandidate(ModelProfile(target), CAPS)
+    first.actions = [
+        ProviderRateLimitError("gemini", retry_after_seconds=3),
+        response("model-alt"),
+    ]
+    second.actions = [ProviderTimeoutError("groq")]
+    with pytest.raises(ProviderTimeoutError):
+        await complete(executor, candidates, ordered=("gemini", "groq", "gemini_alt"))
+    assert (first.calls, second.calls) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_nonretryable_and_disabled_replay_stop_without_fallback():
+    for error, permitted in (
+        (ProviderAuthenticationError("gemini"), True),
+        (ProviderTimeoutError("gemini"), False),
+    ):
+        executor, _, _, _, first, second, candidates = setup()
+        first.actions = [error]
+        with pytest.raises(type(error)):
+            await complete(executor, candidates, replay_permitted=permitted)
+        assert (first.calls, second.calls) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_open_circuit_skips_primary_and_all_unavailable_fails_safely():
+    executor, breaker, _, _, first, second, candidates = setup(
+        breaker_policy=CircuitBreakerPolicy(1, 5)
+    )
+    permit = (await breaker.acquire("gemini")).permit
+    from services.gateway.routing import classify_failure
+
+    await breaker.record_failure(permit, classify_failure(ProviderTimeoutError("gemini")))
+    second.actions = [response("model-b")]
+    result = await complete(executor, candidates)
+    assert result.response.model == "model-b" and first.calls == 0
+    assert len(result.attempts) == 1 and result.attempts[0].sequence == 1
+    permit = (await breaker.acquire("groq")).permit
+    await breaker.record_failure(permit, classify_failure(ProviderTimeoutError("groq")))
+    with pytest.raises(ExecutionUnavailableError):
+        await complete(executor, candidates)
+
+
+@pytest.mark.asyncio
+async def test_half_open_success_closes_and_failed_probe_reopens():
+    from services.gateway.routing import classify_failure
+
+    executor, breaker, clock, _, first, second, candidates = setup(
+        breaker_policy=CircuitBreakerPolicy(1, 5)
+    )
+    permit = (await breaker.acquire("gemini")).permit
+    await breaker.record_failure(permit, classify_failure(ProviderTimeoutError("gemini")))
+    clock.now = 5.0
+    first.actions = [response("model-a")]
+    await complete(executor, candidates)
+    assert (await breaker.snapshot("gemini")).state is CircuitState.CLOSED
+    permit = (await breaker.acquire("gemini")).permit
+    await breaker.record_failure(permit, classify_failure(ProviderTimeoutError("gemini")))
+    clock.now = 10.0
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    result = await complete(executor, candidates)
+    assert result.response.model == "model-b"
+    assert (await breaker.snapshot("gemini")).state is CircuitState.OPEN
+
+
+@pytest.mark.asyncio
+async def test_stale_permit_rejection_does_not_turn_success_into_provider_failure():
+    from services.gateway.routing import classify_failure
+
+    executor, breaker, _, _, first, _, candidates = setup(breaker_policy=CircuitBreakerPolicy(1, 5))
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pending_success():
+        entered.set()
+        await release.wait()
+        return response("model-a")
+
+    first.actions = [pending_success]
+    task = asyncio.create_task(complete(executor, candidates))
+    await entered.wait()
+    other = (await breaker.acquire("gemini")).permit
+    await breaker.record_failure(other, classify_failure(ProviderTimeoutError("gemini")))
+    release.set()
+    result = await task
+    assert result.response.model == "model-a"
+    assert result.attempts[-1].outcome == "success"
+    assert (await breaker.snapshot("gemini")).state is CircuitState.OPEN
+
+
+@pytest.mark.asyncio
+async def test_overall_attempt_limit_and_exact_candidate_limit():
+    policy = ExecutionPolicy(RetryPolicy(max_attempts=1), 1, 30)
+    executor, _, _, _, first, second, candidates = setup(policy=policy)
+    first.actions = [ProviderTimeoutError("gemini")]
+    with pytest.raises(ProviderTimeoutError):
+        await complete(executor, candidates)
+    assert (first.calls, second.calls) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_total_limit_counts_retries_and_fallback_invocations():
+    executor, _, _, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=2), 3, 30)
+    )
+    first.actions = [ProviderTimeoutError("gemini"), ProviderTimeoutError("gemini")]
+    second.actions = [ProviderTimeoutError("groq")]
+    with pytest.raises(ProviderTimeoutError):
+        await complete(executor, candidates)
+    assert (first.calls, second.calls) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_authorization_denial_before_initial_retry_and_fallback():
+    for denied_sequence, initial in (
+        (1, []),
+        (2, [ProviderTimeoutError("gemini")]),
+        (3, [ProviderTimeoutError("gemini"), ProviderTimeoutError("gemini")]),
+    ):
+        executor, breaker, _, _, first, second, candidates = setup(
+            policy=ExecutionPolicy(RetryPolicy(max_attempts=2), 4, 30)
+        )
+        first.actions = initial
+
+        async def authorize(_target, sequence, denied_sequence=denied_sequence):
+            return sequence != denied_sequence
+
+        with pytest.raises(ExecutionAuthorizationError):
+            await complete(executor, candidates, authorize=authorize)
+        assert (first.calls, second.calls) == (denied_sequence - 1, 0)
+        assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_invalid_authorization_result_rejects_before_permit_or_io():
+    executor, breaker, _, _, first, _, candidates = setup()
+
+    async def invalid(_target, _sequence):
+        return 1
+
+    with pytest.raises(ValueError, match="authorization"):
+        await complete(executor, candidates, authorize=invalid)
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_retry_after_is_respected_and_deadline_rejects_same_target_retry():
+    from services.gateway.providers.errors import ProviderRateLimitError
+
+    executor, _, _, waits, first, second, candidates = setup()
+    first.actions = [ProviderRateLimitError("gemini", retry_after_seconds=3), response("model-a")]
+    await complete(executor, candidates)
+    assert waits == [3]
+    policy = ExecutionPolicy(RetryPolicy(max_attempts=2), 4, 2)
+    executor, _, _, waits, first, second, candidates = setup(policy=policy)
+    first.actions = [ProviderRateLimitError("gemini", retry_after_seconds=3)]
+    second.actions = [response("model-b")]
+    result = await complete(executor, candidates)
+    assert result.response.model == "model-b" and waits == []
+
+
+@pytest.mark.asyncio
+async def test_commitment_during_retry_wait_blocks_fallback():
+    executor, _, _, _, first, second, candidates = setup()
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    state = {"committed": False}
+
+    async def mark_committed(_delay):
+        state["committed"] = True
+
+    executor._sleeper = mark_committed
+    with pytest.raises(ProviderTimeoutError):
+        await executor.complete(
+            request(),
+            plan(candidates, "gemini", "groq"),
+            authorize=allow,
+            committed=lambda: state["committed"],
+            replay_permitted=True,
+        )
+    assert (first.calls, second.calls) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_commitment_during_fallback_authorization_blocks_provider_call():
+    executor, breaker, _, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 30)
+    )
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    state = {"committed": False}
+
+    async def authorize(_target, sequence):
+        if sequence == 2:
+            state["committed"] = True
+        return True
+
+    with pytest.raises(ProviderTimeoutError):
+        await executor.complete(
+            request(),
+            plan(candidates, "gemini", "groq"),
+            authorize=authorize,
+            committed=lambda: state["committed"],
+            replay_permitted=True,
+        )
+    assert (first.calls, second.calls) == (1, 0)
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_replay_revoked_during_fallback_authorization_blocks_provider_call():
+    executor, breaker, _, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 30)
+    )
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    state = {"permitted": True}
+
+    async def authorize(_target, sequence):
+        if sequence == 2:
+            state["permitted"] = False
+        return True
+
+    with pytest.raises(ProviderTimeoutError):
+        await executor.complete(
+            request(),
+            plan(candidates, "gemini", "groq"),
+            authorize=authorize,
+            committed=uncommitted,
+            replay_permitted=lambda: state["permitted"],
+        )
+    assert (first.calls, second.calls) == (1, 0)
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_commitment_during_fallback_circuit_admission_releases_permit():
+    executor, breaker, _, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 30)
+    )
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    state = {"committed": False}
+    original = breaker.acquire
+
+    async def acquire(provider):
+        admission = await original(provider)
+        if provider == "groq":
+            state["committed"] = True
+        return admission
+
+    breaker.acquire = acquire
+    with pytest.raises(ProviderTimeoutError):
+        await executor.complete(
+            request(),
+            plan(candidates, "gemini", "groq"),
+            authorize=allow,
+            committed=lambda: state["committed"],
+            replay_permitted=True,
+        )
+    assert (first.calls, second.calls) == (1, 0)
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_deadline_after_provider_completion_abandons_permit():
+    policy = ExecutionPolicy(RetryPolicy(), 4, 1)
+    executor, breaker, clock, _, first, _, candidates = setup(policy=policy)
+
+    async def slow_result():
+        clock.now = 1.0
+        return response("model-a")
+
+    first.actions = [slow_result]
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.parametrize("invalid", [True, float("nan"), float("inf"), 1e20])
+@pytest.mark.asyncio
+async def test_invalid_or_unrepresentable_execution_clock_stops_before_io(invalid):
+    executor, breaker, clock, _, first, _, candidates = setup()
+    clock.now = invalid
+    with pytest.raises(ValueError, match="clock|deadline"):
+        await complete(executor, candidates)
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_deadline_immediately_after_admission_abandons_permit_before_provider_io():
+    executor, breaker, clock, _, first, _, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(), 4, 1)
+    )
+    original = breaker.acquire
+
+    async def late_acquire(provider):
+        admission = await original(provider)
+        clock.now = 1.0
+        return admission
+
+    breaker.acquire = late_acquire
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates)
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_permit_finalization_failure_abandons_and_preserves_provider_failure(caplog):
+    executor, breaker, _, _, first, _, candidates = setup()
+    first.actions = [ProviderTimeoutError("gemini")]
+
+    async def broken_record_failure(_permit, _classification):
+        raise RuntimeError("synthetic-sensitive-marker")
+
+    breaker.record_failure = broken_record_failure
+    with pytest.raises(ProviderTimeoutError):
+        await complete(executor, candidates, replay_permitted=False)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert "synthetic-sensitive-marker" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_plan_validation_is_inside_overall_deadline():
+    executor, breaker, clock, _, first, _, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(), 4, 1)
+    )
+    first.actions = [response("model-a")]
+    original = breaker.snapshot
+
+    async def late_snapshot(provider):
+        result = await original(provider)
+        clock.now = 1.0
+        return result
+
+    breaker.snapshot = late_snapshot
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates, ordered=("gemini",))
+    assert first.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_deadline_starts_on_first_iteration():
+    executor, _, clock, _, first, _, candidates = setup(policy=ExecutionPolicy(RetryPolicy(), 4, 1))
+    first.stream_actions = [[chunk("model-a", finish="stop")]]
+    output = stream(executor, candidates)
+    clock.now = 5.0
+    assert [item.model async for item in output] == ["model-a"]
+
+
+@pytest.mark.asyncio
+async def test_replay_permission_revoked_during_retry_wait_blocks_fallback():
+    executor, _, _, _, first, second, candidates = setup()
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    state = {"permitted": True}
+
+    async def revoke(_delay):
+        state["permitted"] = False
+
+    executor._sleeper = revoke
+    with pytest.raises(ProviderTimeoutError):
+        await executor.complete(
+            request(),
+            plan(candidates, "gemini", "groq"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=lambda: state["permitted"],
+        )
+    assert (first.calls, second.calls) == (1, 0)
+
+
+def test_direct_result_rejects_inconsistent_attempt_sequence():
+    record = AttemptRecord("gemini", "model-a", 2, "success", False, False)
+    with pytest.raises(ValueError, match="execution result"):
+        ExecutionResult(response("model-a"), (record,))
+
+
+def test_first_attempt_record_cannot_claim_retry_or_fallback():
+    for retry, fallback in ((True, False), (False, True)):
+        with pytest.raises(ValueError, match="attempt record"):
+            AttemptRecord("gemini", "model-a", 1, "success", retry, fallback)
+
+
+def test_direct_stream_does_not_share_caller_mutable_record_list():
+    async def events():
+        yield chunk("model-a", finish="stop")
+
+    records = [AttemptRecord("gemini", "model-a", 1, "success", False, False)]
+    with pytest.raises(TypeError):
+        ExecutionStream(events(), records)
+    owned = ExecutionStream(lambda _owned_records: events())
+    records.append(AttemptRecord("groq", "model-b", 2, "success", False, True))
+    assert owned.attempts == ()
+    with pytest.raises(ValueError, match="closeable async iterator"):
+        ExecutionStream(lambda _owned_records: object())
+
+
+@pytest.mark.asyncio
+async def test_deadline_expiring_during_authorization_starts_no_provider_call():
+    executor, breaker, clock, _, first, _, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(), 4, 1)
+    )
+
+    async def authorize(_target, _sequence):
+        clock.now = 1.0
+        return True
+
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates, ordered=("gemini",), authorize=authorize)
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_replay_permission_revoked_during_fallback_admission_releases_permit():
+    executor, breaker, _, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 30)
+    )
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    state = {"permitted": True}
+    original = breaker.acquire
+
+    async def acquire(provider):
+        admission = await original(provider)
+        if provider == "groq":
+            state["permitted"] = False
+        return admission
+
+    breaker.acquire = acquire
+    with pytest.raises(ProviderTimeoutError):
+        await executor.complete(
+            request(),
+            plan(candidates, "gemini", "groq"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=lambda: state["permitted"],
+        )
+    assert (first.calls, second.calls) == (1, 0)
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_iteration_deadline_after_first_chunk_abandons_permit():
+    executor, breaker, clock, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(), 4, 1)
+    )
+    first.stream_actions = [[chunk("model-a"), chunk("model-a", finish="stop")]]
+    output = stream(executor, candidates)
+    assert (await anext(output)).model == "model-a"
+    clock.now = 1.0
+    with pytest.raises(ExecutionDeadlineError):
+        await anext(output)
+    assert second.stream_calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_repeated_close_is_safe_before_and_after_first_iteration():
+    executor, breaker, _, _, first, _, candidates = setup()
+    unopened = stream(executor, candidates)
+    await unopened.aclose()
+    await unopened.aclose()
+    assert first.stream_calls == 0
+    first.stream_actions = [[chunk("model-a")]]
+    active = stream(executor, candidates)
+    await anext(active)
+    await active.aclose()
+    await active.aclose()
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_stream_iteration_and_close_are_rejected_then_cleaned_up():
+    executor, breaker, _, _, first, _, candidates = setup()
+    entered = asyncio.Event()
+
+    async def blocked(_request, *, model):
+        first.stream_calls += 1
+        try:
+            yield chunk(model)
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            first.closes += 1
+
+    first.stream = blocked
+    output = stream(executor, candidates)
+    await anext(output)
+    pending = asyncio.create_task(anext(output))
+    await entered.wait()
+    with pytest.raises(RuntimeError, match="already running"):
+        await anext(output)
+    with pytest.raises(RuntimeError, match="already running"):
+        await output.aclose()
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    await output.aclose()
+    assert first.closes == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_preinvoke_deadline_does_not_record_an_unstarted_provider_attempt(monkeypatch):
+    import services.gateway.routing.executor as executor_module
+
+    executor, breaker, _, _, first, _, candidates = setup()
+    original_record = executor_module.AttemptRecord
+    constructed = []
+
+    def capture_record(*args):
+        constructed.append(args)
+        return original_record(*args)
+
+    monkeypatch.setattr(executor_module, "AttemptRecord", capture_record)
+    original_timed = executor._timed
+    calls = 0
+
+    async def timed(deadline, operation):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise ExecutionDeadlineError
+        return await original_timed(deadline, operation)
+
+    executor._timed = timed
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates, ordered=("gemini",))
+    assert first.calls == 0
+    assert constructed == []
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_success_finalization_failure_abandons_and_uses_safe_error():
+    executor, breaker, _, _, first, _, candidates = setup()
+    first.actions = [response("model-a")]
+
+    async def broken_record_success(_permit):
+        raise RuntimeError("synthetic-sensitive-marker")
+
+    breaker.record_success = broken_record_success
+    with pytest.raises(ExecutionCleanupError) as error:
+        await complete(executor, candidates)
+    assert "synthetic-sensitive-marker" not in str(error.value)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_deadline_during_provider_execution_cancels_attempt():
+    executor, breaker, _, _, first, _, candidates = setup()
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def pending():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    first.actions = [pending]
+    calls = 0
+
+    async def runner(operation, _remaining):
+        nonlocal calls
+        calls += 1
+        if calls != 4:
+            return await operation()
+        task = asyncio.create_task(operation())
+        await entered.wait()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        raise TimeoutError
+
+    executor._timeout_runner = runner
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates)
+    assert cancelled.is_set()
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_during_provider_execution_abandons_permit():
+    executor, breaker, _, _, first, _, candidates = setup()
+    entered = asyncio.Event()
+
+    async def pending():
+        entered.set()
+        await asyncio.Event().wait()
+
+    first.actions = [pending]
+    task = asyncio.create_task(complete(executor, candidates))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_anyio_cancellation_during_provider_execution_abandons_permit():
+    executor, breaker, _, _, first, _, candidates = setup()
+    entered = anyio.Event()
+    cancelled = False
+
+    async def pending():
+        entered.set()
+        await anyio.Event().wait()
+
+    async def worker():
+        nonlocal cancelled
+        try:
+            await complete(executor, candidates)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    first.actions = [pending]
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as group:
+            group.start_soon(worker)
+            await entered.wait()
+            scope.cancel()
+    assert cancelled
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_waiting_for_circuit_admission_leaves_no_permit():
+    executor, breaker, _, _, first, _, candidates = setup()
+    authorized = asyncio.Event()
+    continue_authorization = asyncio.Event()
+    entered = asyncio.Event()
+    original = breaker.acquire
+
+    async def authorize(_target, _sequence):
+        authorized.set()
+        await continue_authorization.wait()
+        return True
+
+    async def waiting_acquire(provider):
+        entered.set()
+        return await original(provider)
+
+    breaker.acquire = waiting_acquire
+    task = asyncio.create_task(complete(executor, candidates, authorize=authorize))
+    await authorized.wait()
+    async with breaker._lock:
+        continue_authorization.set()
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_admission_before_provider_invocation_abandons_permit():
+    executor, breaker, _, _, first, _, candidates = setup()
+
+    class CancellingClock:
+        def __init__(self):
+            self.reads = 0
+
+        def __call__(self):
+            self.reads += 1
+            if self.reads == 7:
+                raise asyncio.CancelledError
+            return 0.0
+
+    executor._clock = CancellingClock()
+    with pytest.raises(asyncio.CancelledError):
+        await complete(executor, candidates)
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_retry_wait_keeps_completed_permit_retired():
+    executor, breaker, _, _, first, second, candidates = setup()
+    first.actions = [ProviderTimeoutError("gemini")]
+    entered = asyncio.Event()
+
+    async def waiting_sleep(_delay):
+        entered.set()
+        await asyncio.Event().wait()
+
+    executor._sleeper = waiting_sleep
+    task = asyncio.create_task(complete(executor, candidates))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (first.calls, second.calls) == (1, 0)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_permit_finalization_joins_cleanup():
+    executor, breaker, _, _, first, _, candidates = setup()
+    first.actions = [response("model-a")]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original = breaker.record_success
+
+    async def delayed_finish(permit):
+        entered.set()
+        await release.wait()
+        return await original(permit)
+
+    breaker.record_success = delayed_finish
+    task = asyncio.create_task(complete(executor, candidates))
+    await entered.wait()
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_retry_wait_expiring_deadline_stops_before_fallback():
+    executor, breaker, clock, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=2), 4, 1)
+    )
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+
+    async def expire(_delay):
+        clock.now = 1.0
+
+    executor._sleeper = expire
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates)
+    assert (first.calls, second.calls) == (1, 0)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_prefetch_failure_retries_without_mixing_providers():
+    executor, breaker, _, waits, first, second, candidates = setup()
+    first.stream_actions = [ProviderTimeoutError("gemini"), [chunk("model-a", finish="stop")]]
+    output = stream(executor, candidates)
+    received = [item async for item in output]
+    assert [item.model for item in received] == ["model-a"]
+    assert [item.outcome for item in output.attempts] == ["provider_timeout", "success"]
+    assert waits == [0.5] and second.stream_calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_prefetch_retry_exhaustion_falls_back_before_first_chunk():
+    executor, _, _, _, first, second, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 30)
+    )
+    first.stream_actions = [ProviderTimeoutError("gemini")]
+    second.stream_actions = [[chunk("model-b", finish="stop")]]
+    output = stream(executor, candidates)
+    received = [item async for item in output]
+    assert [item.model for item in received] == ["model-b"]
+    assert [item.fallback for item in output.attempts] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_stream_returns_original_chunks_and_actual_usage_unchanged():
+    executor, _, _, _, first, _, candidates = setup()
+    finished = chunk("model-a", finish="stop")
+    usage_only = ChatCompletionChunk.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "model-a",
+            "choices": [],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        }
+    )
+    first.stream_actions = [[finished, usage_only]]
+    output = stream(executor, candidates)
+    received = [item async for item in output]
+    assert received == [finished, usage_only]
+    assert received[0] is finished and received[1] is usage_only
+    assert output.attempts[-1].outcome == "success"
+
+
+@pytest.mark.asyncio
+async def test_stream_post_yield_failure_never_switches_provider():
+    executor, breaker, _, _, first, second, candidates = setup()
+    first.stream_actions = [[chunk("model-a"), ProviderTimeoutError("gemini")]]
+    output = stream(executor, candidates)
+    assert (await anext(output)).model == "model-a"
+    with pytest.raises(ProviderTimeoutError):
+        await anext(output)
+    assert second.stream_calls == 0 and first.closes == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_early_close_abandons_live_permit():
+    executor, breaker, _, _, first, _, candidates = setup()
+    first.stream_actions = [[chunk("model-a"), chunk("model-a", finish="stop")]]
+    output = stream(executor, candidates)
+    await anext(output)
+    assert (await breaker.snapshot("gemini")).in_flight == 1
+    await output.aclose()
+    assert first.closes == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert output.attempts[-1].outcome == "abandoned"
+
+
+@pytest.mark.asyncio
+async def test_stream_iteration_cancellation_closes_iterator_and_permit():
+    executor, breaker, _, _, first, _, candidates = setup()
+    entered = asyncio.Event()
+
+    async def waiting_stream(_request, *, model):
+        first.stream_calls += 1
+        try:
+            yield chunk(model)
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            first.closes += 1
+
+    first.stream = waiting_stream
+    output = stream(executor, candidates)
+    await anext(output)
+    task = asyncio.create_task(anext(output))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert first.closes == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_closure_interrupted_by_cancellation_joins_cleanup():
+    executor, breaker, _, _, first, _, candidates = setup()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowCloseIterator:
+        def __init__(self):
+            self.first = True
+
+        async def __anext__(self):
+            if self.first:
+                self.first = False
+                return chunk("model-a")
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            entered.set()
+            await release.wait()
+            first.closes += 1
+
+    first.stream = lambda _request, *, model: SlowCloseIterator()
+    output = stream(executor, candidates)
+    await anext(output)
+    closing = asyncio.create_task(output.aclose())
+    await entered.wait()
+    closing.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert first.closes == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_empty_stream_is_protocol_failure_and_does_not_fallback():
+    executor, breaker, _, _, first, second, candidates = setup()
+    first.stream_actions = [[]]
+    output = stream(executor, candidates)
+    from services.gateway.providers.errors import ProviderProtocolError
+
+    with pytest.raises(ProviderProtocolError):
+        await anext(output)
+    assert second.stream_calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_truncated_stream_after_first_chunk_is_not_success_or_fallback():
+    from services.gateway.providers.errors import ProviderProtocolError
+
+    executor, breaker, _, _, first, second, candidates = setup()
+    first.stream_actions = [[chunk("model-a")]]
+    second.stream_actions = [[chunk("model-b", finish="stop")]]
+    output = stream(executor, candidates)
+    assert (await anext(output)).model == "model-a"
+    with pytest.raises(ProviderProtocolError):
+        await anext(output)
+    assert second.stream_calls == 0
+    assert output.attempts[-1].outcome == "provider_protocol_error"
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_cleanup_failure_preserves_original_provider_error(caplog):
+    executor, breaker, _, _, first, second, candidates = setup()
+
+    class FailingIterator:
+        async def __anext__(self):
+            raise ProviderTimeoutError("gemini")
+
+        async def aclose(self):
+            raise RuntimeError("synthetic-sensitive-marker")
+
+    first.stream = lambda _request, *, model: FailingIterator()
+    output = stream(executor, candidates, replay_permitted=False)
+    with pytest.raises(ProviderTimeoutError):
+        await anext(output)
+    assert second.stream_calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert "synthetic-sensitive-marker" not in caplog.text

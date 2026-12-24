@@ -10,6 +10,17 @@ from .circuit_breaker import (
     InMemoryCircuitBreaker,
 )
 from .estimator import TokenEstimate, estimate_tokens
+from .executor import (
+    AttemptRecord,
+    ExecutionAuthorizationError,
+    ExecutionCleanupError,
+    ExecutionDeadlineError,
+    ExecutionPolicy,
+    ExecutionResult,
+    ExecutionStream,
+    ExecutionUnavailableError,
+    ResilienceExecutor,
+)
 from .models import ModelProfile, RoutingCandidate, RoutingPlan, RoutingPolicy
 from .policies import (
     RankedCandidate,
@@ -24,12 +35,20 @@ from .retry import RetryClassification, RetryDecision, classify_failure, evaluat
 from .router import CandidateDiscovery
 
 __all__ = [
+    "AttemptRecord",
     "CandidateDiscovery",
     "CircuitAdmission",
     "CircuitBreakerPolicy",
     "CircuitPermit",
     "CircuitSnapshot",
     "CircuitState",
+    "ExecutionAuthorizationError",
+    "ExecutionCleanupError",
+    "ExecutionDeadlineError",
+    "ExecutionPolicy",
+    "ExecutionResult",
+    "ExecutionStream",
+    "ExecutionUnavailableError",
     "InMemoryRoutingPolicyRepository",
     "InMemoryCircuitBreaker",
     "ModelProfile",
@@ -43,6 +62,7 @@ __all__ = [
     "RetryDecision",
     "RetryPolicy",
     "RetrySchedule",
+    "ResilienceExecutor",
     "TokenEstimate",
     "classify_failure",
     "calculate_backoff_delay",

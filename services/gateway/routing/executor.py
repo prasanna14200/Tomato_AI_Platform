@@ -1,0 +1,750 @@
+"""Standalone sequential resilience executor over a trusted ranked plan."""
+
+import asyncio
+import logging
+import math
+import random
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import TypeVar
+
+import anyio
+
+from services.gateway.api.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+)
+from services.gateway.chat.resolver import ResolvedTarget
+from services.gateway.providers.base import ProviderAdapter
+from services.gateway.providers.errors import (
+    ProviderCapabilityError,
+    ProviderError,
+    ProviderProtocolError,
+)
+from services.gateway.providers.registry import ProviderRegistry
+
+from .backoff import RetryPolicy, schedule_retry
+from .circuit_breaker import CircuitPermit, InMemoryCircuitBreaker
+from .policies import RankedPlan
+from .retry import RetryClassification, classify_failure, evaluate_retry
+
+_logger = logging.getLogger("tomato.gateway")
+_T = TypeVar("_T")
+_CLEANUP_SECONDS = 5.0
+MAX_CANDIDATES = 256
+_OUTCOMES = frozenset(
+    {
+        "success",
+        "abandoned",
+        "deadline_exceeded",
+        "provider_error",
+        "provider_rate_limited",
+        "provider_timeout",
+        "provider_connection_error",
+        "provider_server_error",
+        "provider_authentication_error",
+        "provider_invalid_request",
+        "provider_capability_unsupported",
+        "provider_protocol_error",
+    }
+)
+
+
+class ExecutionUnavailableError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("No eligible provider attempt is available.")
+
+
+class ExecutionAuthorizationError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("Provider attempt was not authorized.")
+
+
+class ExecutionDeadlineError(TimeoutError):
+    def __init__(self) -> None:
+        super().__init__("Overall execution deadline expired.")
+
+
+class ExecutionCleanupError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("Provider attempt cleanup failed.")
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionPolicy:
+    retry: RetryPolicy = field(default_factory=RetryPolicy)
+    max_total_attempts: int = 4
+    overall_timeout_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        if type(self.retry) is not RetryPolicy:
+            raise ValueError("retry must be RetryPolicy")
+        if type(self.max_total_attempts) is not int or not 1 <= self.max_total_attempts <= 32:
+            raise ValueError("max_total_attempts is outside supported bounds")
+        value = self.overall_timeout_seconds
+        if (
+            type(value) not in (int, float)
+            or (type(value) is float and not math.isfinite(value))
+            or not 0.001 <= value <= 3600
+        ):
+            raise ValueError("overall_timeout_seconds is outside supported bounds")
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptRecord:
+    provider: str = field(repr=False)
+    model: str = field(repr=False)
+    sequence: int
+    outcome: str
+    retry: bool
+    fallback: bool
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.provider) is not str
+            or not self.provider
+            or type(self.model) is not str
+            or not self.model
+            or type(self.sequence) is not int
+            or not 1 <= self.sequence <= 32
+            or type(self.outcome) is not str
+            or self.outcome not in _OUTCOMES
+            or type(self.retry) is not bool
+            or type(self.fallback) is not bool
+            or (self.sequence == 1 and (self.retry or self.fallback))
+        ):
+            raise ValueError("invalid execution attempt record")
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionResult:
+    response: ChatCompletionResponse = field(repr=False)
+    attempts: tuple[AttemptRecord, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.response) is not ChatCompletionResponse
+            or type(self.attempts) is not tuple
+            or not self.attempts
+            or len(self.attempts) > 32
+            or any(type(item) is not AttemptRecord for item in self.attempts)
+        ):
+            raise ValueError("invalid execution result")
+        if (
+            tuple(item.sequence for item in self.attempts)
+            != tuple(range(1, len(self.attempts) + 1))
+            or [item.outcome for item in self.attempts].count("success") != 1
+            or (self.attempts[-1].outcome != "success")
+        ):
+            raise ValueError("invalid execution result sequence")
+
+
+async def _default_timeout(operation: Callable[[], Awaitable[_T]], remaining: float) -> _T:
+    return await asyncio.wait_for(operation(), remaining)
+
+
+class ExecutionStream:
+    """Caller-owned iterator; attempts become available as they finish."""
+
+    def __init__(
+        self,
+        events_factory: Callable[[list[AttemptRecord]], AsyncIterator[ChatCompletionChunk]],
+    ) -> None:
+        if not callable(events_factory):
+            raise ValueError("stream events factory must be callable")
+        self._records: list[AttemptRecord] = []
+        events = events_factory(self._records)
+        if not callable(getattr(events, "__anext__", None)) or not callable(
+            getattr(events, "aclose", None)
+        ):
+            raise ValueError("stream events must be a closeable async iterator")
+        self._events = events
+
+    @property
+    def attempts(self) -> tuple[AttemptRecord, ...]:
+        return tuple(self._records)
+
+    def __aiter__(self) -> "ExecutionStream":
+        return self
+
+    async def __anext__(self) -> ChatCompletionChunk:
+        return await anext(self._events)
+
+    async def aclose(self) -> None:
+        await self._events.aclose()
+
+
+class ResilienceExecutor:
+    """Coordinate authorized ranked attempts without changing gateway routing."""
+
+    def __init__(
+        self,
+        registry: ProviderRegistry,
+        breaker: InMemoryCircuitBreaker,
+        policy: ExecutionPolicy | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        jitter: Callable[[], float] = random.random,
+        timeout_runner: Callable[
+            [Callable[[], Awaitable[_T]], float], Awaitable[_T]
+        ] = _default_timeout,
+    ) -> None:
+        if not isinstance(registry, ProviderRegistry) or not isinstance(
+            breaker, InMemoryCircuitBreaker
+        ):
+            raise TypeError("registry and breaker have invalid types")
+        if policy is not None and type(policy) is not ExecutionPolicy:
+            raise TypeError("policy must be ExecutionPolicy")
+        if not all(callable(item) for item in (clock, sleeper, jitter, timeout_runner)):
+            raise TypeError("execution dependencies must be callable")
+        self._registry = registry
+        self._breaker = breaker
+        self._policy = policy or ExecutionPolicy()
+        self._clock = clock
+        self._sleeper = sleeper
+        self._jitter = jitter
+        self._timeout_runner = timeout_runner
+        self._last_time: float | None = None
+
+    def _now(self) -> float:
+        try:
+            now = self._clock()
+        except Exception:
+            raise ValueError("execution clock failed") from None
+        if type(now) is not float or not math.isfinite(now):
+            raise ValueError("execution clock must return a finite built-in float")
+        if self._last_time is not None and now < self._last_time:
+            raise ValueError("execution clock moved backwards")
+        self._last_time = now
+        return now
+
+    def _deadline(self) -> float:
+        now = self._now()
+        deadline = now + self._policy.overall_timeout_seconds
+        if not math.isfinite(deadline) or deadline <= now:
+            raise ValueError("execution deadline is not representable")
+        return deadline
+
+    def _remaining(self, deadline: float) -> float:
+        remaining = deadline - self._now()
+        if remaining <= 0:
+            raise ExecutionDeadlineError
+        return remaining
+
+    async def _timed(self, deadline: float, operation: Callable[[], Awaitable[_T]]) -> _T:
+        try:
+            result = await self._timeout_runner(operation, self._remaining(deadline))
+        except TimeoutError:
+            raise ExecutionDeadlineError from None
+        self._remaining(deadline)
+        return result
+
+    async def _cleanup(self, operation: Callable[[], Awaitable[_T]]) -> _T:
+        """Join one cooperative cleanup task despite caller cancellation."""
+        task = asyncio.create_task(operation())
+        interrupted = False
+        deadline = asyncio.get_running_loop().time() + _CLEANUP_SECONDS
+        with anyio.CancelScope(shield=True):
+            while not task.done():
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    task.cancel()
+                    try:
+                        await asyncio.wait_for(task, _CLEANUP_SECONDS)
+                    except BaseException:
+                        pass
+                    raise ExecutionCleanupError
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), remaining)
+                except asyncio.CancelledError:
+                    interrupted = True
+                    asyncio.current_task().uncancel()
+                except TimeoutError:
+                    continue
+                except Exception:
+                    break
+        try:
+            result = task.result()
+        except BaseException:
+            raise ExecutionCleanupError from None
+        if interrupted:
+            raise asyncio.CancelledError
+        return result
+
+    async def _settle(
+        self,
+        permit: CircuitPermit,
+        kind: str,
+        classification: RetryClassification | None = None,
+        *,
+        primary: BaseException | None = None,
+    ) -> None:
+        async def operation() -> bool:
+            if kind == "success":
+                return await self._breaker.record_success(permit)
+            if kind == "failure":
+                return await self._breaker.record_failure(permit, classification)
+            return await self._breaker.abandon(permit)
+
+        try:
+            await self._cleanup(operation)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            if kind != "abandon":
+                try:
+                    await self._cleanup(lambda: self._breaker.abandon(permit))
+                except BaseException:
+                    _logger.error("Execution permit abandonment failed; internal_error")
+            if primary is None:
+                raise
+            _logger.error("Execution permit cleanup failed; internal_error")
+
+    async def _close_stream(
+        self, chunks: AsyncIterator[ChatCompletionChunk], *, primary: BaseException | None = None
+    ) -> bool:
+        try:
+            await self._cleanup(chunks.aclose)
+        except asyncio.CancelledError:
+            if primary is None:
+                raise
+            return True
+        except BaseException:
+            if primary is None:
+                raise
+            _logger.error("Execution stream cleanup failed; internal_error")
+        return False
+
+    async def _candidates(
+        self, request: ChatCompletionRequest, plan: RankedPlan
+    ) -> tuple[tuple[ResolvedTarget, ProviderAdapter], ...]:
+        if type(request) is not ChatCompletionRequest or type(plan) is not RankedPlan:
+            raise TypeError("request and ranked plan have invalid types")
+        if plan.discovery_plan.policy is None:
+            raise ValueError("ranked plan requires an authorized routing policy")
+        if len(plan.candidates) > MAX_CANDIDATES:
+            raise ValueError("ranked plan exceeds candidate bound")
+        if not plan.candidates:
+            return ()
+        if request.model != "auto":
+            if len(plan.candidates) != 1:
+                raise ValueError("explicit model request requires one trusted target")
+            explicit = [
+                ResolvedTarget(provider, request.model)
+                for provider in self._registry.names()
+                if request.model in self._registry.get(provider).supported_models
+            ]
+            if len(explicit) > 1:
+                raise ValueError("registered model identifier is ambiguous")
+            if explicit and plan.candidates[0].target != explicit[0]:
+                raise ValueError("explicit model request requires its registered target")
+        prepared = []
+        for item in plan.candidates:
+            target = item.target
+            allowed = plan.discovery_plan.policy.allowed_providers
+            if allowed is not None and target.provider not in allowed:
+                raise ValueError("ranked plan violates allowed providers")
+            try:
+                adapter = self._registry.get(target.provider)
+                await self._breaker.snapshot(target.provider)
+            except LookupError:
+                raise ValueError("ranked plan contains an unregistered provider") from None
+            if target.model not in adapter.supported_models:
+                raise ValueError("ranked plan contains an unregistered model")
+            try:
+                adapter.validate_capabilities(request, model=target.model)
+            except ProviderCapabilityError:
+                raise ValueError("ranked plan contains an incompatible model") from None
+            prepared.append((target, adapter))
+        return tuple(prepared)
+
+    @staticmethod
+    def _committed(callback: Callable[[], bool]) -> bool:
+        value = callback()
+        if type(value) is not bool:
+            raise ValueError("commitment callback must return a boolean")
+        return value
+
+    @staticmethod
+    def _replay_allowed(source: bool | Callable[[], bool]) -> bool:
+        try:
+            value = source() if callable(source) else source
+        except Exception:
+            raise ValueError("replay permission check failed") from None
+        if type(value) is not bool:
+            raise ValueError("replay permission must be boolean")
+        return value
+
+    async def _admit(
+        self,
+        target: ResolvedTarget,
+        deadline: float,
+        authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
+        sequence: int,
+    ) -> CircuitPermit | None:
+        allowed = await self._timed(deadline, lambda: authorize(target, sequence))
+        if type(allowed) is not bool:
+            raise ValueError("authorization must return a boolean")
+        if not allowed:
+            raise ExecutionAuthorizationError
+        try:
+            admission = await self._timeout_runner(
+                lambda: self._breaker.acquire(target.provider), self._remaining(deadline)
+            )
+        except TimeoutError:
+            raise ExecutionDeadlineError from None
+        try:
+            self._remaining(deadline)
+        except BaseException as error:
+            if admission.admitted:
+                await self._settle(admission.permit, "abandon", primary=error)
+            raise
+        return admission.permit if admission.admitted else None
+
+    async def _retry_wait(
+        self,
+        classification: RetryClassification,
+        local_attempts: int,
+        deadline: float,
+        committed: Callable[[], bool],
+        replay_permitted: bool | Callable[[], bool],
+    ) -> bool:
+        decision = evaluate_retry(
+            classification,
+            response_committed=self._committed(committed),
+            replay_permitted=self._replay_allowed(replay_permitted),
+        )
+        if not decision.eligible:
+            return False
+        schedule = schedule_retry(
+            classification,
+            decision,
+            self._policy.retry,
+            attempts_made=local_attempts,
+            remaining_seconds=self._remaining(deadline),
+            jitter_sample=self._jitter(),
+        )
+        if not schedule.eligible:
+            return False
+        await self._timed(deadline, lambda: self._sleeper(schedule.delay_seconds))
+        return not self._committed(committed) and self._replay_allowed(replay_permitted)
+
+    async def _after_admission(
+        self,
+        permit: CircuitPermit,
+        *,
+        prior_attempt: bool,
+        committed: Callable[[], bool],
+        replay_permitted: bool | Callable[[], bool],
+        last_error: ProviderError | None,
+    ) -> None:
+        if not prior_attempt:
+            return
+        try:
+            blocked = self._committed(committed) or not self._replay_allowed(replay_permitted)
+        except BaseException as error:
+            await self._settle(permit, "abandon", primary=error)
+            raise
+        if blocked:
+            await self._settle(permit, "abandon", primary=last_error)
+            if last_error is not None:
+                raise last_error
+            raise ExecutionUnavailableError
+
+    async def complete(
+        self,
+        request: ChatCompletionRequest,
+        plan: RankedPlan,
+        *,
+        authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
+        committed: Callable[[], bool],
+        replay_permitted: bool | Callable[[], bool],
+    ) -> ExecutionResult:
+        """Execute sequential ranked completions with bounded retry and fallback."""
+        if (
+            type(request) is not ChatCompletionRequest
+            or request.stream
+            or not callable(authorize)
+            or not callable(committed)
+        ):
+            raise ValueError("invalid completion execution inputs")
+        if type(replay_permitted) is not bool and not callable(replay_permitted):
+            raise ValueError("replay_permitted must be boolean or callback")
+        deadline = self._deadline()
+        candidates = await self._timed(deadline, lambda: self._candidates(request, plan))
+        if not candidates:
+            raise ExecutionUnavailableError
+        records: list[AttemptRecord] = []
+        last_error: ProviderError | None = None
+        failed_providers: set[str] = set()
+        for target, adapter in candidates:
+            if target.provider in failed_providers:
+                continue  # Provider-wide quota and health scope; no same-provider fallback.
+            for local in range(1, self._policy.retry.max_attempts + 1):
+                if records and (
+                    self._committed(committed) or not self._replay_allowed(replay_permitted)
+                ):
+                    if last_error is not None:
+                        raise last_error
+                    raise ExecutionUnavailableError
+                if len(records) >= self._policy.max_total_attempts:
+                    if last_error is not None:
+                        raise last_error
+                    raise ExecutionUnavailableError
+                sequence = len(records) + 1
+                permit = await self._admit(target, deadline, authorize, sequence)
+                if permit is None:
+                    break
+                await self._after_admission(
+                    permit,
+                    prior_attempt=bool(records),
+                    committed=committed,
+                    replay_permitted=replay_permitted,
+                    last_error=last_error,
+                )
+                initiated = False
+
+                async def invoke(
+                    adapter: ProviderAdapter = adapter, target: ResolvedTarget = target
+                ) -> ChatCompletionResponse:
+                    nonlocal initiated
+                    initiated = True
+                    return await adapter.complete(request, model=target.model)
+
+                try:
+                    response = await self._timed(deadline, invoke)
+                    if type(response) is not ChatCompletionResponse:
+                        raise ProviderProtocolError("gateway")
+                except ProviderError as error:
+                    classification = classify_failure(error)
+                    await self._settle(permit, "failure", classification, primary=error)
+                    records.append(
+                        AttemptRecord(
+                            target.provider,
+                            target.model,
+                            sequence,
+                            classification.category,
+                            local > 1,
+                            bool(records) and local == 1,
+                        )
+                    )
+                    last_error = error
+                    failed_providers.add(target.provider)
+                    decision = evaluate_retry(
+                        classification,
+                        response_committed=self._committed(committed),
+                        replay_permitted=self._replay_allowed(replay_permitted),
+                    )
+                    if not decision.eligible:
+                        raise
+                    if (
+                        local < self._policy.retry.max_attempts
+                        and len(records) < self._policy.max_total_attempts
+                    ):
+                        if await self._retry_wait(
+                            classification, local, deadline, committed, replay_permitted
+                        ):
+                            continue
+                    break
+                except BaseException as error:
+                    await self._settle(permit, "abandon", primary=error)
+                    if initiated:
+                        records.append(
+                            AttemptRecord(
+                                target.provider,
+                                target.model,
+                                sequence,
+                                "deadline_exceeded"
+                                if isinstance(error, ExecutionDeadlineError)
+                                else "abandoned",
+                                local > 1,
+                                bool(records) and local == 1,
+                            )
+                        )
+                    raise
+                else:
+                    await self._settle(permit, "success")
+                    records.append(
+                        AttemptRecord(
+                            target.provider,
+                            target.model,
+                            sequence,
+                            "success",
+                            local > 1,
+                            bool(records) and local == 1,
+                        )
+                    )
+                    return ExecutionResult(response, tuple(records))
+        if last_error is not None:
+            raise last_error
+        raise ExecutionUnavailableError
+
+    def stream(
+        self,
+        request: ChatCompletionRequest,
+        plan: RankedPlan,
+        *,
+        authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
+        committed: Callable[[], bool],
+        replay_permitted: bool | Callable[[], bool],
+    ) -> ExecutionStream:
+        """Return an owned stream; its first yield ends transparent replay."""
+        if (
+            type(request) is not ChatCompletionRequest
+            or not request.stream
+            or not callable(authorize)
+            or not callable(committed)
+        ):
+            raise ValueError("invalid streaming execution inputs")
+        if type(replay_permitted) is not bool and not callable(replay_permitted):
+            raise ValueError("replay_permitted must be boolean or callback")
+        return ExecutionStream(
+            lambda records: self._stream_events(
+                request, plan, authorize, committed, replay_permitted, records
+            )
+        )
+
+    async def _stream_events(
+        self,
+        request: ChatCompletionRequest,
+        plan: RankedPlan,
+        authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
+        committed: Callable[[], bool],
+        replay_permitted: bool | Callable[[], bool],
+        records: list[AttemptRecord],
+    ) -> AsyncIterator[ChatCompletionChunk]:
+        deadline = self._deadline()
+        candidates = await self._timed(deadline, lambda: self._candidates(request, plan))
+        if not candidates:
+            raise ExecutionUnavailableError
+        last_error: ProviderError | None = None
+        failed_providers: set[str] = set()
+        for target, adapter in candidates:
+            if target.provider in failed_providers:
+                continue
+            for local in range(1, self._policy.retry.max_attempts + 1):
+                if records and (
+                    self._committed(committed) or not self._replay_allowed(replay_permitted)
+                ):
+                    if last_error is not None:
+                        raise last_error
+                    raise ExecutionUnavailableError
+                if len(records) >= self._policy.max_total_attempts:
+                    if last_error is not None:
+                        raise last_error
+                    raise ExecutionUnavailableError
+                sequence = len(records) + 1
+                permit = await self._admit(target, deadline, authorize, sequence)
+                if permit is None:
+                    break
+                await self._after_admission(
+                    permit,
+                    prior_attempt=bool(records),
+                    committed=committed,
+                    replay_permitted=replay_permitted,
+                    last_error=last_error,
+                )
+                chunks = None
+                handed_off = False
+                finished = False
+                close_attempted = False
+                try:
+                    chunks = adapter.stream(request, model=target.model)
+                    try:
+                        first = await self._timed(deadline, lambda chunks=chunks: anext(chunks))
+                    except StopAsyncIteration:
+                        raise ProviderProtocolError("gateway") from None
+                    if type(first) is not ChatCompletionChunk:
+                        raise ProviderProtocolError("gateway")
+                    chunk = first
+                    while True:
+                        if chunk.choices and chunk.choices[0].finish_reason is not None:
+                            finished = True
+                        handed_off = True
+                        yield chunk
+                        try:
+                            chunk = await self._timed(deadline, lambda chunks=chunks: anext(chunks))
+                        except StopAsyncIteration:
+                            break
+                        if type(chunk) is not ChatCompletionChunk or (finished and chunk.choices):
+                            raise ProviderProtocolError("gateway")
+                    if not finished:
+                        raise ProviderProtocolError("gateway")
+                    close_attempted = True
+                    await self._close_stream(chunks)
+                    await self._settle(permit, "success")
+                    records.append(
+                        AttemptRecord(
+                            target.provider,
+                            target.model,
+                            sequence,
+                            "success",
+                            local > 1,
+                            bool(records) and local == 1,
+                        )
+                    )
+                    return
+                except ProviderError as error:
+                    cleanup_cancelled = False
+                    if chunks is not None and not close_attempted:
+                        cleanup_cancelled = await self._close_stream(chunks, primary=error)
+                    classification = classify_failure(error)
+                    await self._settle(permit, "failure", classification, primary=error)
+                    records.append(
+                        AttemptRecord(
+                            target.provider,
+                            target.model,
+                            sequence,
+                            classification.category,
+                            local > 1,
+                            bool(records) and local == 1,
+                        )
+                    )
+                    last_error = error
+                    failed_providers.add(target.provider)
+                    if cleanup_cancelled:
+                        raise asyncio.CancelledError from None
+                    if handed_off:
+                        raise
+                    decision = evaluate_retry(
+                        classification,
+                        response_committed=self._committed(committed),
+                        replay_permitted=self._replay_allowed(replay_permitted),
+                    )
+                    if not decision.eligible:
+                        raise
+                    if (
+                        local < self._policy.retry.max_attempts
+                        and len(records) < self._policy.max_total_attempts
+                    ):
+                        if await self._retry_wait(
+                            classification, local, deadline, committed, replay_permitted
+                        ):
+                            continue
+                    break
+                except BaseException as error:
+                    cleanup_cancelled = False
+                    if chunks is not None and not close_attempted:
+                        cleanup_cancelled = await self._close_stream(chunks, primary=error)
+                    await self._settle(permit, "abandon", primary=error)
+                    records.append(
+                        AttemptRecord(
+                            target.provider,
+                            target.model,
+                            sequence,
+                            "deadline_exceeded"
+                            if isinstance(error, ExecutionDeadlineError)
+                            else "abandoned",
+                            local > 1,
+                            bool(records) and local == 1,
+                        )
+                    )
+                    if cleanup_cancelled:
+                        raise asyncio.CancelledError from None
+                    raise
+        if last_error is not None:
+            raise last_error
+        raise ExecutionUnavailableError
