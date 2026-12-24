@@ -68,6 +68,7 @@ def test_missing_and_zero_metadata_are_distinct_and_exact():
         ("quality_score", Decimal("100.01")),
         ("quality_score", Decimal("-1")),
         ("quality_score", Decimal("NaN")),
+        ("quality_score", Decimal("Infinity")),
         ("quality_score", 1.5),
         ("input_inr_per_million_tokens", 1.2),
         ("input_inr_per_million_tokens", True),

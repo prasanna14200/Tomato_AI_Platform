@@ -13,7 +13,7 @@ _MILLION = Decimal("1000000")
 
 @dataclass(frozen=True, slots=True)
 class RankedCandidate:
-    """One candidate with an ascending score: INR cost or latency milliseconds."""
+    """One candidate with a strategy-specific Decimal score and optional INR cost."""
 
     candidate: RoutingCandidate
     score: Decimal
@@ -120,4 +120,29 @@ def rank_fastest(plan: RoutingPlan, estimate: TokenEstimate) -> RankedPlan:
             )
         )
     ranked.sort(key=lambda item: (item.score, item.target.provider, item.target.model))
+    return RankedPlan(plan, estimate, tuple(ranked))
+
+
+def rank_quality(plan: RoutingPlan, estimate: TokenEstimate) -> RankedPlan:
+    """Order quality-known candidates by descending score with lexical ties."""
+    if not isinstance(plan, RoutingPlan) or not isinstance(estimate, TokenEstimate):
+        raise TypeError("plan and estimate have invalid types")
+    if plan.policy is None or plan.policy.strategy != "quality":
+        raise ValueError("quality ranking requires a quality routing policy")
+    ranked: list[RankedCandidate] = []
+    for candidate in plan.candidates:
+        quality = candidate.profile.quality_score
+        if quality is None:
+            continue
+        ranked.append(
+            RankedCandidate(
+                candidate,
+                score=quality,
+                estimated_cost_inr=estimate_cost_inr(estimate, candidate.profile),
+            )
+        )
+    # Decimal unary negation rounds in the caller's context; copy_negate does not.
+    ranked.sort(
+        key=lambda item: (item.score.copy_negate(), item.target.provider, item.target.model)
+    )
     return RankedPlan(plan, estimate, tuple(ranked))

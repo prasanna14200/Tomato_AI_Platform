@@ -16,6 +16,7 @@ from services.gateway.routing import (
     RoutingPolicy,
     TokenEstimate,
     rank_fastest,
+    rank_quality,
 )
 
 
@@ -166,7 +167,8 @@ async def test_unknown_allowed_provider_cannot_expand_candidate_access():
 @pytest.mark.asyncio
 async def test_profiles_are_snapshotted_and_unregistered_profiles_rejected():
     registry = ProviderRegistry()
-    registry.register(OfflineAdapter("gemini", {"model-a": caps()}))
+    adapter = OfflineAdapter("gemini", {"model-a": caps()})
+    registry.register(adapter)
     policies = InMemoryRoutingPolicyRepository()
     target = ResolvedTarget("gemini", "model-a")
     profiles = {
@@ -181,6 +183,10 @@ async def test_profiles_are_snapshotted_and_unregistered_profiles_rejected():
     await policies.set(TEAM.team_id, RoutingPolicy("quality"))
     plan = await router.plan_for(request(), team=TEAM)
     assert plan.candidates[0].profile.quality_score == Decimal("92.5")
+    ranked = rank_quality(plan, TokenEstimate(1, 1))
+    assert ranked.candidates[0].candidate is plan.candidates[0]
+    assert ranked.candidates[0].score == Decimal("92.5")
+    assert adapter.calls == 0
     with pytest.raises(ValueError):
         CandidateDiscovery(
             registry,
