@@ -7,7 +7,7 @@ import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import anyio
 
@@ -16,6 +16,7 @@ from services.gateway.api.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
 )
+from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.providers.base import ProviderAdapter
 from services.gateway.providers.errors import (
@@ -24,6 +25,10 @@ from services.gateway.providers.errors import (
     ProviderProtocolError,
 )
 from services.gateway.providers.registry import ProviderRegistry
+
+if TYPE_CHECKING:
+    from services.gateway.accounting.budget import ProviderAttemptAccounting
+    from services.gateway.accounting.pricing import PricingSnapshot
 
 from .backoff import RetryPolicy, schedule_retry
 from .chaos import ChaosDirective, ChaosEvidence
@@ -78,6 +83,11 @@ class ExecutionDeadlineError(TimeoutError):
 class ExecutionCleanupError(RuntimeError):
     def __init__(self) -> None:
         super().__init__("Provider attempt cleanup failed.")
+
+
+class ExecutionAccountingError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("Provider attempt accounting authorization failed.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +227,7 @@ class ResilienceExecutor:
         timeout_runner: Callable[
             [Callable[[], Awaitable[_T]], float], Awaitable[_T]
         ] = _default_timeout,
+        accounting: "ProviderAttemptAccounting | None" = None,
     ) -> None:
         if not isinstance(registry, ProviderRegistry) or not isinstance(
             breaker, InMemoryCircuitBreaker
@@ -226,6 +237,8 @@ class ResilienceExecutor:
             raise TypeError("policy must be ExecutionPolicy")
         if not all(callable(item) for item in (clock, sleeper, jitter, timeout_runner)):
             raise TypeError("execution dependencies must be callable")
+        if accounting is not None and not callable(getattr(accounting, "authorize", None)):
+            raise TypeError("accounting must implement ProviderAttemptAccounting")
         self._registry = registry
         self._breaker = breaker
         self._policy = policy or ExecutionPolicy()
@@ -233,6 +246,7 @@ class ResilienceExecutor:
         self._sleeper = sleeper
         self._jitter = jitter
         self._timeout_runner = timeout_runner
+        self._accounting = accounting
         self._last_time: float | None = None
 
     def _now(self) -> float:
@@ -429,12 +443,45 @@ class ResilienceExecutor:
             except Exception:
                 _logger.error("Chaos evidence observer failed; internal_error")
 
+    @staticmethod
+    def _pricing_for(
+        plan: RankedPlan,
+        target: ResolvedTarget,
+    ) -> "PricingSnapshot | None":
+        from services.gateway.accounting.pricing import PricingSnapshot
+
+        for ranked in plan.candidates:
+            if ranked.target == target:
+                profile = ranked.candidate.profile
+                if (
+                    profile.input_inr_per_million_tokens is None
+                    or profile.output_inr_per_million_tokens is None
+                    or profile.metadata_provenance is None
+                ):
+                    return None
+                try:
+                    return PricingSnapshot(
+                        target,
+                        profile.input_inr_per_million_tokens,
+                        profile.output_inr_per_million_tokens,
+                        profile.metadata_provenance,
+                    )
+                except (TypeError, ValueError):
+                    return None
+        return None
+
     async def _admit(
         self,
         target: ResolvedTarget,
         deadline: float,
         authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
         sequence: int,
+        *,
+        request: ChatCompletionRequest,
+        team: AuthenticatedTeam | None,
+        plan: RankedPlan,
+        committed: Callable[[], bool],
+        replay_permitted: bool | Callable[[], bool],
     ) -> CircuitPermit | None:
         allowed = await self._timed(deadline, lambda: authorize(target, sequence))
         if type(allowed) is not bool:
@@ -447,13 +494,37 @@ class ResilienceExecutor:
             )
         except TimeoutError:
             raise ExecutionDeadlineError from None
+        if not admission.admitted:
+            return None
         try:
             self._remaining(deadline)
+            if self._accounting is not None:
+                if type(team) is not AuthenticatedTeam:
+                    raise ExecutionAccountingError
+                pricing = self._pricing_for(plan, target)
+                if pricing is None:
+                    raise ExecutionAccountingError
+                accounting = await self._timed(
+                    deadline,
+                    lambda: self._accounting.authorize(team, request, target, pricing),
+                )
+                if getattr(accounting, "status", None) != "AUTHORIZED" or not getattr(
+                    accounting, "newly_authorized", False
+                ):
+                    raise ExecutionAccountingError
+                from services.gateway.accounting.budget import AttemptAccountingAuthorization
+
+                authorization = getattr(accounting, "authorization", None)
+                if type(authorization) is not AttemptAccountingAuthorization:
+                    raise ExecutionAccountingError
+                if not authorization.is_owned_by(team, request, target, pricing):
+                    raise ExecutionAccountingError
+                if self._committed(committed) or not self._replay_allowed(replay_permitted):
+                    raise ExecutionAccountingError
         except BaseException as error:
-            if admission.admitted:
-                await self._settle(admission.permit, "abandon", primary=error)
+            await self._settle(admission.permit, "abandon", primary=error)
             raise
-        return admission.permit if admission.admitted else None
+        return admission.permit
 
     async def _retry_wait(
         self,
@@ -513,6 +584,7 @@ class ResilienceExecutor:
         authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
+        team: AuthenticatedTeam | None = None,
         chaos: ChaosDirective | None = None,
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
         on_attempt: Callable[[AttemptRecord], None] | None = None,
@@ -576,7 +648,17 @@ class ResilienceExecutor:
                         raise last_error
                     raise ExecutionUnavailableError
                 sequence = len(records) + 1
-                permit = await self._admit(target, deadline, authorize, sequence)
+                permit = await self._admit(
+                    target,
+                    deadline,
+                    authorize,
+                    sequence,
+                    request=request,
+                    team=team,
+                    plan=plan,
+                    committed=committed,
+                    replay_permitted=replay_permitted,
+                )
                 if permit is None:
                     break
                 await self._after_admission(
@@ -672,6 +754,7 @@ class ResilienceExecutor:
         authorize: Callable[[ResolvedTarget, int], Awaitable[bool]],
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
+        team: AuthenticatedTeam | None = None,
         chaos: ChaosDirective | None = None,
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
     ) -> ExecutionStream:
@@ -687,6 +770,8 @@ class ResilienceExecutor:
             raise ValueError("replay_permitted must be boolean or callback")
         if on_synthetic is not None and not callable(on_synthetic):
             raise ValueError("chaos evidence observer must be callable")
+        if self._accounting is not None:
+            raise ExecutionAccountingError
         return ExecutionStream(
             lambda records, synthetic: self._stream_events(
                 request,
@@ -698,6 +783,7 @@ class ResilienceExecutor:
                 synthetic,
                 chaos,
                 on_synthetic,
+                team,
             ),
             include_synthetic=True,
         )
@@ -713,6 +799,7 @@ class ResilienceExecutor:
         synthetic: list[ChaosEvidence],
         chaos: ChaosDirective | None,
         on_synthetic: Callable[[ChaosEvidence], None] | None,
+        team: AuthenticatedTeam | None,
     ) -> AsyncIterator[ChatCompletionChunk]:
         deadline = self._deadline()
         chaos = self._validated_chaos(chaos)
@@ -748,7 +835,17 @@ class ResilienceExecutor:
                         raise last_error
                     raise ExecutionUnavailableError
                 sequence = len(records) + 1
-                permit = await self._admit(target, deadline, authorize, sequence)
+                permit = await self._admit(
+                    target,
+                    deadline,
+                    authorize,
+                    sequence,
+                    request=request,
+                    team=team,
+                    plan=plan,
+                    committed=committed,
+                    replay_permitted=replay_permitted,
+                )
                 if permit is None:
                     break
                 await self._after_admission(

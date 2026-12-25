@@ -132,6 +132,7 @@ class ChatService:
                 authorize=self._authorize_attempt(team, plan),
                 committed=committed or (lambda: False),
                 replay_permitted=replay_permitted,
+                team=team,
                 chaos=chaos,
                 on_synthetic=on_synthetic,
                 on_attempt=on_attempt,
@@ -170,6 +171,7 @@ class ChatService:
                 authorize=self._authorize_attempt(team, plan),
                 committed=committed or (lambda: False),
                 replay_permitted=replay_permitted,
+                team=team,
                 chaos=chaos,
                 on_synthetic=on_synthetic,
             )

@@ -1,6 +1,6 @@
 # M3 budget and rate-limiting architecture (Stage 4.1 proposal)
 
-**Status:** Stage 4.2 Redis infrastructure, Stage 4.3 internal per-key RPM admission, Stage 4.4 offline exact modeled attempt-cost arithmetic and Stage 4.5 standalone RESERVED-only team budget admission exist. No public rate enforcement, provider-linked reservation, token budget, INR debit, or financial executor hook exists in the gateway. This document specifies proposed boundaries for Stages 4.6–4.10. It does not assert organizer decisions that the retained brief does not provide.
+**Status:** Stage 4.2 Redis infrastructure, Stage 4.3 internal per-key RPM admission, Stage 4.4 offline exact modeled attempt-cost arithmetic, Stage 4.5 standalone RESERVED-only team budget admission and Stage 4.6 standalone provider-attempt lifecycle support exist. No public rate enforcement, public gateway budget enforcement, usage settlement, UNCERTAIN reconciliation or full streaming lifecycle exists. This document specifies remaining boundaries for Stages 4.7–4.10 and Stage 4.8 streaming accounting. It does not assert organizer decisions that the retained brief does not provide.
 
 ## 1. Source contract and requirement map
 
@@ -116,7 +116,11 @@ Proposed fixed OpenAI-style errors, pending organizer confirmation: per-key RPM 
 | 4.9 Evaluation policy enforcement | Extend evaluation provisioning and compensation; depends on 4.3–4.8 | Existing response envelope retained; per-key RPM, team INR/token isolation, collision and partial-failure cleanup tests |
 | 4.10 Gateway integration | Wire ordered admission and safe error mapping into authenticated route; depends on 4.2–4.9 | Mock upstream HTTP and local socket scenarios, Redis concurrency/failure tests, full suite, lifecycle and security review; live/deployed evidence separately gated |
 
-The proposed future interfaces and files may be refined during each stage after direct source inspection. Stage 4.2 is implemented under `shared/redis/`; Stage 4.3 implements internal RPM admission, Stage 4.4 implements offline per-attempt arithmetic, and Stage 4.5 implements standalone RESERVED-only team admission. Stages 4.6–4.10 remain unimplemented.
+The proposed future interfaces and files may be refined during each stage after direct source inspection. Stage 4.2 is implemented under `shared/redis/`; Stage 4.3 implements internal RPM admission, Stage 4.4 implements offline per-attempt arithmetic, Stage 4.5 implements standalone RESERVED-only team admission, and Stage 4.6 implements standalone attempt lifecycle transitions and an explicit executor accounting dependency. No public gateway wiring or settlement is added.
+
+Stage 4.6 keeps two permitted transitions: RESERVED -> IN_FLIGHT and RESERVED -> RELEASED. IN_FLIGHT is conservative execution authorization only; it does not prove provider receipt or billing. A newly confirmed IN_FLIGHT transition grants one provider invocation permit. Existing IN_FLIGHT evidence and existing reservation evidence do not grant repeated permits. Concurrent callers are generation-fenced and one-use by transition result. RELEASED requires trusted internal non-invocation proof, the same generation and identities, and an exact held reduction. It preserves all historical attempt evidence and does not change settled spending. Ambiguous, lost or cancelled transitions retain possible liability.
+
+The standalone `BudgetAttemptAccounting` dependency reserves an estimated cost, marks it IN_FLIGHT, and returns a new authorization only when the transition is confirmed NEW. It rejects missing or mismatched pricing, insufficient budget and ambiguous state. The standalone `ResilienceExecutor` checks accounting after routing authorization and circuit admission but before adapter I/O. Circuit-open skips, synthetic chaos and accounting denial do not invoke the provider. Accounting-enabled streaming is rejected until Stage 4.8. No public gateway constructor currently enables accounting.
 
 ## 11. Unresolved organizer and deployment decisions
 

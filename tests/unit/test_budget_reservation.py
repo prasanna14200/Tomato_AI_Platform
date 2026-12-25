@@ -13,12 +13,15 @@ from services.gateway.accounting.budget import (
     _INIT,
     _READ,
     _RESERVE,
+    _TRANSITION,
     MAX_CAS_ATTEMPTS,
     MAX_CUMULATIVE_UNITS,
     MAX_RESERVATIONS,
     MAX_STATE_VERSION,
+    BudgetAttemptAccounting,
     BudgetContractError,
     BudgetReservationService,
+    NonInvocationProof,
     ReservationDecision,
     ReservationId,
     ReservationRecord,
@@ -27,6 +30,7 @@ from services.gateway.accounting.budget import (
 )
 from services.gateway.accounting.money import MAX_ATTEMPT_COST_UNITS, AttemptCost
 from services.gateway.accounting.pricing import PricingSnapshot
+from services.gateway.api.schemas import ChatCompletionRequest
 from services.gateway.chat.resolver import ResolvedTarget
 from shared.config import Settings
 from shared.redis.client import RedisFoundation, RedisOptions
@@ -44,6 +48,7 @@ class ScriptedRedis:
             TrustedScript("read", _READ, lambda x: x).sha1: "read",
             TrustedScript("init", _INIT, lambda x: x).sha1: "init",
             TrustedScript("reserve", _RESERVE, lambda x: x).sha1: "reserve",
+            TrustedScript("transition", _TRANSITION, lambda x: x).sha1: "transition",
         }
 
     async def evalsha(self, sha: str, numkeys: int, *values: object) -> object:
@@ -70,6 +75,28 @@ class ScriptedRedis:
                 b"version": b"0",
                 b"count": b"0",
             }
+            return 1
+        if kind == "transition":
+            args = values[1:]
+            state = self.data.get(key)
+            if state is None:
+                return 2
+            names = ("team", "generation", "limit", "settled", "held", "version", "count")
+            if any(
+                state.get(name.encode()) != str(value).encode()
+                for name, value in zip(names, args[:7], strict=True)
+            ):
+                return 0
+            attempt = str(args[7]).encode()
+            operation = str(args[8]).encode()
+            expected = str(args[9])
+            new_payload = str(args[10])
+            if state.get(attempt) != expected.encode() or state.get(operation) != attempt:
+                return 0
+            state[b"version"] = str(args[11]).encode()
+            state[b"held"] = str(args[12]).encode()
+            state[attempt] = new_payload.encode()
+            state[operation] = attempt
             return 1
         if self.reserve_failure is not None:
             raise self.reserve_failure
@@ -475,6 +502,70 @@ async def test_successful_mutation_with_lost_reply_is_ambiguous_and_idempotent()
 
 
 @pytest.mark.asyncio
+async def test_cancellation_during_reservation_propagates_without_mutation() -> None:
+    class CancelReservationRedis(ScriptedRedis):
+        async def evalsha(self, sha: str, numkeys: int, *values: object) -> object:
+            if self._shas[sha] == "reserve":
+                raise asyncio.CancelledError()
+            return await super().evalsha(sha, numkeys, *values)
+
+    fake = CancelReservationRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10, provisioning_authorized=True)
+    with pytest.raises(asyncio.CancelledError):
+        await budget.reserve(request(amount=2))
+    state = await budget._read("team_a")
+    assert state is not None and state[0].held_units == 0
+
+
+@pytest.mark.asyncio
+async def test_lost_in_flight_mutation_reply_is_ambiguous_then_existing() -> None:
+    class LostTransitionRedis(ScriptedRedis):
+        lost = False
+
+        async def evalsha(self, sha: str, numkeys: int, *values: object) -> object:
+            result = await super().evalsha(sha, numkeys, *values)
+            if self._shas[sha] == "transition" and not self.lost:
+                self.lost = True
+                raise RedisTimeoutError()
+            return result
+
+    fake = LostTransitionRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=2))
+    assert reserved.status == "ADMITTED" and reserved.record is not None
+    transition_id = ReservationId.new()
+    first = await budget.mark_in_flight(reserved.record, transition_id)
+    assert first.status == "AMBIGUOUS"
+    second = await budget.mark_in_flight(reserved.record, transition_id)
+    assert second.status == "EXISTING"
+    assert not second.newly_authorized
+
+
+@pytest.mark.asyncio
+async def test_generation_replacement_during_transition_confirmation_is_rejected() -> None:
+    class ReplacedTransitionRedis(ScriptedRedis):
+        replaced = False
+
+        async def evalsha(self, sha: str, numkeys: int, *values: object) -> object:
+            if self._shas[sha] == "transition" and not self.replaced:
+                self.replaced = True
+                state = self.data[values[0]]
+                state[b"generation"] = b"b" * 32
+                return 0
+            return await super().evalsha(sha, numkeys, *values)
+
+    fake = ReplacedTransitionRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=2))
+    assert reserved.status == "ADMITTED" and reserved.record is not None
+    decision = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert decision.status in {"CONFLICT", "CORRUPTED"}
+
+
+@pytest.mark.asyncio
 async def test_cancellation_after_mutation_preserves_hold_and_propagates() -> None:
     class CancelAfterWriteRedis(ScriptedRedis):
         cancelled = False
@@ -574,3 +665,164 @@ async def test_capacity_boundary_and_existing_evidence_at_capacity() -> None:
     assert (await budget.reserve(request(amount=0))).status == "CAPACITY"
     assert (await budget.reserve(final)).status == "EXISTING"
     assert fake.data[key][b"held"] == b"0" and fake.data[key][b"settled"] == b"0"
+
+
+def test_transition_lua_contains_no_monetary_arithmetic() -> None:
+    assert "tonumber(ARGV[5])" not in _TRANSITION
+    assert "tonumber(ARGV[3])" not in _TRANSITION
+    assert "tonumber(ARGV[4])" not in _TRANSITION
+    assert "subtract(" not in _TRANSITION
+
+
+@pytest.mark.asyncio
+async def test_released_and_in_flight_records_still_count_toward_capacity() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", MAX_RESERVATIONS, provisioning_authorized=True)
+    key = next(iter(fake.data))
+    pricing = request(amount=0).pricing
+    for number in range(1, MAX_RESERVATIONS + 1):
+        item = ReservationRequest(
+            "team_a",
+            ReservationId(f"{number:032x}"),
+            ReservationId(f"{number + MAX_RESERVATIONS:032x}"),
+            AttemptCost(0),
+            pricing,
+        )
+        payload_status = "IN_FLIGHT" if number == 1 else "RESERVED"
+        transition_id = ReservationId.new() if payload_status == "IN_FLIGHT" else None
+        payload = item.payload(
+            fake.data[key][b"generation"].decode(),
+            number,
+            status=payload_status,
+            transition_id=transition_id,
+        )
+        fake.data[key][("a:" + item.attempt_id.value).encode()] = payload.encode()
+        fake.data[key][("o:" + item.operation_id.value).encode()] = (
+            "a:" + item.attempt_id.value
+        ).encode()
+    fake.data[key][b"count"] = str(MAX_RESERVATIONS).encode()
+    fake.data[key][b"version"] = str(MAX_RESERVATIONS).encode()
+    assert (await budget.reserve(request(amount=0))).status == "CAPACITY"
+
+
+@pytest.mark.asyncio
+async def test_in_flight_transition_duplicate_and_concurrent_authorization() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10, provisioning_authorized=True)
+    item = request(amount=3)
+    reserved = await budget.reserve(item)
+    assert reserved.status == "ADMITTED" and reserved.record is not None
+
+    transition_id = ReservationId.new()
+    first, second = await asyncio.gather(
+        budget.mark_in_flight(reserved.record, transition_id),
+        budget.mark_in_flight(reserved.record, transition_id),
+    )
+    assert sorted(decision.status for decision in (first, second)) == ["EXISTING", "NEW"]
+    assert sum(decision.newly_authorized for decision in (first, second)) == 1
+    authorized = next(decision for decision in (first, second) if decision.newly_authorized)
+    assert authorized.record is not None and authorized.record.status == "IN_FLIGHT"
+    assert authorized.record.transition_id == transition_id
+    assert (await budget._read("team_a"))[0].held_units == 3
+
+
+@pytest.mark.asyncio
+async def test_safe_release_duplicate_and_release_in_flight_race() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10, provisioning_authorized=True)
+
+    reserved = await budget.reserve(request(amount=4))
+    assert reserved.status == "ADMITTED" and reserved.record is not None
+    proof = NonInvocationProof(
+        reserved.record.request.attempt_id,
+        reserved.record.request.operation_id,
+    )
+    release_id = ReservationId.new()
+    first = await budget.release_uninvoked(
+        reserved.record,
+        release_id,
+        proof=proof,
+    )
+    assert first.status == "NEW" and first.record is not None
+    assert first.record.status == "RELEASED"
+    wrong_proof = NonInvocationProof(
+        ReservationId.new(),
+        reserved.record.request.operation_id,
+    )
+    with pytest.raises(BudgetContractError):
+        await budget.release_uninvoked(
+            reserved.record,
+            ReservationId.new(),
+            proof=wrong_proof,
+        )
+    duplicate = await budget.release_uninvoked(
+        reserved.record,
+        release_id,
+        proof=proof,
+    )
+    assert duplicate.status == "EXISTING"
+    assert (await budget._read("team_a"))[0].held_units == 0
+
+    racing = await budget.reserve(request(amount=2))
+    assert racing.status == "ADMITTED" and racing.record is not None
+    racing_proof = NonInvocationProof(
+        racing.record.request.attempt_id,
+        racing.record.request.operation_id,
+    )
+    mark_id = ReservationId.new()
+    race_release_id = ReservationId.new()
+    mark, release = await asyncio.gather(
+        budget.mark_in_flight(racing.record, mark_id),
+        budget.release_uninvoked(
+            racing.record,
+            race_release_id,
+            proof=racing_proof,
+        ),
+    )
+    assert sum(decision.status == "NEW" for decision in (mark, release)) == 1
+    assert mark.status == "NEW" or release.status == "NEW"
+
+
+@pytest.mark.asyncio
+async def test_budget_attempt_accounting_authorizes_only_new_in_flight() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**30, provisioning_authorized=True)
+    accounting = BudgetAttemptAccounting(budget)
+    chat_request = ChatCompletionRequest.model_validate(
+        {
+            "model": "model",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+    )
+    team = type("Team", (), {"team_id": "team_a"})()
+    from services.gateway.auth.models import AuthenticatedTeam
+
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    target = ResolvedTarget("gemini", "model")
+    prices = PricingSnapshot(
+        target,
+        Decimal("1.25"),
+        Decimal("2"),
+        "test",
+    )
+    first = await accounting.authorize(team, chat_request, target, prices)
+    second_attempt = await accounting.authorize(team, chat_request, target, prices)
+    assert first.status == "AUTHORIZED" and first.newly_authorized
+    assert second_attempt.status == "AUTHORIZED" and second_attempt.newly_authorized
+
+    mismatched = await accounting.authorize(
+        team,
+        chat_request,
+        ResolvedTarget("gemini", "model"),
+        PricingSnapshot(
+            ResolvedTarget("groq", "model"),
+            Decimal("1"),
+            Decimal("1"),
+            "test",
+        ),
+    )
+    assert mismatched.status == "DENIED"

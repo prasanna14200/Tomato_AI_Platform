@@ -13,6 +13,7 @@ from .circuit_breaker import (
 from .estimator import TokenEstimate, estimate_tokens
 from .executor import (
     AttemptRecord,
+    ExecutionAccountingError,
     ExecutionAuthorizationError,
     ExecutionCleanupError,
     ExecutionDeadlineError,
@@ -46,6 +47,7 @@ __all__ = [
     "CircuitPermit",
     "CircuitSnapshot",
     "CircuitState",
+    "ExecutionAccountingError",
     "ExecutionAuthorizationError",
     "ExecutionCleanupError",
     "ExecutionDeadlineError",

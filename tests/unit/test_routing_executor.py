@@ -8,6 +8,14 @@ from decimal import Decimal
 import anyio
 import pytest
 
+from services.gateway.accounting.budget import (
+    AttemptAccountingAuthorization,
+    AttemptAccountingDecision,
+    ReservationId,
+    ReservationRecord,
+    ReservationRequest,
+)
+from services.gateway.accounting.pricing import PricingSnapshot, estimate_request_cost
 from services.gateway.api.chaos import ChaosAuthorizationError, authorize_chaos_header
 from services.gateway.api.eval_hooks import EvaluationPolicy, EvaluationPolicyStore
 from services.gateway.api.schemas import (
@@ -44,6 +52,7 @@ from services.gateway.routing import (
 )
 from services.gateway.routing.executor import (
     AttemptRecord,
+    ExecutionAccountingError,
     ExecutionAuthorizationError,
     ExecutionCleanupError,
     ExecutionDeadlineError,
@@ -149,7 +158,7 @@ def chunk(model, *, finish=None):
     )
 
 
-def setup(*, policy=None, breaker_policy=None):
+def setup(*, policy=None, breaker_policy=None, accounting=None):
     registry = ProviderRegistry()
     first = Adapter("gemini", "model-a")
     second = Adapter("groq", "model-b")
@@ -166,7 +175,13 @@ def setup(*, policy=None, breaker_policy=None):
         clock.now += delay
 
     executor = ResilienceExecutor(
-        registry, breaker, policy, clock=clock, sleeper=sleep, jitter=lambda: 1.0
+        registry,
+        breaker,
+        policy,
+        clock=clock,
+        sleeper=sleep,
+        jitter=lambda: 1.0,
+        accounting=accounting,
     )
     candidates = {}
     for adapter in (first, second):
@@ -193,6 +208,48 @@ async def allow(_target, _sequence):
 
 def uncommitted():
     return False
+
+
+class AccountingDecision:
+    def __init__(self, status, authorization=None):
+        self.status = status
+        self.authorization = authorization
+
+    @property
+    def newly_authorized(self):
+        return self.status == "AUTHORIZED" and self.authorization is not None
+
+
+class Accounting:
+    def __init__(self, status="AUTHORIZED"):
+        self.status = status
+        self.calls = []
+
+    async def authorize(self, team, request, target, pricing):
+        self.calls.append((team, request, target, pricing))
+        if self.status != "AUTHORIZED":
+            return AccountingDecision(self.status)
+        estimated = estimate_request_cost(request, pricing)
+        reservation = ReservationRequest(
+            team.team_id,
+            ReservationId.new(),
+            ReservationId.new(),
+            estimated.cost,
+            pricing,
+        )
+        transition = ReservationId.new()
+        record = ReservationRecord(
+            reservation,
+            "a" * 32,
+            1,
+            "IN_FLIGHT",
+            transition,
+        )
+        authorization = AttemptAccountingAuthorization(record, transition)
+        return AttemptAccountingDecision(
+            "AUTHORIZED",
+            authorization,
+        )
 
 
 async def complete(
@@ -1871,3 +1928,244 @@ async def test_concurrent_different_chaos_targets_are_request_local():
     assert gemini.synthetic_failures == (ChaosEvidence("gemini"),)
     assert groq.synthetic_failures == (ChaosEvidence("groq"),)
     assert (first.calls, second.calls) == (1, 1)
+
+
+def priced_plan(candidates, *ordered):
+    prepared = {}
+    for name in ordered:
+        old = candidates[name]
+        target = old.target
+        profile = ModelProfile(
+            target,
+            Decimal("1"),
+            Decimal("1"),
+            metadata_provenance="synthetic-test",
+        )
+        prepared[name] = RoutingCandidate(profile, CAPS)
+    lexical = tuple(prepared[name] for name in sorted(ordered))
+    discovery = RoutingPlan(RoutingPolicy("cheapest"), lexical)
+    ranked = tuple(
+        RankedCandidate(prepared[name], Decimal(index)) for index, name in enumerate(ordered)
+    )
+    return RankedPlan(discovery, TokenEstimate(1, 1), ranked)
+
+
+@pytest.mark.asyncio
+async def test_configured_accounting_authorizes_each_real_attempt():
+    accounting = Accounting("AUTHORIZED")
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    first.actions = [ProviderTimeoutError("gemini"), response("model-a")]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    result = await executor.complete(
+        request(),
+        priced_plan(candidates, "gemini"),
+        authorize=allow,
+        committed=uncommitted,
+        replay_permitted=True,
+        team=team,
+    )
+    assert result.response.model == "model-a"
+    assert len(accounting.calls) == 2
+    assert first.calls == 2
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_denial_and_missing_team_do_not_invoke_provider():
+    denied = Accounting("DENIED")
+    executor, breaker, _, _, first, _, candidates = setup(accounting=denied)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert len(denied.calls) == 1
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+    missing_team = Accounting("AUTHORIZED")
+    executor, breaker, _, _, first, _, candidates = setup(accounting=missing_team)
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+        )
+    assert missing_team.calls == []
+    assert first.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_pricing_and_streaming_bypass_are_blocked():
+    accounting = Accounting("AUTHORIZED")
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert accounting.calls == []
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+    with pytest.raises(ExecutionAccountingError):
+        executor.stream(
+            request(stream=True),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+
+
+@pytest.mark.asyncio
+async def test_deadline_during_accounting_starts_no_provider_and_cleans_permit():
+    accounting = Accounting("AUTHORIZED")
+
+    async def delayed_authorize(team, chat_request, target, pricing):
+        accounting.calls.append((team, chat_request, target, pricing))
+        clock.now = 1.0
+        return await Accounting.authorize(accounting, team, chat_request, target, pricing)
+
+    accounting.authorize = delayed_authorize
+    executor, breaker, clock, _, first, _, candidates = setup(
+        policy=ExecutionPolicy(RetryPolicy(), 4, 1),
+        accounting=accounting,
+    )
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    with pytest.raises(ExecutionDeadlineError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_commitment_and_replay_changes_during_accounting_block_provider():
+    accounting = Accounting("AUTHORIZED")
+    state = {"committed": False, "replay": True}
+
+    async def changing_authorize(team, chat_request, target, pricing):
+        accounting.calls.append((team, chat_request, target, pricing))
+        state["committed"] = True
+        state["replay"] = False
+        return await Accounting.authorize(accounting, team, chat_request, target, pricing)
+
+    accounting.authorize = changing_authorize
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=lambda: state["committed"],
+            replay_permitted=lambda: state["replay"],
+            team=team,
+        )
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_authorization_rejects_wrong_target_and_reuse():
+    accounting = Accounting("AUTHORIZED")
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+
+    wrong_target_accounting = Accounting("AUTHORIZED")
+
+    async def wrong_authorize(team, chat_request, target, pricing):
+        wrong_target_accounting.calls.append((team, chat_request, target, pricing))
+        wrong_pricing = PricingSnapshot(
+            ResolvedTarget("groq", "model-b"),
+            Decimal("1"),
+            Decimal("1"),
+            "synthetic-test",
+        )
+        estimated = estimate_request_cost(chat_request, wrong_pricing)
+        reservation = ReservationRequest(
+            team.team_id,
+            ReservationId.new(),
+            ReservationId.new(),
+            estimated.cost,
+            wrong_pricing,
+        )
+        transition = ReservationId.new()
+        record = ReservationRecord(
+            reservation,
+            "a" * 32,
+            1,
+            "IN_FLIGHT",
+            transition,
+        )
+        authorization = AttemptAccountingAuthorization(record, transition)
+        return AttemptAccountingDecision("AUTHORIZED", authorization)
+
+    wrong_target_accounting.authorize = wrong_authorize
+    executor, breaker, _, _, first, _, candidates = setup(accounting=wrong_target_accounting)
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+    class ReusingAccounting(Accounting):
+        def __init__(self):
+            super().__init__("AUTHORIZED")
+            self.authorization = None
+
+        async def authorize(self, team, chat_request, target, pricing):
+            if self.authorization is None:
+                result = await super().authorize(team, chat_request, target, pricing)
+                self.authorization = result.authorization
+                return result
+            return AttemptAccountingDecision("AUTHORIZED", self.authorization)
+
+    reusing = ReusingAccounting()
+    executor, breaker, _, _, first, _, candidates = setup(accounting=reusing)
+    plan = priced_plan(candidates, "gemini")
+    first.actions = [response("model-a"), response("model-a")]
+    await executor.complete(
+        request(),
+        plan,
+        authorize=allow,
+        committed=uncommitted,
+        replay_permitted=True,
+        team=team,
+    )
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            plan,
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert first.calls == 1

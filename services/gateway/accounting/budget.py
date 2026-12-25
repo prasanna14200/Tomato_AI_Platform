@@ -1,14 +1,21 @@
 """Standalone exact team budget reservation; no provider lifecycle integration."""
 
+from __future__ import annotations
+
 import json
 import re
 import secrets
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Protocol, runtime_checkable
 
 from services.gateway.accounting.money import MAX_ATTEMPT_COST_UNITS, AttemptCost
-from services.gateway.accounting.pricing import PricingSnapshot, _per_token_units
-from services.gateway.auth.models import validate_identifier
+from services.gateway.accounting.pricing import (
+    PricingSnapshot,
+    _per_token_units,
+    estimate_request_cost,
+)
+from services.gateway.api.schemas import ChatCompletionRequest
+from services.gateway.auth.models import AuthenticatedTeam, validate_identifier
 from services.gateway.chat.resolver import ResolvedTarget
 from shared.redis.client import RedisFoundation
 from shared.redis.errors import (
@@ -93,6 +100,51 @@ redis.call('HSET', KEYS[1], 'version', ARGV[8], 'held', ARGV[9],
 return 1
 """.strip()
 
+_TRANSITION = """
+if #KEYS ~= 1 or #ARGV ~= 15 then return 2 end
+local function natural(s, maximum)
+  return s and #s >= 1 and #s <= maximum and string.match(s, '^%d+$')
+    and (#s == 1 or string.sub(s, 1, 1) ~= '0')
+end
+local function increment(s)
+  local digits = {}
+  local carry = 1
+  for i = #s, 1, -1 do
+    local digit = string.byte(s, i) - 48 + carry
+    if digit == 10 then digit = 0 else carry = 0 end
+    digits[i] = string.char(48 + digit)
+  end
+  return (carry == 1 and '1' or '') .. table.concat(digits)
+end
+if #ARGV[1] < 1 or #ARGV[1] > 64
+   or not string.match(ARGV[1], '^[A-Za-z0-9][A-Za-z0-9_-]*$')
+   or #ARGV[2] ~= 32 or not string.match(ARGV[2], '^[0-9a-f]+$')
+   or not natural(ARGV[3], 60) or not natural(ARGV[4], 60)
+   or not natural(ARGV[5], 60) or not natural(ARGV[6], 18)
+   or not natural(ARGV[7], 4) or tonumber(ARGV[7]) > 1024
+   or #ARGV[8] ~= 34 or not string.match(ARGV[8], '^a:[0-9a-f]+$')
+   or #ARGV[9] ~= 34 or not string.match(ARGV[9], '^o:[0-9a-f]+$')
+   or #ARGV[10] < 1 or #ARGV[10] > 4096
+   or #ARGV[11] < 1 or #ARGV[11] > 4096
+   or not natural(ARGV[12], 18) or ARGV[12] ~= increment(ARGV[6])
+   or not natural(ARGV[13], 60)
+   or (ARGV[14] ~= 'IN_FLIGHT' and ARGV[14] ~= 'RELEASED')
+   or not natural(ARGV[15], 38) then return 2 end
+if ARGV[14] == 'IN_FLIGHT' then
+  if ARGV[13] ~= ARGV[5] then return 2 end
+end
+if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then return 2 end
+local names = {'team','generation','limit','settled','held','version','count'}
+for i = 1, 7 do
+  if redis.call('HGET', KEYS[1], names[i]) ~= ARGV[i] then return 0 end
+end
+if redis.call('HLEN', KEYS[1]) ~= 7 + 2 * tonumber(ARGV[7])
+   or redis.call('HGET', KEYS[1], ARGV[8]) ~= ARGV[10]
+   or redis.call('HGET', KEYS[1], ARGV[9]) ~= ARGV[8] then return 0 end
+redis.call('HSET', KEYS[1], 'version', ARGV[12], 'held', ARGV[13], ARGV[8], ARGV[11])
+return 1
+""".strip()
+
 
 class BudgetContractError(ValueError):
     def __init__(self) -> None:
@@ -155,7 +207,7 @@ class ReservationId:
         _identity(self.value)
 
     @classmethod
-    def new(cls) -> "ReservationId":
+    def new(cls) -> ReservationId:
         return cls(secrets.token_hex(16))
 
 
@@ -190,35 +242,49 @@ class ReservationRequest:
                 raise BudgetContractError from None
 
     @classmethod
-    def new(
-        cls, team_id: str, amount: AttemptCost, pricing: PricingSnapshot
-    ) -> "ReservationRequest":
+    def new(cls, team_id: str, amount: AttemptCost, pricing: PricingSnapshot) -> ReservationRequest:
         return cls(team_id, ReservationId.new(), ReservationId.new(), amount, pricing)
 
-    def payload(self, generation: str, version: int) -> str:
+    def payload(
+        self,
+        generation: str,
+        version: int,
+        *,
+        status: Literal["RESERVED", "IN_FLIGHT", "RELEASED"] = "RESERVED",
+        transition_id: ReservationId | None = None,
+    ) -> str:
         """Canonical bounded record; numeric price units preserve exact tariff values."""
         _identity(generation)
         _number(version, MAX_STATE_VERSION)
         if version == 0:
             raise BudgetContractError from None
+        if type(status) is not str or status not in {"RESERVED", "IN_FLIGHT", "RELEASED"}:
+            raise BudgetContractError from None
+        if (status == "RESERVED") != (transition_id is None):
+            raise BudgetContractError from None
+        if transition_id is not None:
+            if type(transition_id) is not ReservationId:
+                raise BudgetContractError from None
+            _identity(transition_id.value)
         snapshot = _snapshot_request(self)
+        fields = {
+            "team": snapshot.team_id,
+            "attempt": snapshot.attempt_id.value,
+            "operation": snapshot.operation_id.value,
+            "amount": snapshot.amount.to_storage(),
+            "provider": snapshot.pricing.target.provider,
+            "model": snapshot.pricing.target.model,
+            "input_price": str(_per_token_units(snapshot.pricing.input_inr_per_million_tokens)),
+            "output_price": str(_per_token_units(snapshot.pricing.output_inr_per_million_tokens)),
+            "provenance": snapshot.pricing.metadata_provenance,
+            "generation": generation,
+            "version": str(version),
+            "status": status,
+        }
+        if transition_id is not None:
+            fields["transition"] = transition_id.value
         result = json.dumps(
-            {
-                "team": snapshot.team_id,
-                "attempt": snapshot.attempt_id.value,
-                "operation": snapshot.operation_id.value,
-                "amount": snapshot.amount.to_storage(),
-                "provider": snapshot.pricing.target.provider,
-                "model": snapshot.pricing.target.model,
-                "input_price": str(_per_token_units(snapshot.pricing.input_inr_per_million_tokens)),
-                "output_price": str(
-                    _per_token_units(snapshot.pricing.output_inr_per_million_tokens)
-                ),
-                "provenance": snapshot.pricing.metadata_provenance,
-                "generation": generation,
-                "version": str(version),
-                "status": "RESERVED",
-            },
+            fields,
             ensure_ascii=True,
             sort_keys=True,
             separators=(",", ":"),
@@ -233,14 +299,19 @@ class ReservationRecord:
     request: ReservationRequest
     generation: str = field(repr=False)
     state_version: int
-    status: Literal["RESERVED"] = "RESERVED"
+    status: Literal["RESERVED", "IN_FLIGHT", "RELEASED"] = "RESERVED"
+    transition_id: ReservationId | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (
             type(self.request) is not ReservationRequest
             or type(self.status) is not str
-            or self.status != "RESERVED"
+            or self.status not in {"RESERVED", "IN_FLIGHT", "RELEASED"}
         ):
+            raise BudgetContractError from None
+        if (self.status == "RESERVED") != (self.transition_id is None):
+            raise BudgetContractError from None
+        if self.transition_id is not None and type(self.transition_id) is not ReservationId:
             raise BudgetContractError from None
         _identity(self.generation)
         _number(self.state_version, MAX_STATE_VERSION)
@@ -248,7 +319,12 @@ class ReservationRecord:
             raise BudgetContractError from None
 
     def to_storage(self) -> str:
-        return self.request.payload(self.generation, self.state_version)
+        return self.request.payload(
+            self.generation,
+            self.state_version,
+            status=self.status,
+            transition_id=self.transition_id,
+        )
 
 
 def _snapshot_request(request: ReservationRequest) -> ReservationRequest:
@@ -332,6 +408,233 @@ class ReservationDecision:
         return self.status in {"ADMITTED", "EXISTING"}
 
 
+TransitionStatus = Literal[
+    "NEW",
+    "EXISTING",
+    "CONFLICT",
+    "MISSING",
+    "CORRUPTED",
+    "CONTENTION",
+    "VERSION_EXHAUSTED",
+    "UNAVAILABLE",
+    "AMBIGUOUS",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class TransitionDecision:
+    status: TransitionStatus
+    state: TeamBudgetState | None = None
+    record: ReservationRecord | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.status) is not str or self.status not in TransitionStatus.__args__:
+            raise BudgetContractError from None
+        if self.state is not None and type(self.state) is not TeamBudgetState:
+            raise BudgetContractError from None
+        if (self.status in {"NEW", "EXISTING"}) != (type(self.record) is ReservationRecord):
+            raise BudgetContractError from None
+        if (
+            self.record is not None
+            and self.state is not None
+            and (
+                self.record.request.team_id != self.state.team_id
+                or self.record.generation != self.state.generation
+                or self.record.state_version > self.state.version
+                or self.record.status == "RESERVED"
+            )
+        ):
+            raise BudgetContractError from None
+
+    @property
+    def newly_authorized(self) -> bool:
+        return (
+            self.status == "NEW" and self.record is not None and self.record.status == "IN_FLIGHT"
+        )
+
+
+AttemptAccountingStatus = Literal[
+    "AUTHORIZED",
+    "DENIED",
+    "AMBIGUOUS",
+    "UNAVAILABLE",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptAccountingAuthorization:
+    """A one-use proof that a newly confirmed IN_FLIGHT transition owns this attempt."""
+
+    record: ReservationRecord = field(repr=False)
+    transition_id: ReservationId = field(repr=False)
+    _used: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.record) is not ReservationRecord
+            or self.record.status != "IN_FLIGHT"
+            or type(self.transition_id) is not ReservationId
+        ):
+            raise BudgetContractError from None
+
+    def is_owned_by(
+        self,
+        team: AuthenticatedTeam,
+        request: ChatCompletionRequest,
+        target: ResolvedTarget,
+        pricing: PricingSnapshot,
+    ) -> bool:
+        if self._used:
+            return False
+        if (
+            type(team) is not AuthenticatedTeam
+            or type(request) is not ChatCompletionRequest
+            or type(target) is not ResolvedTarget
+            or type(pricing) is not PricingSnapshot
+        ):
+            return False
+        snapshot = self.record.request
+        if (
+            snapshot.team_id != team.team_id
+            or snapshot.pricing.target != target
+            or snapshot.pricing != pricing
+            or snapshot.attempt_id == snapshot.operation_id
+        ):
+            return False
+        try:
+            estimated = estimate_request_cost(request, pricing)
+        except (TypeError, ValueError):
+            return False
+        owned = (
+            snapshot.amount == estimated.cost
+            and snapshot.pricing.target.provider == target.provider
+            and snapshot.pricing.target.model == target.model
+        )
+        if owned:
+            object.__setattr__(self, "_used", True)
+        return owned
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptAccountingDecision:
+    status: AttemptAccountingStatus
+    authorization: AttemptAccountingAuthorization | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.status) is not str or self.status not in AttemptAccountingStatus.__args__:
+            raise BudgetContractError from None
+        if (self.status == "AUTHORIZED") != (
+            type(self.authorization) is AttemptAccountingAuthorization
+        ):
+            raise BudgetContractError from None
+
+    @property
+    def newly_authorized(self) -> bool:
+        return self.status == "AUTHORIZED" and self.authorization is not None
+
+
+@dataclass(frozen=True, slots=True)
+class NonInvocationProof:
+    """Internal proof that a trusted caller established provider non-invocation."""
+
+    attempt_id: ReservationId = field(repr=False)
+    operation_id: ReservationId = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.attempt_id) is not ReservationId
+            or type(self.operation_id) is not ReservationId
+            or self.attempt_id == self.operation_id
+        ):
+            raise BudgetContractError from None
+
+
+@runtime_checkable
+class ProviderAttemptAccounting(Protocol):
+    async def authorize(
+        self,
+        team: AuthenticatedTeam,
+        request: ChatCompletionRequest,
+        target: ResolvedTarget,
+        pricing: PricingSnapshot,
+    ) -> AttemptAccountingDecision: ...
+
+
+class BudgetAttemptAccounting:
+    """Standalone provider-attempt accounting without public gateway wiring."""
+
+    def __init__(self, service: BudgetReservationService) -> None:
+        if type(service) is not BudgetReservationService:
+            raise BudgetContractError from None
+        self._service = service
+
+    async def authorize(
+        self,
+        team: AuthenticatedTeam,
+        request: ChatCompletionRequest,
+        target: ResolvedTarget,
+        pricing: PricingSnapshot,
+    ) -> AttemptAccountingDecision:
+        if (
+            type(team) is not AuthenticatedTeam
+            or type(request) is not ChatCompletionRequest
+            or type(target) is not ResolvedTarget
+            or type(pricing) is not PricingSnapshot
+            or pricing.target != target
+        ):
+            return AttemptAccountingDecision("DENIED")
+        try:
+            estimated = estimate_request_cost(request, pricing)
+        except (ValueError, TypeError):
+            return AttemptAccountingDecision("DENIED")
+        reservation = ReservationRequest.new(
+            team.team_id,
+            estimated.cost,
+            pricing,
+        )
+        try:
+            reserved = await self._service.reserve(reservation)
+        except (
+            BudgetContractError,
+            RedisConnectivityError,
+            RedisOperationTimeout,
+            RedisInvalidResponse,
+        ):
+            return AttemptAccountingDecision("UNAVAILABLE")
+        if reserved.status == "AMBIGUOUS":
+            return AttemptAccountingDecision("AMBIGUOUS")
+        if reserved.status != "ADMITTED" or reserved.record is None:
+            if reserved.status in {"UNAVAILABLE", "MISSING"}:
+                return AttemptAccountingDecision("UNAVAILABLE")
+            return AttemptAccountingDecision("DENIED")
+        transition_id = ReservationId.new()
+        transitioned = await self._service.mark_in_flight(reserved.record, transition_id)
+        if transitioned.status == "NEW" and transitioned.record is not None:
+            authorization = AttemptAccountingAuthorization(
+                transitioned.record,
+                transition_id,
+            )
+            return AttemptAccountingDecision("AUTHORIZED", authorization)
+        if transitioned.status == "AMBIGUOUS":
+            return AttemptAccountingDecision("AMBIGUOUS")
+        if transitioned.status == "UNAVAILABLE":
+            return AttemptAccountingDecision("UNAVAILABLE")
+        if transitioned.status == "CONTENTION":
+            proof = NonInvocationProof(
+                reserved.record.request.attempt_id,
+                reserved.record.request.operation_id,
+            )
+            release_id = ReservationId.new()
+            released = await self._service.release_uninvoked(
+                reserved.record,
+                release_id,
+                proof=proof,
+            )
+            if released.status in {"NEW", "EXISTING"}:
+                return AttemptAccountingDecision("DENIED")
+        return AttemptAccountingDecision("DENIED")
+
+
 def _reply(raw: object) -> object:
     if type(raw) is not int or raw not in (0, 1, 2):
         raise ValueError("invalid budget script reply")
@@ -384,6 +687,20 @@ def _state(raw: object, team_id: str) -> tuple[TeamBudgetState, dict[str, str]]:
     if len(attempts) != state.reservation_count or len(operations) != state.reservation_count:
         raise BudgetContractError from None
     reserved_total = 0
+    record_fields = {
+        "team",
+        "attempt",
+        "operation",
+        "amount",
+        "provider",
+        "model",
+        "input_price",
+        "output_price",
+        "provenance",
+        "generation",
+        "version",
+        "status",
+    }
     for attempt, record in attempts.items():
         _identity(attempt)
         try:
@@ -392,33 +709,25 @@ def _state(raw: object, team_id: str) -> tuple[TeamBudgetState, dict[str, str]]:
             raise BudgetContractError from None
         if (
             type(parsed) is not dict
+            or type(parsed.get("status")) is not str
+            or parsed["status"] not in {"RESERVED", "IN_FLIGHT", "RELEASED"}
             or set(parsed)
-            != {
-                "team",
-                "attempt",
-                "operation",
-                "amount",
-                "provider",
-                "model",
-                "input_price",
-                "output_price",
-                "provenance",
-                "generation",
-                "version",
-                "status",
-            }
+            != (record_fields if parsed["status"] == "RESERVED" else record_fields | {"transition"})
             or parsed["team"] != team_id
             or parsed["generation"] != state.generation
             or parsed["attempt"] != attempt
-            or parsed["status"] != "RESERVED"
             or json.dumps(parsed, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
             != record
         ):
             raise BudgetContractError from None
         _identity(parsed["operation"])
+        if parsed["status"] != "RESERVED":
+            _identity(parsed["transition"])
         if operations.get(parsed["operation"]) != "a:" + attempt:
             raise BudgetContractError from None
-        reserved_total += _parse_number(parsed["amount"], MAX_ATTEMPT_COST_UNITS)
+        amount = _parse_number(parsed["amount"], MAX_ATTEMPT_COST_UNITS)
+        if parsed["status"] != "RELEASED":
+            reserved_total += amount
         _parse_number(parsed["input_price"], 10**27)
         _parse_number(parsed["output_price"], 10**27)
         record_version = _parse_number(parsed["version"], MAX_STATE_VERSION)
@@ -579,3 +888,133 @@ class BudgetReservationService:
                 ReservationRecord(request, state.generation, state.version + 1),
             )
         return ReservationDecision("CONTENTION")
+
+    async def mark_in_flight(
+        self, record: ReservationRecord, transition_id: ReservationId
+    ) -> TransitionDecision:
+        return await self._transition(record, transition_id, "IN_FLIGHT")
+
+    async def release_uninvoked(
+        self,
+        record: ReservationRecord,
+        transition_id: ReservationId,
+        *,
+        proof: NonInvocationProof,
+    ) -> TransitionDecision:
+        if (
+            type(proof) is not NonInvocationProof
+            or proof.attempt_id != record.request.attempt_id
+            or proof.operation_id != record.request.operation_id
+        ):
+            raise BudgetContractError from None
+        return await self._transition(record, transition_id, "RELEASED")
+
+    async def _transition(
+        self,
+        record: ReservationRecord,
+        transition_id: ReservationId,
+        status: Literal["IN_FLIGHT", "RELEASED"],
+    ) -> TransitionDecision:
+        if (
+            type(record) is not ReservationRecord
+            or record.status != "RESERVED"
+            or type(transition_id) is not ReservationId
+        ):
+            raise BudgetContractError from None
+        source = ReservationRecord(
+            _snapshot_request(record.request), record.generation, record.state_version
+        )
+        transition_id = ReservationId(transition_id.value)
+        if transition_id in {source.request.attempt_id, source.request.operation_id}:
+            raise BudgetContractError from None
+        expected = source.to_storage()
+        key = self._keys.team_accounting(source.request.team_id)
+        attempt_field = "a:" + source.request.attempt_id.value
+        operation_field = "o:" + source.request.operation_id.value
+        for _ in range(MAX_CAS_ATTEMPTS):
+            try:
+                found = await self._read(source.request.team_id)
+            except BudgetContractError:
+                return TransitionDecision("CORRUPTED")
+            except (RedisConnectivityError, RedisOperationTimeout, RedisInvalidResponse):
+                return TransitionDecision("UNAVAILABLE")
+            if found is None:
+                return TransitionDecision("MISSING")
+            state, data = found
+            if state.generation != source.generation:
+                return TransitionDecision("CONFLICT", state)
+            current = data.get(attempt_field)
+            if current is None or data.get(operation_field) != attempt_field:
+                return TransitionDecision("CORRUPTED", state)
+            parsed = json.loads(current)
+            if parsed["status"] != "RESERVED":
+                version = _parse_number(parsed["version"], MAX_STATE_VERSION)
+                matching = source.request.payload(
+                    state.generation, version, status=status, transition_id=transition_id
+                )
+                if current == matching:
+                    return TransitionDecision(
+                        "EXISTING",
+                        state,
+                        ReservationRecord(
+                            source.request, state.generation, version, status, transition_id
+                        ),
+                    )
+                return TransitionDecision("CONFLICT", state)
+            if current != expected:
+                return TransitionDecision("CONFLICT", state)
+            if state.version == MAX_STATE_VERSION:
+                return TransitionDecision("VERSION_EXHAUSTED", state)
+            held = (
+                state.held_units - source.request.amount.units
+                if status == "RELEASED"
+                else state.held_units
+            )
+            if held < 0:
+                return TransitionDecision("CORRUPTED", state)
+            if status == "IN_FLIGHT" and held != state.held_units:
+                return TransitionDecision("CORRUPTED", state)
+            next_record = ReservationRecord(
+                source.request, state.generation, state.version + 1, status, transition_id
+            )
+            new_payload = next_record.to_storage()
+            args = (
+                source.request.team_id,
+                state.generation,
+                str(state.limit_units),
+                str(state.settled_units),
+                str(state.held_units),
+                str(state.version),
+                str(state.reservation_count),
+                attempt_field,
+                operation_field,
+                expected,
+                new_payload,
+                str(state.version + 1),
+                str(held),
+                status,
+                str(source.request.amount.units),
+            )
+            try:
+                result = await self._foundation.execute_script(
+                    TrustedScript("budget_transition_v1", _TRANSITION, _reply), (key,), args
+                )
+            except (RedisConnectivityError, RedisOperationTimeout, RedisInvalidResponse):
+                return TransitionDecision("AMBIGUOUS")
+            if result == 2:
+                return TransitionDecision("CORRUPTED")
+            if result == 0:
+                continue
+            try:
+                confirmed = await self._read(source.request.team_id)
+            except (
+                BudgetContractError,
+                RedisConnectivityError,
+                RedisOperationTimeout,
+                RedisInvalidResponse,
+            ):
+                return TransitionDecision("AMBIGUOUS")
+            if confirmed is None or confirmed[1].get(attempt_field) != new_payload:
+                return TransitionDecision("AMBIGUOUS")
+            return TransitionDecision("NEW", confirmed[0], next_record)
+        return TransitionDecision("CONTENTION")

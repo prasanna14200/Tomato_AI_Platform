@@ -63,6 +63,12 @@ The default unit tests validate Python contracts using scripted replies; they do
 
 `BudgetReservationService` initializes a trusted team budget only on an explicit provisioning-authorized call, then reserves a modeled `AttemptCost` against that team's Redis hash. The same hash contains the state, attempt record and operation mapping. One guarded `HSET` changes held units, version and both identity fields together. Money is calculated in Python integer units; Lua compares canonical strings and does not perform monetary arithmetic. A duplicate identity returns existing evidence only when its full payload matches. Reservation records have no TTL. The service is internal: no public chat request invokes it or receives budget enforcement. The five existing and three new real Redis tests require `RUN_REDIS_INTEGRATION=1`, `REDIS_TEST_URL`, and a running local Redis service; skipped tests are not execution evidence.
 
+### Standalone provider attempt accounting (Stage 4.6)
+
+Stage 4.6 adds `RESERVED -> IN_FLIGHT` and safe `RESERVED -> RELEASED` transition support plus an explicit `ProviderAttemptAccounting` dependency for the standalone resilience executor. An independent reservation and operation identity are required for each intended provider invocation. Only a newly confirmed, same-generation IN_FLIGHT transition authorizes one adapter call; existing IN_FLIGHT evidence and existing reservation evidence do not grant another permit. Lost replies and cancellation remain ambiguous and preserve possible liability. Release requires trusted non-invocation ownership and an atomic CAS; it never changes settled spending.
+
+Accounting is deliberately not wired into public gateway bootstrap or evaluation provisioning. `ResilienceExecutor` preserves its existing behavior when no accounting dependency is configured. Accounting-enabled streaming is rejected until the later streaming lifecycle stage. Retry and fallback attempts obtain independent accounting decisions, but circuit-open and synthetic-chaos candidates do not reserve funds. Missing pricing, insufficient budget and ambiguous Redis outcomes block provider invocation.
+
 ### Running the gateway
 
 ```powershell
