@@ -15,8 +15,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.types import Receive, Scope, Send
 
+from services.gateway.accounting.budget import BudgetContractError, BudgetReservationService
 from services.gateway.auth.errors import AuthenticationUnavailableError, DuplicateRecordError
-from services.gateway.auth.models import IssuedAPIKey, Team
+from services.gateway.auth.models import IssuedAPIKey, Team, validate_identifier
 from services.gateway.auth.repository import AuthRepository
 from services.gateway.auth.service import AuthService
 from services.gateway.chat.errors import ChatConfigurationError
@@ -24,10 +25,13 @@ from services.gateway.chat.resolver import ModelResolver, ResolvedTarget
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.models import RoutingPolicy
 from services.gateway.routing.repository import RoutingPolicyRepository
+from shared.redis.errors import RedisInfrastructureError
 
 _logger = logging.getLogger("tomato.gateway")
 router = APIRouter()
 _MAX_BUDGET = Decimal("1000000.00")
+_MAX_BUDGET_MINOR = 100_000_000
+_BUDGET_UNITS_PER_MINOR = 10**22
 _MAX_TEAM_ATTEMPTS = 5
 
 
@@ -70,9 +74,29 @@ class EvaluationPolicy:
     rpm: int
     budget_minor: int
     blocked_topics: tuple[str, ...]
+    policy_version: int = 1
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.rpm) is not int
+            or not 1 <= self.rpm <= 10_000
+            or type(self.budget_minor) is not int
+            or not 0 <= self.budget_minor <= _MAX_BUDGET_MINOR
+            or type(self.blocked_topics) is not tuple
+            or len(self.blocked_topics) > 32
+            or any(
+                type(topic) is not str or not topic.strip() or len(topic) > 100
+                for topic in self.blocked_topics
+            )
+            or type(self.policy_version) is not int
+            or self.policy_version != 1
+        ):
+            raise ValueError("invalid evaluation policy")
 
     @classmethod
     def from_request(cls, request: EvaluationTeamRequest) -> "EvaluationPolicy":
+        if type(request) is not EvaluationTeamRequest:
+            raise ValueError("invalid evaluation request")
         return cls(
             rpm=request.rpm,
             budget_minor=int(request.budget_inr * 100),
@@ -87,6 +111,12 @@ class EvaluationPolicyStore:
         self._policies: dict[str, EvaluationPolicy] = {}
 
     def store(self, team_id: str, policy: EvaluationPolicy) -> None:
+        try:
+            validate_identifier(team_id)
+        except ValueError:
+            raise ValueError("invalid evaluation team identity") from None
+        if type(policy) is not EvaluationPolicy:
+            raise ValueError("invalid evaluation policy")
         if team_id in self._policies:
             raise ValueError("evaluation policy already exists")
         self._policies[team_id] = policy
@@ -105,6 +135,7 @@ async def _compensate_incomplete_team(
     resolver: ModelResolver,
     policies: EvaluationPolicyStore,
     routing: RoutingPolicyRepository | None = None,
+    budget_initialization_attempted: bool = False,
 ) -> None:
     """Bound compensation; never replace the original failure or cancellation."""
     with anyio.CancelScope(shield=True):
@@ -132,6 +163,11 @@ async def _compensate_incomplete_team(
                     await routing.remove(team_id)
             except BaseException:
                 _logger.error("Evaluation routing rollback failed; internal_error")
+        if budget_initialization_attempted:
+            _logger.error(
+                "Evaluation budget state retained after incomplete provisioning; "
+                "reconciliation_required"
+            )
 
 
 class EvaluationCredentialResponse(JSONResponse):
@@ -161,6 +197,7 @@ async def create_evaluation_team(
     target = getattr(state, "eval_default_target", None)
     policies = getattr(state, "eval_policy_store", None)
     routing = getattr(state, "routing_repository", None)
+    budget_service = getattr(state, "budget_reservation_service", None)
     routing_policy = getattr(state, "evaluation_routing_policy", None)
     if routing_policy is None and not getattr(state, "legacy_eval_compat", False):
         raise ChatConfigurationError
@@ -171,6 +208,7 @@ async def create_evaluation_team(
         and isinstance(resolver, ModelResolver)
         and isinstance(target, ResolvedTarget)
         and isinstance(policies, EvaluationPolicyStore)
+        and type(budget_service) is BudgetReservationService
     ):
         raise ChatConfigurationError
     if routing_policy is not None and (
@@ -189,6 +227,7 @@ async def create_evaluation_team(
     team_id = None
     issued = None
     routing_cleanup_needed = False
+    budget_initialization_attempted = False
 
     async def rollback() -> None:
         if team_id is not None:
@@ -199,6 +238,7 @@ async def create_evaluation_team(
                 resolver,
                 policies,
                 routing if routing_cleanup_needed else None,
+                budget_initialization_attempted,
             )
 
     try:
@@ -221,6 +261,12 @@ async def create_evaluation_team(
                 raise ChatConfigurationError
             routing_cleanup_needed = True  # Also compensate if set persists before raising.
             await routing.set(team_id, routing_policy)
+        budget_initialization_attempted = True
+        await budget_service.initialize_new(
+            team_id,
+            policy.budget_minor * _BUDGET_UNITS_PER_MINOR,
+            provisioning_authorized=True,
+        )
         issued = await service.issue_key(team_id)
         response = EvaluationCredentialResponse(
             status_code=200,
@@ -231,7 +277,9 @@ async def create_evaluation_team(
         return response
     except BaseException as exc:
         await rollback()
-        if isinstance(exc, AuthenticationUnavailableError):
+        if isinstance(exc, (AuthenticationUnavailableError, BudgetContractError)):
+            raise ChatConfigurationError from None
+        if isinstance(exc, RedisInfrastructureError):
             raise ChatConfigurationError from None
         raise
 

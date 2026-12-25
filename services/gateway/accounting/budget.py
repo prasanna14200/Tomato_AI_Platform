@@ -1271,6 +1271,32 @@ class BudgetReservationService:
     async def initialize(
         self, team_id: str, limit_units: int, *, provisioning_authorized: bool
     ) -> TeamBudgetState:
+        return await self._initialize(
+            team_id,
+            limit_units,
+            provisioning_authorized=provisioning_authorized,
+            allow_existing=True,
+        )
+
+    async def initialize_new(
+        self, team_id: str, limit_units: int, *, provisioning_authorized: bool
+    ) -> TeamBudgetState:
+        """Create state only when absent; do not adopt an orphaned team's ledger."""
+        return await self._initialize(
+            team_id,
+            limit_units,
+            provisioning_authorized=provisioning_authorized,
+            allow_existing=False,
+        )
+
+    async def _initialize(
+        self,
+        team_id: str,
+        limit_units: int,
+        *,
+        provisioning_authorized: bool,
+        allow_existing: bool,
+    ) -> TeamBudgetState:
         if type(provisioning_authorized) is not bool or not provisioning_authorized:
             raise BudgetContractError from None
         try:
@@ -1287,8 +1313,10 @@ class BudgetReservationService:
             (key,),
             (team_id, generation, str(limit_units)),
         )
-        if result == 2:
+        if result == 2 or result not in (0, 1):
             raise RedisInvalidResponse from None
+        if result == 0 and not allow_existing:
+            raise BudgetContractError from None
         found = await self._read(team_id)
         if found is None:
             raise RedisInvalidResponse from None

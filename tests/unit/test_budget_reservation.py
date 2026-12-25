@@ -265,6 +265,50 @@ async def test_initialize_is_explicit_idempotent_and_never_resets() -> None:
 
 
 @pytest.mark.asyncio
+async def test_initialize_new_rejects_orphaned_state_without_adopting_or_resetting() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    initial = await budget.initialize("team_a", 5, provisioning_authorized=True)
+    admitted = await budget.reserve(request(amount=2))
+    assert admitted.status == "ADMITTED"
+
+    with pytest.raises(BudgetContractError):
+        await budget.initialize_new("team_a", 5, provisioning_authorized=True)
+
+    current = await budget._read("team_a")
+    assert current is not None
+    assert current[0] == admitted.state
+    assert current[0].generation == initial.generation
+    assert current[0].held_units == 2
+    assert fake.calls.count("init") == 2
+
+
+@pytest.mark.asyncio
+async def test_initialize_new_lost_reply_retains_state_and_retry_fails_closed() -> None:
+    class LostInitReply(ScriptedRedis):
+        lost = False
+
+        async def evalsha(self, sha: str, numkeys: int, *values: object) -> object:
+            result = await super().evalsha(sha, numkeys, *values)
+            if self._shas[sha] == "init" and not self.lost:
+                self.lost = True
+                raise RedisTimeoutError()
+            return result
+
+    fake = LostInitReply()
+    budget = service(fake)
+    with pytest.raises(RedisOperationTimeout):
+        await budget.initialize_new("team_a", 5, provisioning_authorized=True)
+
+    assert fake.calls.count("init") == 1
+    retained = await budget._read("team_a")
+    assert retained is not None and retained[0].limit_units == 5
+    with pytest.raises(BudgetContractError):
+        await budget.initialize_new("team_a", 5, provisioning_authorized=True)
+    assert fake.calls.count("init") == 2
+
+
+@pytest.mark.asyncio
 async def test_concurrent_initialization_has_one_generation_and_ambiguous_reply_no_replay() -> None:
     class LostInitReply(ScriptedRedis):
         lost = False

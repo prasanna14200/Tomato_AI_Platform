@@ -35,7 +35,14 @@ These are design commitments, not implemented production behavior. Deployment an
 - The standalone resilience executor requests usage internally when needed, without mutating the caller's request, and hides internally added usage-only chunks. It settles only one complete usage-only chunk following a finish marker and clean provider termination. Missing, partial, inline, pre-terminal, duplicate, malformed or unsupported usage remains UNCERTAIN; repeated cumulative snapshots are never summed.
 - Gemini and Groq share the same SSE normalizer. Mocked transport tests establish normalization behavior, not live provider usage or billing guarantees. Provider-reported usage is modeled evidence, not invoice proof. SSE `[DONE]` means stream completion and is not a settlement receipt.
 - Streaming authorization precedes lazy provider iteration; each actual retry or fallback needs independent confirmed authorization. Cancellation, deadlines, ambiguous writes and generation replacement retain liability and prevent unauthorized replay. Financial state has no TTL and retains a 1,024-record cap.
-- Accounting remains standalone and is not enabled in public gateway bootstrap or public SSE. Evaluation provisioning and public enforcement remain future work; no Stage 4.9 work is included.
+- Accounting remains standalone and is not enabled in public gateway bootstrap or public SSE. Stage 4.9 adds evaluation budget-state provisioning only; public chat RPM/budget enforcement and public accounting remain future work.
+## Stage 4.9 evaluation policy provisioning
+
+- Evaluation provisioning remains environment-gated, but `ENABLE_EVAL_HOOKS` is route enablement, not provisioner authentication. The accepted trust boundary is restricted deployment ingress; public exposure of the unauthenticated route is unsafe and the source does not claim to authenticate organizer calls.
+- Stage 4.9 validates `rpm`, paise-exact `budget_inr`, and bounded `blocked_topics`, stores an immutable version-1 process-local policy, and create-only initializes a Redis team-budget hash before issuing the API key. No client-supplied team identity, cross-team target, token cap or budget period is accepted.
+- Collision, missing Redis, Redis timeout/connection failure and lost initialization replies prevent credential delivery. Existing Redis financial state is never overwritten or deleted as compensation.
+- Cancellation or partial failure disables the team, revokes an already-issued key when possible, and removes only local routing/evaluation installations. An initialized budget state remains for reconciliation; it is not used as proof of a usable key unless initialization was confirmed and key issuance succeeds.
+- Public chat RPM admission, public budget reservation/checking, accounting failure mapping and `accounting_enforcement_active=true` are not added in Stage 4.9. Evaluation provisioning is distinct from request-time financial enforcement and must not be reported as such.
 
 ## Stage 4.6 standalone provider-attempt accounting
 

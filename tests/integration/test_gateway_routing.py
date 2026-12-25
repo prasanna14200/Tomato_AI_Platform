@@ -17,7 +17,7 @@ from services.gateway.auth.errors import AuthenticationUnavailableError
 from services.gateway.auth.models import Team
 from services.gateway.auth.repository import InMemoryAuthRepository
 from services.gateway.chat.resolver import ResolvedTarget
-from services.gateway.main import create_app
+from services.gateway.main import create_app as _create_app
 from services.gateway.routing import (
     CircuitState,
     ExecutionPolicy,
@@ -28,6 +28,7 @@ from services.gateway.routing import (
 )
 from services.gateway.routing.configuration import RoutingConfigurationError
 from shared.config import Settings
+from tests.support_redis import ProvisioningRedis
 
 _CAPS = json.dumps(
     {
@@ -57,6 +58,20 @@ def settings(*, evaluation: bool = False) -> Settings:
         eval_default_provider="gemini" if evaluation else None,
         eval_default_model="gemini-model" if evaluation else None,
     )
+
+
+def create_app(*, settings: Settings | None = None, redis_client=None, **kwargs):
+    configuration = settings or Settings(_env_file=None)
+    if configuration.enable_eval_hooks and not configuration.enable_redis_foundation:
+        configuration = configuration.model_copy(
+            update={
+                "enable_redis_foundation": True,
+                "redis_url": SecretStr("redis://127.0.0.1:6379/0"),
+            }
+        )
+        if redis_client is None:
+            redis_client = ProvisioningRedis()
+    return _create_app(settings=configuration, redis_client=redis_client, **kwargs)
 
 
 def profiles():

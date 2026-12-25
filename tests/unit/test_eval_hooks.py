@@ -21,6 +21,7 @@ from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.models import RoutingPolicy
 from shared.config import Settings
+from tests.support_redis import ProvisioningRedis
 
 PEPPER = SecretStr("synthetic-pepper-material-32-bytes-long")
 MARKER = "synthetic-sensitive-evaluation-marker"
@@ -75,7 +76,15 @@ class FakeAdapter(ProviderAdapter):
 
 
 def setup(
-    *, enabled=True, pepper=PEPPER, providers=True, target=True, repository=None, routed=False
+    *,
+    enabled=True,
+    pepper=PEPPER,
+    providers=True,
+    target=True,
+    repository=None,
+    routed=False,
+    redis_enabled=True,
+    redis_instance=None,
 ):
     registry = ProviderRegistry()
     gemini = FakeAdapter("gemini", "gemini-model")
@@ -84,14 +93,27 @@ def setup(
         registry.register(groq)
         registry.register(gemini)
     repository = repository if repository is not None else InMemoryAuthRepository()
+    redis_client = (
+        (redis_instance if redis_instance is not None else ProvisioningRedis())
+        if redis_enabled
+        else None
+    )
     app = create_app(
-        settings=Settings(_env_file=None, enable_eval_hooks=enabled, api_key_pepper=pepper),
+        settings=Settings(
+            _env_file=None,
+            enable_eval_hooks=enabled,
+            api_key_pepper=pepper,
+            enable_redis_foundation=redis_enabled,
+            redis_url=(SecretStr("redis://127.0.0.1:6379/0") if redis_enabled else None),
+        ),
+        redis_client=redis_client,
         legacy_eval_compat=not routed,
         evaluation_routing_policy=RoutingPolicy("cheapest") if routed else None,
         auth_repository=repository,
         provider_registry=registry,
         eval_default_target=ResolvedTarget("gemini", "gemini-model") if target else None,
     )
+    app.state.provisioning_redis = redis_client
     return app, repository, gemini, groq
 
 
@@ -135,7 +157,12 @@ async def test_enabled_empty_request_issues_hashed_key_and_authenticates_chat():
             assert identity.team_id.startswith("eval_")
             policy = app.state.eval_policy_store.get(identity.team_id)
             assert policy.rpm == 60 and policy.budget_minor == 100000
+            assert policy.policy_version == 1
             assert policy.blocked_topics == ()
+            budget = await app.state.budget_reservation_service._read(identity.team_id)
+            assert budget is not None
+            assert budget[0].limit_units == policy.budget_minor * 10**22
+            assert app.state.accounting_enforcement_active is False
             record = await repository.get_key_by_digest(app.state.auth_service._hasher.digest(key))
             assert record.team_id == identity.team_id and record.active
             assert key not in repr(record) and key not in repr(repository._keys)
@@ -193,6 +220,10 @@ async def test_explicit_policy_is_isolated_and_zero_budget_is_preserved():
             assert app.state.eval_policy_store.get(first_id).blocked_topics == ("refund abuse",)
             assert app.state.eval_policy_store.get(second_id).budget_minor == 1234
             assert app.state.eval_policy_store.get(second_id).blocked_topics == ()
+            first_state = await app.state.budget_reservation_service._read(first_id)
+            second_state = await app.state.budget_reservation_service._read(second_id)
+            assert first_state is not None and first_state[0].limit_units == 0
+            assert second_state is not None and second_state[0].limit_units == 1234 * 10**22
 
 
 @pytest.mark.asyncio
@@ -248,6 +279,8 @@ async def test_concurrent_provisioning_generates_independent_teams_and_credentia
         ids = [(await app.state.auth_service.authenticate(key)).team_id for key in keys]
         assert len(set(ids)) == 20
         assert len(repository._teams) == len(app.state.eval_policy_store._policies) == 20
+        states = [await app.state.budget_reservation_service._read(team_id) for team_id in ids]
+        assert all(state is not None for state in states)
         assert [app.state.eval_policy_store.get(team_id).rpm for team_id in ids] == list(
             range(1, 21)
         )
@@ -273,6 +306,9 @@ async def test_key_issuance_failure_disables_incomplete_team_and_removes_policy(
         assert all(not team.active for team in repository._teams.values())
         assert app.state.eval_policy_store._policies == {}
         assert app.state.model_resolver._evaluation_defaults == {}
+        for team_id in repository._teams:
+            state = await app.state.budget_reservation_service._read(team_id)
+            assert state is not None and state[0].held_units == state[0].settled_units == 0
 
 
 @pytest.mark.asyncio
@@ -325,6 +361,98 @@ async def test_missing_pepper_or_target_fails_closed_without_creating_teams():
 
 
 @pytest.mark.asyncio
+async def test_missing_redis_configuration_fails_before_creating_evaluation_identity():
+    app, repository, _, _ = setup(redis_enabled=False)
+    async with app.router.lifespan_context(app):
+        async with await client_for(app) as client:
+            result = await client.post("/api/eval/team", json={})
+        assert result.status_code == 503
+        assert result.json()["error"]["code"] == "chat_unavailable"
+        assert repository._teams == {}
+
+
+@pytest.mark.asyncio
+async def test_budget_initialization_is_confirmed_before_key_issuance(monkeypatch):
+    app, _, _, _ = setup()
+    events = []
+    async with app.router.lifespan_context(app):
+        budget_service = app.state.budget_reservation_service
+        initialize = budget_service.initialize_new
+        issue_key = app.state.auth_service.issue_key
+
+        async def tracked_initialize(*args, **kwargs):
+            events.append("initialize_started")
+            result = await initialize(*args, **kwargs)
+            events.append("initialize_confirmed")
+            return result
+
+        async def tracked_issue(team_id):
+            events.append("issue_key")
+            return await issue_key(team_id)
+
+        monkeypatch.setattr(budget_service, "initialize_new", tracked_initialize)
+        monkeypatch.setattr(app.state.auth_service, "issue_key", tracked_issue)
+        async with await client_for(app) as client:
+            result = await client.post("/api/eval/team", json={})
+        assert result.status_code == 200
+        assert events == ["initialize_started", "initialize_confirmed", "issue_key"]
+
+
+@pytest.mark.asyncio
+async def test_budget_state_collision_fails_closed_without_adopting_or_erasing_state(monkeypatch):
+    app, repository, _, _ = setup()
+    team_id = "eval_" + "a" * 32
+    monkeypatch.setattr(
+        "services.gateway.api.eval_hooks.uuid4", lambda: type("Id", (), {"hex": "a" * 32})()
+    )
+    async with app.router.lifespan_context(app):
+        budget_service = app.state.budget_reservation_service
+        existing = await budget_service.initialize(
+            team_id, 1234 * 10**22, provisioning_authorized=True
+        )
+        async with await client_for(app) as client:
+            result = await client.post("/api/eval/team", json={"budget_inr": "12.34"})
+        assert result.status_code == 503
+        assert "api_key" not in result.json()
+        assert len(repository._teams) == 1
+        assert not (await repository.get_team(team_id)).active
+        assert app.state.eval_policy_store.get(team_id) is None
+        retained = await budget_service._read(team_id)
+        assert retained is not None and retained[0] == existing
+        assert repository._keys == {}
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_budget_initialization_retains_state_and_never_issues_key(
+    monkeypatch, caplog
+):
+    fake = ProvisioningRedis()
+    fake.lose_next_init_reply = True
+    app, repository, _, _ = setup(redis_instance=fake)
+    key_issue_calls = []
+    async with app.router.lifespan_context(app):
+        original_issue = app.state.auth_service.issue_key
+
+        async def track_issue(team_id):
+            key_issue_calls.append(team_id)
+            return await original_issue(team_id)
+
+        monkeypatch.setattr(app.state.auth_service, "issue_key", track_issue)
+        async with await client_for(app) as client:
+            result = await client.post("/api/eval/team", json={})
+        assert result.status_code == 503
+        assert "api_key" not in result.json()
+        assert key_issue_calls == []
+        assert fake.calls.count("init") == 1
+        team_id = next(iter(repository._teams))
+        assert not (await repository.get_team(team_id)).active
+        assert app.state.eval_policy_store.get(team_id) is None
+        retained = await app.state.budget_reservation_service._read(team_id)
+        assert retained is not None and retained[0].held_units == 0
+        assert "Evaluation budget state retained after incomplete provisioning" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_cancellation_after_team_write_disables_incomplete_team():
     written = asyncio.Event()
 
@@ -348,6 +476,7 @@ async def test_cancellation_after_team_write_disables_incomplete_team():
         assert all(not team.active for team in repository._teams.values())
         assert app.state.eval_policy_store._policies == {}
         assert app.state.model_resolver._evaluation_defaults == {}
+        assert not app.state.provisioning_redis.data
 
 
 @pytest.mark.asyncio
@@ -377,6 +506,9 @@ async def test_cancellation_after_key_write_invalidates_undelivered_key(monkeypa
             await app.state.auth_service.authenticate(captured[0])
         assert app.state.eval_policy_store._policies == {}
         assert app.state.model_resolver._evaluation_defaults == {}
+        team_id = next(iter(repository._teams))
+        state = await app.state.budget_reservation_service._read(team_id)
+        assert state is not None
 
 
 @pytest.mark.asyncio
@@ -418,6 +550,26 @@ def test_policy_snapshot_is_immutable_after_request_mutation():
     assert store.get("a").blocked_topics == ("one",)
     with pytest.raises(FrozenInstanceError):
         store.get("a").blocked_topics = ("changed",)
+
+
+@pytest.mark.parametrize(
+    "rpm,budget_minor,topics,version",
+    [
+        (True, 0, (), 1),
+        (0, 0, (), 1),
+        (10_001, 0, (), 1),
+        (1, True, (), 1),
+        (1, 100_000_001, (), 1),
+        (1, 0, [], 1),
+        (1, 0, ("x" * 101,), 1),
+        (1, 0, (), 2),
+    ],
+)
+def test_evaluation_policy_direct_construction_rejects_invalid_state(
+    rpm, budget_minor, topics, version
+):
+    with pytest.raises(ValueError, match="^invalid evaluation policy$"):
+        EvaluationPolicy(rpm, budget_minor, topics, version)
 
 
 @pytest.mark.asyncio

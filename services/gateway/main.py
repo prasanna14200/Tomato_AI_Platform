@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI, Request
 from starlette.types import Receive, Scope, Send
 
+from services.gateway.accounting.budget import BudgetReservationService
 from services.gateway.api.chat import router as chat_router
 from services.gateway.api.error_handlers import (
     install_chat_error_handlers,
@@ -314,12 +315,16 @@ def create_app(
                 )
                 await redis_foundation.check_connectivity()
             application.state.redis_foundation = redis_foundation
+            application.state.budget_reservation_service = (
+                BudgetReservationService(redis_foundation) if redis_foundation is not None else None
+            )
             application.state.accounting_enforcement_active = False
             yield
         finally:
             application.state.chat_service = None
             application.state.auth_service = None
             application.state.redis_foundation = None
+            application.state.budget_reservation_service = None
             failure_active = sys.exc_info()[0] is not None
             try:
                 if redis_foundation is not None:

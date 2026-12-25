@@ -11,9 +11,10 @@ import uvicorn
 from pydantic import SecretStr
 
 from services.gateway.chat.resolver import ResolvedTarget
-from services.gateway.main import create_app
+from services.gateway.main import create_app as _create_app
 from services.gateway.routing import ModelProfile, RoutingPolicy
 from shared.config import Settings
+from tests.support_redis import ProvisioningRedis
 
 PEPPER = SecretStr("synthetic-pepper-material-32-bytes-long")
 CAPABILITIES = json.dumps(
@@ -63,6 +64,20 @@ def settings(**changes):
     }
     values.update(changes)
     return Settings(_env_file=None, **values)
+
+
+def create_app(*, settings: Settings | None = None, redis_client=None, **kwargs):
+    configuration = settings or Settings(_env_file=None)
+    if configuration.enable_eval_hooks and not configuration.enable_redis_foundation:
+        configuration = configuration.model_copy(
+            update={
+                "enable_redis_foundation": True,
+                "redis_url": SecretStr("redis://127.0.0.1:6379/0"),
+            }
+        )
+        if redis_client is None:
+            redis_client = ProvisioningRedis()
+    return _create_app(settings=configuration, redis_client=redis_client, **kwargs)
 
 
 def completion(model, *, call=False, content="OK"):
