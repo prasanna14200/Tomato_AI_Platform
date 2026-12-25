@@ -15,6 +15,9 @@ class RoutingPolicyRepository(ABC):
     @abstractmethod
     async def set(self, team_id: str, policy: RoutingPolicy) -> None: ...
 
+    @abstractmethod
+    async def remove(self, team_id: str) -> None: ...
+
 
 class InMemoryRoutingPolicyRepository(RoutingPolicyRepository):
     """Instance-local, lock-protected records that disappear on restart."""
@@ -34,3 +37,8 @@ class InMemoryRoutingPolicyRepository(RoutingPolicyRepository):
             raise TypeError("policy must be RoutingPolicy")
         async with self._lock:
             self._policies[team_id] = policy
+
+    async def remove(self, team_id: str) -> None:
+        validate_identifier(team_id)
+        async with self._lock:
+            self._policies.pop(team_id, None)

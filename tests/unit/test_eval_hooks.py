@@ -19,6 +19,7 @@ from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.main import create_app
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.registry import ProviderRegistry
+from services.gateway.routing.models import RoutingPolicy
 from shared.config import Settings
 
 PEPPER = SecretStr("synthetic-pepper-material-32-bytes-long")
@@ -73,7 +74,9 @@ class FakeAdapter(ProviderAdapter):
             yield None
 
 
-def setup(*, enabled=True, pepper=PEPPER, providers=True, target=True, repository=None):
+def setup(
+    *, enabled=True, pepper=PEPPER, providers=True, target=True, repository=None, routed=False
+):
     registry = ProviderRegistry()
     gemini = FakeAdapter("gemini", "gemini-model")
     groq = FakeAdapter("groq", "groq-model")
@@ -83,6 +86,8 @@ def setup(*, enabled=True, pepper=PEPPER, providers=True, target=True, repositor
     repository = repository if repository is not None else InMemoryAuthRepository()
     app = create_app(
         settings=Settings(_env_file=None, enable_eval_hooks=enabled, api_key_pepper=pepper),
+        legacy_eval_compat=not routed,
+        evaluation_routing_policy=RoutingPolicy("cheapest") if routed else None,
         auth_repository=repository,
         provider_registry=registry,
         eval_default_target=ResolvedTarget("gemini", "gemini-model") if target else None,
@@ -141,11 +146,20 @@ async def test_enabled_empty_request_issues_hashed_key_and_authenticates_chat():
                     json={"model": model, "messages": [{"role": "user", "content": "Hi"}]},
                     headers={
                         "Authorization": f"Bearer {key}",
-                        "X-Tomato-Chaos": "fail-provider=gemini",
                     },
                 )
                 assert response.status_code == 200
                 assert response.json()["model"] == "gemini-model"
+                chaos = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": model, "messages": [{"role": "user", "content": "Hi"}]},
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "X-Tomato-Chaos": "fail-provider=gemini",
+                    },
+                )
+                assert chaos.status_code == 503
+                assert chaos.json()["error"]["code"] == "chat_unavailable"
             invalid = await client.post(
                 "/v1/chat/completions",
                 json={"model": "auto", "messages": [{"role": "user", "content": "Hi"}]},
@@ -440,8 +454,9 @@ async def test_known_undelivered_key_revoked_if_team_disable_fails(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_send_cancellation_before_credential_body_invalidates_team():
-    app, repository, _, _ = setup()
+@pytest.mark.parametrize("routed", [False, True])
+async def test_send_cancellation_before_credential_body_invalidates_team(routed):
+    app, repository, _, _ = setup(routed=routed)
     sent = []
     consumed = False
 
@@ -477,3 +492,5 @@ async def test_send_cancellation_before_credential_body_invalidates_team():
         assert sent == ["http.response.start", "http.response.body"]
         assert len(repository._teams) == len(repository._keys) == 1
         assert all(not team.active for team in repository._teams.values())
+        if routed:
+            assert await app.state.routing_repository.get(next(iter(repository._teams))) is None

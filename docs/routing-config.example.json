@@ -1,0 +1,27 @@
+{
+  "evaluation_policy": {
+    "strategy": "cheapest",
+    "allowed_providers": ["gemini", "groq"]
+  },
+  "team_policies": {},
+  "profiles": [
+    {
+      "provider": "gemini",
+      "model": "gemini-model",
+      "input_inr_per_million_tokens": "1",
+      "output_inr_per_million_tokens": "1",
+      "latency_estimate_ms": "20",
+      "quality_score": "80",
+      "metadata_provenance": "SYNTHETIC DEMONSTRATION ONLY"
+    },
+    {
+      "provider": "groq",
+      "model": "groq-model",
+      "input_inr_per_million_tokens": "2",
+      "output_inr_per_million_tokens": "2",
+      "latency_estimate_ms": "10",
+      "quality_score": "90",
+      "metadata_provenance": "SYNTHETIC DEMONSTRATION ONLY"
+    }
+  ]
+}

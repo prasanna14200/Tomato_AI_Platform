@@ -22,6 +22,8 @@ from services.gateway.auth.service import AuthService
 from services.gateway.chat.errors import ChatConfigurationError
 from services.gateway.chat.resolver import ModelResolver, ResolvedTarget
 from services.gateway.providers.registry import ProviderRegistry
+from services.gateway.routing.models import RoutingPolicy
+from services.gateway.routing.repository import RoutingPolicyRepository
 
 _logger = logging.getLogger("tomato.gateway")
 router = APIRouter()
@@ -102,6 +104,7 @@ async def _compensate_incomplete_team(
     repository: AuthRepository,
     resolver: ModelResolver,
     policies: EvaluationPolicyStore,
+    routing: RoutingPolicyRepository | None = None,
 ) -> None:
     """Bound compensation; never replace the original failure or cancellation."""
     with anyio.CancelScope(shield=True):
@@ -123,6 +126,12 @@ async def _compensate_incomplete_team(
                 cleanup(team_id)
             except Exception:
                 _logger.error("Evaluation provisioning rollback failed; internal_error")
+        if routing is not None:
+            try:
+                async with asyncio.timeout(5):
+                    await routing.remove(team_id)
+            except BaseException:
+                _logger.error("Evaluation routing rollback failed; internal_error")
 
 
 class EvaluationCredentialResponse(JSONResponse):
@@ -151,6 +160,10 @@ async def create_evaluation_team(
     resolver = getattr(state, "model_resolver", None)
     target = getattr(state, "eval_default_target", None)
     policies = getattr(state, "eval_policy_store", None)
+    routing = getattr(state, "routing_repository", None)
+    routing_policy = getattr(state, "evaluation_routing_policy", None)
+    if routing_policy is None and not getattr(state, "legacy_eval_compat", False):
+        raise ChatConfigurationError
     if not (
         isinstance(repository, AuthRepository)
         and isinstance(service, AuthService)
@@ -158,6 +171,11 @@ async def create_evaluation_team(
         and isinstance(resolver, ModelResolver)
         and isinstance(target, ResolvedTarget)
         and isinstance(policies, EvaluationPolicyStore)
+    ):
+        raise ChatConfigurationError
+    if routing_policy is not None and (
+        not isinstance(routing, RoutingPolicyRepository)
+        or type(routing_policy) is not RoutingPolicy
     ):
         raise ChatConfigurationError
     try:
@@ -170,10 +188,18 @@ async def create_evaluation_team(
     policy = EvaluationPolicy.from_request(payload)
     team_id = None
     issued = None
+    routing_cleanup_needed = False
 
     async def rollback() -> None:
         if team_id is not None:
-            await _compensate_incomplete_team(team_id, issued, repository, resolver, policies)
+            await _compensate_incomplete_team(
+                team_id,
+                issued,
+                repository,
+                resolver,
+                policies,
+                routing if routing_cleanup_needed else None,
+            )
 
     try:
         for _ in range(_MAX_TEAM_ATTEMPTS):
@@ -190,6 +216,11 @@ async def create_evaluation_team(
             raise ChatConfigurationError
         policies.store(team_id, policy)
         resolver.register_evaluation_default(team_id, target)
+        if routing_policy is not None:
+            if await routing.get(team_id) is not None:
+                raise ChatConfigurationError
+            routing_cleanup_needed = True  # Also compensate if set persists before raising.
+            await routing.set(team_id, routing_policy)
         issued = await service.issue_key(team_id)
         response = EvaluationCredentialResponse(
             status_code=200,

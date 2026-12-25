@@ -7,6 +7,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
+from services.gateway.api.chaos import ChaosAuthorizationError
 from services.gateway.api.schemas import ErrorDetail, ErrorResponse
 from services.gateway.chat.errors import ChatConfigurationError, ChatRequestError
 from services.gateway.providers.errors import (
@@ -19,6 +20,13 @@ from services.gateway.providers.errors import (
     ProviderRateLimitError,
     ProviderServerError,
     ProviderTimeoutError,
+)
+from services.gateway.routing.chaos import ChaosDirectiveError
+from services.gateway.routing.executor import (
+    ExecutionAuthorizationError,
+    ExecutionCleanupError,
+    ExecutionDeadlineError,
+    ExecutionUnavailableError,
 )
 
 
@@ -109,9 +117,67 @@ async def unexpected_error_handler(_request: Request, _exc: Exception) -> JSONRe
     )
 
 
+async def chaos_directive_error_handler(
+    _request: Request, _exc: ChaosDirectiveError
+) -> JSONResponse:
+    return _error(
+        400, message="Invalid chaos directive.", type_="invalid_request_error", code="invalid_chaos"
+    )
+
+
+async def chaos_authorization_error_handler(
+    _request: Request, _exc: ChaosAuthorizationError
+) -> JSONResponse:
+    return _error(
+        403,
+        message="Chaos injection is unavailable.",
+        type_="permission_error",
+        code="chaos_forbidden",
+    )
+
+
+async def execution_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, ExecutionAuthorizationError):
+        return _error(
+            403,
+            message="Provider attempt was not authorized.",
+            type_="permission_error",
+            code="execution_forbidden",
+        )
+    if isinstance(exc, ExecutionDeadlineError):
+        return _error(
+            504,
+            message="Overall execution deadline expired.",
+            type_="provider_error",
+            code="execution_deadline",
+        )
+    if isinstance(exc, ExecutionCleanupError):
+        return _error(
+            503,
+            message="Provider cleanup unavailable.",
+            type_="service_unavailable",
+            code="execution_cleanup",
+        )
+    return _error(
+        503,
+        message="No eligible provider is available.",
+        type_="service_unavailable",
+        code="no_eligible_provider",
+    )
+
+
 def install_chat_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ChatRequestError, chat_request_error_handler)
     app.add_exception_handler(ChatConfigurationError, chat_configuration_error_handler)
     app.add_exception_handler(ProviderError, provider_error_handler)
+    app.add_exception_handler(ChaosDirectiveError, chaos_directive_error_handler)
+    app.add_exception_handler(ChaosAuthorizationError, chaos_authorization_error_handler)
+    for error_type in (
+        ExecutionAuthorizationError,
+        ExecutionDeadlineError,
+        ExecutionCleanupError,
+        ExecutionUnavailableError,
+    ):
+        app.add_exception_handler(error_type, execution_error_handler)
     app.add_exception_handler(RequestValidationError, chat_validation_error_handler)
     app.add_exception_handler(Exception, unexpected_error_handler)

@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+routing-config.local.json
 .venv/
 *.egg-info/
 __pycache__/

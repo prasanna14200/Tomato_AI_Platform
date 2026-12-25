@@ -19,6 +19,7 @@ from services.gateway.api.schemas import (
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.service import ChatService
 from services.gateway.providers.errors import ProviderError, ProviderProtocolError
+from services.gateway.routing.executor import ExecutionDeadlineError, ExecutionUnavailableError
 
 STREAM_STATE_KEY = "_tomato_owned_stream_response"
 _logger = logging.getLogger("tomato.gateway")
@@ -41,6 +42,10 @@ def _frame(chunk: ChatCompletionChunk) -> bytes:
 def _terminal_error(exc: Exception) -> bytes:
     if isinstance(exc, ProviderError):
         code, message = exc.code, exc.safe_message
+    elif isinstance(exc, ExecutionDeadlineError):
+        code, message = "execution_deadline", "Overall execution deadline expired."
+    elif isinstance(exc, ExecutionUnavailableError):
+        code, message = "no_eligible_provider", "No eligible provider is available."
     else:
         code, message = "internal_error", "Internal server error."
     _logger.error("Streaming request failed; %s", code)
@@ -155,9 +160,10 @@ async def prepare_stream(
     *,
     team: AuthenticatedTeam,
     http_request: Request | None = None,
+    execution_kwargs: dict | None = None,
 ) -> OwnedStreamingResponse:
     """Prefetch and validate the first event before any HTTP response start."""
-    upstream = service.stream(request, team=team)
+    upstream = service.stream(request, team=team, **(execution_kwargs or {}))
     disconnect_task = None
     if http_request is not None:
         owner_task = asyncio.current_task()

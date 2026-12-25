@@ -28,6 +28,18 @@ from services.gateway.providers.base import ModelCapabilities
 from services.gateway.providers.gemini import GeminiAdapter
 from services.gateway.providers.groq import GroqAdapter
 from services.gateway.providers.registry import ProviderRegistry
+from services.gateway.routing.circuit_breaker import InMemoryCircuitBreaker
+from services.gateway.routing.configuration import (
+    RoutingConfigurationError,
+    load_routing_configuration,
+)
+from services.gateway.routing.executor import ExecutionPolicy, ResilienceExecutor
+from services.gateway.routing.models import ModelProfile, RoutingPolicy
+from services.gateway.routing.repository import (
+    InMemoryRoutingPolicyRepository,
+    RoutingPolicyRepository,
+)
+from services.gateway.routing.router import CandidateDiscovery
 from shared.config import Settings
 
 _logger = logging.getLogger("tomato.gateway")
@@ -47,6 +59,7 @@ class GatewayApplication(FastAPI):
             nonlocal response_started
             if message["type"] == "http.response.start":
                 response_started = True
+                scope["_tomato_response_committed"] = True
             await send(message)
 
         try:
@@ -104,6 +117,14 @@ def create_app(
     provider_capabilities: Mapping[str, Mapping[str, ModelCapabilities]] | None = None,
     team_defaults: Mapping[str, ResolvedTarget] | None = None,
     eval_default_target: ResolvedTarget | None = None,
+    routing_policies: Mapping[str, RoutingPolicy] | None = None,
+    model_profiles: Mapping[ResolvedTarget, ModelProfile] | None = None,
+    evaluation_routing_policy: RoutingPolicy | None = None,
+    legacy_eval_compat: bool = False,
+    routing_repository: RoutingPolicyRepository | None = None,
+    execution_policy: ExecutionPolicy | None = None,
+    executor_factory: Callable[[ProviderRegistry, InMemoryCircuitBreaker], ResilienceExecutor]
+    | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -113,6 +134,39 @@ def create_app(
     if http_client is not None and client_factory is not None:
         raise ValueError("provide either http_client or client_factory")
     configuration = settings if settings is not None else Settings()
+    if configuration.routing_config_file not in (None, ""):
+        if any(
+            item is not None
+            for item in (
+                routing_policies,
+                model_profiles,
+                evaluation_routing_policy,
+                routing_repository,
+            )
+        ):
+            raise ValueError("routing configuration sources cannot be combined")
+        routing_policies, model_profiles, evaluation_routing_policy = load_routing_configuration(
+            configuration.routing_config_file,
+            enable_eval_hooks=configuration.enable_eval_hooks,
+        )
+    if routing_policies is not None and not isinstance(routing_policies, Mapping):
+        raise ValueError("routing policies must be a trusted mapping")
+    if model_profiles is not None and not isinstance(model_profiles, Mapping):
+        raise ValueError("model profiles must be a trusted mapping")
+    if routing_repository is not None and not isinstance(
+        routing_repository, RoutingPolicyRepository
+    ):
+        raise ValueError("routing repository has an invalid type")
+    if evaluation_routing_policy is not None and (
+        type(evaluation_routing_policy) is not RoutingPolicy or not configuration.enable_eval_hooks
+    ):
+        raise ValueError("evaluation routing requires enabled hooks and a valid policy")
+    if type(legacy_eval_compat) is not bool:
+        raise ValueError("legacy evaluation compatibility must be boolean")
+    if execution_policy is not None and type(execution_policy) is not ExecutionPolicy:
+        raise ValueError("execution policy has an invalid type")
+    if executor_factory is not None and not callable(executor_factory):
+        raise ValueError("executor factory must be callable")
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -164,14 +218,61 @@ def create_app(
                     and configuration.groq_model in groq_caps
                 ):
                     registry.register(GroqAdapter(client, configuration.groq_api_key, groq_caps))
+            if configuration.routing_config_file not in (None, ""):
+                registered = set(registry.names())
+                configured_policies = list((routing_policies or {}).values())
+                if evaluation_routing_policy is not None:
+                    configured_policies.append(evaluation_routing_policy)
+                if any(
+                    policy.allowed_providers is None
+                    or not policy.allowed_providers.issubset(registered)
+                    for policy in configured_policies
+                ):
+                    raise RoutingConfigurationError
             resolver = model_resolver or ModelResolver(registry, team_defaults or {})
-            service = chat_service or ChatService(registry, resolver)
+            policies = routing_repository or InMemoryRoutingPolicyRepository()
+            for team_id, policy in (routing_policies or {}).items():
+                await policies.set(team_id, policy)
+            discovery = CandidateDiscovery(registry, policies, model_profiles)
+            breaker = InMemoryCircuitBreaker(registry)
+            executor = (
+                executor_factory(registry, breaker)
+                if executor_factory is not None
+                else ResilienceExecutor(registry, breaker, execution_policy)
+            )
+            if not isinstance(executor, ResilienceExecutor):
+                raise TypeError("executor factory must return ResilienceExecutor")
+            strict_routing = any(
+                item is not None
+                for item in (
+                    routing_policies,
+                    model_profiles,
+                    evaluation_routing_policy,
+                    routing_repository,
+                )
+            )
+            service = chat_service or ChatService(
+                registry,
+                resolver,
+                policies=policies,
+                discovery=discovery,
+                executor=executor,
+                auth_repository=repository,
+                strict_routing=strict_routing,
+            )
             application.state.http_client = client
             application.state.auth_repository = repository
             application.state.auth_service = auth_service
             application.state.provider_registry = registry
             application.state.model_resolver = resolver
             application.state.chat_service = service
+            application.state.routing_repository = policies
+            application.state.candidate_discovery = discovery
+            application.state.circuit_breaker = breaker
+            application.state.resilience_executor = executor
+            application.state.enable_eval_hooks = configuration.enable_eval_hooks
+            application.state.evaluation_routing_policy = evaluation_routing_policy
+            application.state.legacy_eval_compat = legacy_eval_compat
             if configuration.enable_eval_hooks:
                 application.state.eval_policy_store = EvaluationPolicyStore()
                 configured_target = eval_default_target

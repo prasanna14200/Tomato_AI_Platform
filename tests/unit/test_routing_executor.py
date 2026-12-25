@@ -205,6 +205,7 @@ async def complete(
     req=None,
     chaos=None,
     on_synthetic=None,
+    on_attempt=None,
 ):
     return await executor.complete(
         req or request(),
@@ -214,6 +215,7 @@ async def complete(
         replay_permitted=replay_permitted,
         chaos=chaos,
         on_synthetic=on_synthetic,
+        on_attempt=on_attempt,
     )
 
 
@@ -1558,6 +1560,68 @@ async def test_chaos_injected_alternative_does_not_replay_real_failure():
 
 
 @pytest.mark.asyncio
+async def test_attempt_observer_failure_preserves_provider_error_and_safe_diagnostic(caplog):
+    executor, _breaker, _clock, _waits, first, second, candidates = setup()
+    first.actions = [ProviderAuthenticationError("gemini")]
+    observed = []
+
+    def broken(item):
+        observed.append(item)
+        raise ValueError("synthetic-sensitive-marker")
+
+    with pytest.raises(ProviderAuthenticationError):
+        await complete(executor, candidates, on_attempt=broken)
+    assert len(observed) == 1
+    assert observed[0].outcome == "provider_authentication_error"
+    assert first.calls == 1 and second.calls == 0
+    assert "Attempt evidence observer failed; internal_error" in caplog.text
+    assert "synthetic-sensitive-marker" not in caplog.text
+
+
+async def test_attempt_observer_cancellation_propagates_after_provider_cleanup():
+    executor, breaker, _clock, _waits, first, _second, candidates = setup()
+    first.actions = [response("model-a")]
+    observed = []
+
+    def cancel(item):
+        observed.append(item)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await complete(executor, candidates, ordered=("gemini",), on_attempt=cancel)
+    assert len(observed) == 1 and observed[0].outcome == "success"
+    assert first.calls == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+async def test_attempt_observer_work_cannot_finish_after_executor_deadline():
+    executor, _breaker, clock, _waits, first, _second, candidates = setup(
+        policy=ExecutionPolicy(overall_timeout_seconds=1)
+    )
+    first.actions = [response("model-a")]
+
+    def expire(_item):
+        clock.now = 2.0
+
+    with pytest.raises(ExecutionDeadlineError):
+        await complete(executor, candidates, ordered=("gemini",), on_attempt=expire)
+    assert first.calls == 1
+
+
+async def test_attempt_observer_deadline_does_not_replace_prior_nonretryable_provider_error():
+    executor, _breaker, clock, _waits, first, _second, candidates = setup(
+        policy=ExecutionPolicy(overall_timeout_seconds=1)
+    )
+    first.actions = [ProviderAuthenticationError("gemini")]
+
+    def expire(_item):
+        clock.now = 2.0
+
+    with pytest.raises(ProviderAuthenticationError):
+        await complete(executor, candidates, ordered=("gemini",), on_attempt=expire)
+    assert first.calls == 1
+
+
 async def test_chaos_observer_error_preserves_prior_provider_failure(caplog):
     executor, breaker, _, _, first, second, candidates = setup(
         policy=ExecutionPolicy(RetryPolicy(max_attempts=1), 4, 30)

@@ -515,6 +515,7 @@ class ResilienceExecutor:
         replay_permitted: bool | Callable[[], bool],
         chaos: ChaosDirective | None = None,
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
+        on_attempt: Callable[[AttemptRecord], None] | None = None,
     ) -> ExecutionResult:
         """Execute sequential ranked completions with bounded retry and fallback."""
         if (
@@ -528,6 +529,17 @@ class ResilienceExecutor:
             raise ValueError("replay_permitted must be boolean or callback")
         if on_synthetic is not None and not callable(on_synthetic):
             raise ValueError("chaos evidence observer must be callable")
+        if on_attempt is not None and not callable(on_attempt):
+            raise ValueError("attempt observer must be callable")
+
+        def record(item: AttemptRecord) -> None:
+            records.append(item)
+            if on_attempt is not None:
+                try:
+                    on_attempt(item)
+                except Exception:
+                    _logger.error("Attempt evidence observer failed; internal_error")
+
         deadline = self._deadline()
         chaos = self._validated_chaos(chaos)
         candidates = await self._timed(deadline, lambda: self._candidates(request, plan))
@@ -590,7 +602,7 @@ class ResilienceExecutor:
                 except ProviderError as error:
                     classification = classify_failure(error)
                     await self._settle(permit, "failure", classification, primary=error)
-                    records.append(
+                    record(
                         AttemptRecord(
                             target.provider,
                             target.model,
@@ -621,7 +633,7 @@ class ResilienceExecutor:
                 except BaseException as error:
                     await self._settle(permit, "abandon", primary=error)
                     if initiated:
-                        records.append(
+                        record(
                             AttemptRecord(
                                 target.provider,
                                 target.model,
@@ -636,7 +648,7 @@ class ResilienceExecutor:
                     raise
                 else:
                     await self._settle(permit, "success")
-                    records.append(
+                    record(
                         AttemptRecord(
                             target.provider,
                             target.model,
@@ -646,6 +658,7 @@ class ResilienceExecutor:
                             bool(records) and local == 1,
                         )
                     )
+                    self._remaining(deadline)
                     return ExecutionResult(response, tuple(records), tuple(synthetic))
         if last_error is not None:
             raise last_error

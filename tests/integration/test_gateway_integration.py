@@ -3,13 +3,16 @@
 import asyncio
 import json
 import socket
+from decimal import Decimal
 
 import httpx
 import pytest
 import uvicorn
 from pydantic import SecretStr
 
+from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.main import create_app
+from services.gateway.routing import ModelProfile, RoutingPolicy
 from shared.config import Settings
 
 PEPPER = SecretStr("synthetic-pepper-material-32-bytes-long")
@@ -135,7 +138,7 @@ def chat(model, **changes):
 async def test_configured_gateway_full_mock_workflow():
     requests = []
     async with httpx.AsyncClient(transport=upstream(requests)) as provider_client:
-        app = create_app(settings=settings(), http_client=provider_client)
+        app = create_app(settings=settings(), http_client=provider_client, legacy_eval_compat=True)
         async with app.router.lifespan_context(app):
             assert app.state.http_client is provider_client
             assert app.state.provider_registry.names() == ("gemini", "groq")
@@ -333,7 +336,7 @@ async def test_default_factory_reads_trusted_environment_without_startup_network
             assert (await client.get("/api/eval/providers")).json() == {
                 "providers": ["gemini", "groq"]
             }
-            assert (await client.post("/api/eval/team", json={})).status_code == 200
+            assert (await client.post("/api/eval/team", json={})).status_code == 503
     assert app.state.http_client.is_closed
 
 
@@ -375,7 +378,27 @@ async def test_local_uvicorn_socket_streams_incrementally_and_closes_owned_clien
         clients.append(client)
         return client
 
-    app = create_app(settings=settings(), client_factory=factory)
+    gemini_target = ResolvedTarget("gemini", "gemini-model")
+    groq_target = ResolvedTarget("groq", "groq-model")
+    app = create_app(
+        settings=settings(),
+        client_factory=factory,
+        evaluation_routing_policy=RoutingPolicy("cheapest"),
+        model_profiles={
+            gemini_target: ModelProfile(
+                gemini_target,
+                Decimal("1"),
+                Decimal("1"),
+                metadata_provenance="synthetic-loopback",
+            ),
+            groq_target: ModelProfile(
+                groq_target,
+                Decimal("2"),
+                Decimal("2"),
+                metadata_provenance="synthetic-loopback",
+            ),
+        },
+    )
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
