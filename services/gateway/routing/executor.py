@@ -15,14 +15,17 @@ from services.gateway.api.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    StreamOptions,
 )
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.providers.base import ProviderAdapter
 from services.gateway.providers.errors import (
     ProviderCapabilityError,
+    ProviderConnectionError,
     ProviderError,
     ProviderProtocolError,
+    ProviderTimeoutError,
 )
 from services.gateway.providers.registry import ProviderRegistry
 
@@ -901,7 +904,7 @@ class ResilienceExecutor:
             raise ValueError("replay_permitted must be boolean or callback")
         if on_synthetic is not None and not callable(on_synthetic):
             raise ValueError("chaos evidence observer must be callable")
-        if self._accounting is not None:
+        if self._accounting is not None and type(team) is not AuthenticatedTeam:
             raise ExecutionAccountingError
         return ExecutionStream(
             lambda records, synthetic: self._stream_events(
@@ -934,7 +937,15 @@ class ResilienceExecutor:
     ) -> AsyncIterator[ChatCompletionChunk]:
         deadline = self._deadline()
         chaos = self._validated_chaos(chaos)
-        candidates = await self._timed(deadline, lambda: self._candidates(request, plan))
+        provider_request = request
+        expose_usage = self._accounting is None or bool(
+            request.stream_options is not None and request.stream_options.include_usage
+        )
+        if self._accounting is not None and not expose_usage:
+            provider_request = request.model_copy(
+                update={"stream_options": StreamOptions(include_usage=True)}
+            )
+        candidates = await self._timed(deadline, lambda: self._candidates(provider_request, plan))
         if not candidates:
             raise ExecutionUnavailableError
         last_error: ProviderError | None = None
@@ -991,9 +1002,12 @@ class ResilienceExecutor:
                 chunks = None
                 handed_off = False
                 finished = False
+                usage = None
+                usage_count = 0
+                invalid_usage = False
                 close_attempted = False
                 try:
-                    chunks = adapter.stream(request, model=target.model)
+                    chunks = adapter.stream(provider_request, model=target.model)
                     try:
                         first = await self._timed(deadline, lambda chunks=chunks: anext(chunks))
                     except StopAsyncIteration:
@@ -1004,8 +1018,15 @@ class ResilienceExecutor:
                     while True:
                         if chunk.choices and chunk.choices[0].finish_reason is not None:
                             finished = True
-                        handed_off = True
-                        yield chunk
+                        if chunk.usage is not None:
+                            usage_count += 1
+                            if chunk.choices or not finished or usage_count != 1:
+                                invalid_usage = True
+                            else:
+                                usage = chunk.usage
+                        if chunk.choices or expose_usage:
+                            handed_off = True
+                            yield chunk
                         try:
                             chunk = await self._timed(deadline, lambda chunks=chunks: anext(chunks))
                         except StopAsyncIteration:
@@ -1016,6 +1037,10 @@ class ResilienceExecutor:
                         raise ProviderProtocolError("gateway")
                     close_attempted = True
                     await self._close_stream(chunks)
+                    await self._reconcile_success(
+                        accounting_authorization,
+                        object() if invalid_usage else usage,
+                    )
                     await self._settle(permit, "success")
                     records.append(
                         AttemptRecord(
@@ -1032,6 +1057,16 @@ class ResilienceExecutor:
                     cleanup_cancelled = False
                     if chunks is not None and not close_attempted:
                         cleanup_cancelled = await self._close_stream(chunks, primary=error)
+                    reason = (
+                        "provider_timeout"
+                        if isinstance(error, ProviderTimeoutError)
+                        else "network_disconnection"
+                        if isinstance(error, ProviderConnectionError)
+                        else "provider_error"
+                    )
+                    reconciliation_cancelled, reconciled = await self._reconcile_uncertain(
+                        accounting_authorization, reason
+                    )
                     classification = classify_failure(error)
                     await self._settle(permit, "failure", classification, primary=error)
                     records.append(
@@ -1046,8 +1081,10 @@ class ResilienceExecutor:
                     )
                     last_error = error
                     failed_providers.add(target.provider)
-                    if cleanup_cancelled:
+                    if cleanup_cancelled or reconciliation_cancelled:
                         raise asyncio.CancelledError from None
+                    if accounting_authorization is not None and not reconciled:
+                        raise ExecutionAccountingError from None
                     if handed_off:
                         raise
                     decision = evaluate_retry(
@@ -1070,6 +1107,16 @@ class ResilienceExecutor:
                     cleanup_cancelled = False
                     if chunks is not None and not close_attempted:
                         cleanup_cancelled = await self._close_stream(chunks, primary=error)
+                    reason = (
+                        "cancellation"
+                        if isinstance(error, (asyncio.CancelledError, GeneratorExit))
+                        else "provider_timeout"
+                        if isinstance(error, ExecutionDeadlineError)
+                        else "accounting_failure"
+                    )
+                    reconciliation_cancelled, _ = await self._reconcile_uncertain(
+                        accounting_authorization, reason
+                    )
                     await self._settle(permit, "abandon", primary=error)
                     records.append(
                         AttemptRecord(
@@ -1083,7 +1130,7 @@ class ResilienceExecutor:
                             bool(records) and local == 1,
                         )
                     )
-                    if cleanup_cancelled:
+                    if cleanup_cancelled or reconciliation_cancelled:
                         raise asyncio.CancelledError from None
                     raise
         if last_error is not None:

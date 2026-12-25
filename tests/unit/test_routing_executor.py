@@ -26,6 +26,8 @@ from services.gateway.api.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    StreamOptions,
+    TokenUsage,
 )
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
@@ -88,6 +90,7 @@ class Adapter(ProviderAdapter):
         self.stream_actions = []
         self.calls = 0
         self.stream_calls = 0
+        self.stream_requests = []
         self.closes = 0
 
     @property
@@ -109,6 +112,7 @@ class Adapter(ProviderAdapter):
 
     async def stream(self, request, *, model):
         self.stream_calls += 1
+        self.stream_requests.append(request)
         action = self.stream_actions.pop(0)
         try:
             if isinstance(action, BaseException):
@@ -150,16 +154,17 @@ def response(model):
     )
 
 
-def chunk(model, *, finish=None):
-    return ChatCompletionChunk.model_validate(
-        {
-            "id": "c1",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": model,
-            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": finish}],
-        }
-    )
+def chunk(model, *, finish=None, usage=None):
+    data = {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": model,
+        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": finish}],
+    }
+    if usage is not None:
+        data["usage"] = usage
+    return ChatCompletionChunk.model_validate(data)
 
 
 def setup(*, policy=None, breaker_policy=None, accounting=None):
@@ -315,17 +320,22 @@ def stream(
     *,
     ordered=("gemini", "groq"),
     authorize=allow,
+    committed=uncommitted,
     replay_permitted=True,
     req=None,
+    team=None,
+    with_pricing=False,
     chaos=None,
     on_synthetic=None,
 ):
+    ranked = priced_plan(candidates, *ordered) if with_pricing else plan(candidates, *ordered)
     return executor.stream(
         req or request(stream=True),
-        plan(candidates, *ordered),
+        ranked,
         authorize=authorize,
-        committed=uncommitted,
+        committed=committed,
         replay_permitted=replay_permitted,
+        team=team,
         chaos=chaos,
         on_synthetic=on_synthetic,
     )
@@ -1699,6 +1709,558 @@ class TrackingAccounting(Accounting):
         return await super().uncertain(authorization, reason)
 
 
+def usage_chunk(model, prompt=2, completion=1):
+    return ChatCompletionChunk.model_validate(
+        {
+            "id": "usage",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion,
+            },
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_settles_terminal_usage_without_exposing_unrequested_usage():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    finished = chunk("model-a", finish="stop")
+    final_usage = usage_chunk("model-a")
+    first.stream_actions = [[finished, final_usage]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    original_request = request(stream=True)
+
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=original_request,
+        team=team,
+        with_pricing=True,
+    )
+    received = [item async for item in output]
+
+    assert received == [finished]
+    assert first.stream_requests[0] is not original_request
+    assert first.stream_requests[0].stream_options == StreamOptions(include_usage=True)
+    assert original_request.stream_options is None
+    assert accounting.settled[0][1] == final_usage.usage
+    assert accounting.uncertain_reasons == []
+    assert output.attempts[-1].outcome == "success"
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_preserves_explicit_usage_request_and_zero_usage():
+    accounting = TrackingAccounting()
+    executor, _, _, _, first, _, candidates = setup(accounting=accounting)
+    finished = chunk("model-a", finish="stop")
+    final_usage = usage_chunk("model-a", prompt=0, completion=0)
+    first.stream_actions = [[finished, final_usage]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    requested = request(stream=True).model_copy(
+        update={"stream_options": StreamOptions(include_usage=True)}
+    )
+
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=requested,
+        team=team,
+        with_pricing=True,
+    )
+
+    assert [item async for item in output] == [finished, final_usage]
+    assert first.stream_requests[0].stream_options == StreamOptions(include_usage=True)
+    assert accounting.settled[0][1] == final_usage.usage
+    assert accounting.uncertain_reasons == []
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_missing_terminal_usage_retains_uncertain_liability():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    first.stream_actions = [[chunk("model-a", finish="stop")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+    received = [item async for item in output]
+
+    assert len(received) == 1 and received[0].choices[0].finish_reason == "stop"
+    assert accounting.settled == []
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["missing_usage"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [
+            chunk(
+                "model-a",
+                usage={"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            ),
+            chunk("model-a", finish="stop"),
+        ],
+        [chunk("model-a", finish="stop"), usage_chunk("model-a"), usage_chunk("model-a")],
+    ],
+)
+async def test_accounting_stream_malformed_usage_retains_uncertain_liability(chunks):
+    accounting = TrackingAccounting()
+    executor, _, _, _, first, _, candidates = setup(accounting=accounting)
+    first.stream_actions = [chunks]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+    [item async for item in output]
+
+    assert accounting.settled == []
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["malformed_usage"]
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_conflicting_duplicate_usage_retains_liability():
+    accounting = TrackingAccounting()
+    executor, _, _, _, first, _, candidates = setup(accounting=accounting)
+    first.stream_actions = [
+        [
+            chunk("model-a", finish="stop"),
+            usage_chunk("model-a", prompt=2, completion=1),
+            usage_chunk("model-a", prompt=3, completion=1),
+        ]
+    ]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    received = [item async for item in output]
+
+    assert len(received) == 1 and received[0].choices[0].finish_reason == "stop"
+    assert accounting.settled == []
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["malformed_usage"]
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_partial_provider_usage_retains_liability():
+    accounting = TrackingAccounting()
+    executor, _, _, _, first, _, candidates = setup(accounting=accounting)
+    first.stream_actions = [[chunk("model-a", finish="stop"), ProviderProtocolError("gemini")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    assert (await anext(output)).choices[0].finish_reason == "stop"
+    with pytest.raises(ProviderProtocolError):
+        await anext(output)
+
+    assert accounting.settled == []
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["provider_error"]
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_inconsistent_terminal_usage_fails_closed():
+    class RejectingAccounting(TrackingAccounting):
+        async def settle(self, authorization, usage):
+            self.settled.append((authorization, usage))
+            if usage.total_tokens != usage.prompt_tokens + usage.completion_tokens:
+                return SettlementDecision("CORRUPTED")
+            return await super().settle(authorization, usage)
+
+    accounting = RejectingAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    final_usage = usage_chunk("model-a").model_copy(
+        update={
+            "usage": TokenUsage(prompt_tokens=2, completion_tokens=1, total_tokens=4),
+        }
+    )
+    first.stream_actions = [[chunk("model-a", finish="stop"), final_usage]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    assert (await anext(output)).choices[0].finish_reason == "stop"
+    with pytest.raises(ExecutionAccountingError):
+        await anext(output)
+
+    assert first.stream_calls == 1 and second.stream_calls == 0
+    assert len(accounting.settled) == 1
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["accounting_failure"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_close_after_usage_retains_uncertain_liability():
+    accounting = TrackingAccounting()
+    executor, _, _, _, first, _, candidates = setup(accounting=accounting)
+    finished = chunk("model-a", finish="stop")
+    final_usage = usage_chunk("model-a")
+    first.stream_actions = [[finished, final_usage]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    requested = request(stream=True).model_copy(
+        update={"stream_options": StreamOptions(include_usage=True)}
+    )
+    output = stream(
+        executor,
+        candidates,
+        req=requested,
+        team=team,
+        with_pricing=True,
+    )
+
+    assert await anext(output) == finished
+    assert await anext(output) == final_usage
+    await output.aclose()
+
+    assert accounting.settled == []
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["cancellation"]
+    assert first.closes == 1
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_usage_before_provider_failure_retains_liability():
+    accounting = TrackingAccounting()
+    executor, _, _, _, first, second, candidates = setup(accounting=accounting)
+    first.stream_actions = [
+        [
+            chunk("model-a", finish="stop"),
+            usage_chunk("model-a"),
+            ProviderTimeoutError("gemini"),
+        ]
+    ]
+    second.stream_actions = [[chunk("model-b", finish="stop"), usage_chunk("model-b")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    assert (await anext(output)).choices[0].finish_reason == "stop"
+    with pytest.raises(ProviderTimeoutError):
+        await anext(output)
+
+    assert accounting.settled == []
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["provider_timeout"]
+    assert first.stream_calls == 1 and second.stream_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_close_before_first_iteration_does_not_reserve_or_invoke():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    await output.aclose()
+
+    assert accounting.calls == []
+    assert (first.stream_calls, second.stream_calls) == (0, 0)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_ambiguous_authorization_never_invokes_provider():
+    class AmbiguousAccounting(TrackingAccounting):
+        async def authorize(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            return AttemptAccountingDecision("AMBIGUOUS")
+
+    accounting = AmbiguousAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    with pytest.raises(ExecutionAccountingError):
+        await anext(output)
+
+    assert len(accounting.calls) == 1
+    assert (first.stream_calls, second.stream_calls) == (0, 0)
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_fallback_gets_independent_authorization():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(
+        accounting=accounting,
+        policy=ExecutionPolicy(retry=RetryPolicy(max_attempts=1)),
+    )
+    first.stream_actions = [ProviderTimeoutError("gemini")]
+    second.stream_actions = [[chunk("model-b", finish="stop"), usage_chunk("model-b")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    received = [item async for item in output]
+
+    assert len(accounting.calls) == 2
+    assert first.stream_calls == 1 and second.stream_calls == 1
+    assert len(accounting.uncertain_reasons) == 1
+    assert len(accounting.settled) == 1
+    assert accounting.uncertain_reasons[0][0] is not accounting.settled[0][0]
+    assert [item.outcome for item in output.attempts] == ["provider_timeout", "success"]
+    assert len(received) == 1 and received[0].model == "model-b"
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_cancellation_during_uncertain_persistence_joins_cleanup():
+    uncertain_started = asyncio.Event()
+    release_uncertain = asyncio.Event()
+
+    class PausingUncertainAccounting(TrackingAccounting):
+        async def uncertain(self, authorization, reason):
+            uncertain_started.set()
+            await release_uncertain.wait()
+            return await super().uncertain(authorization, reason)
+
+    accounting = PausingUncertainAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    first.stream_actions = [ProviderTimeoutError("gemini")]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+    consuming = asyncio.create_task(anext(output))
+    await uncertain_started.wait()
+    consuming.cancel()
+    release_uncertain.set()
+    with pytest.raises(asyncio.CancelledError):
+        await consuming
+
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["provider_timeout"]
+    assert first.stream_calls == 1 and second.stream_calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_synthetic_chaos_does_not_authorize_skipped_provider():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    second.stream_actions = [[chunk("model-b", finish="stop"), usage_chunk("model-b")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        chaos=ChaosDirective("gemini"),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    received = [item async for item in output]
+
+    assert first.stream_calls == 0 and second.stream_calls == 1
+    assert len(accounting.calls) == 1 and accounting.calls[0][2].provider == "groq"
+    assert len(accounting.settled) == 1
+    assert len(received) == 1 and received[0].model == "model-b"
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_circuit_denial_does_not_authorize_skipped_provider():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(
+        breaker_policy=CircuitBreakerPolicy(1, 5),
+        accounting=accounting,
+    )
+    permit = (await breaker.acquire("gemini")).permit
+    await breaker.record_failure(permit, classify_failure(ProviderTimeoutError("gemini")))
+    second.stream_actions = [[chunk("model-b", finish="stop"), usage_chunk("model-b")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    received = [item async for item in output]
+
+    assert first.stream_calls == 0 and second.stream_calls == 1
+    assert len(accounting.calls) == 1 and accounting.calls[0][2].provider == "groq"
+    assert len(accounting.settled) == 1
+    assert len(received) == 1 and received[0].model == "model-b"
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_early_close_marks_attempt_uncertain():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    first.stream_actions = [
+        [chunk("model-a"), chunk("model-a", finish="stop"), usage_chunk("model-a")]
+    ]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    assert (await anext(output)).model == "model-a"
+    await output.aclose()
+
+    assert accounting.settled == []
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["cancellation"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_retries_only_after_confirmed_uncertainty_with_new_attempt():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    first.stream_actions = [
+        ProviderTimeoutError("gemini"),
+        [chunk("model-a", finish="stop"), usage_chunk("model-a")],
+    ]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+    received = [item async for item in output]
+
+    assert len(accounting.calls) == 2
+    assert len(accounting.uncertain_reasons) == 1
+    assert len(accounting.settled) == 1
+    assert first.stream_calls == 2
+    assert [item.outcome for item in output.attempts] == ["provider_timeout", "success"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert len(received) == 1 and received[0].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_never_retries_after_yielding_provider_content():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    first.stream_actions = [[chunk("model-a"), ProviderTimeoutError("gemini")]]
+    second.stream_actions = [[chunk("model-b", finish="stop"), usage_chunk("model-b")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    assert (await anext(output)).model == "model-a"
+    with pytest.raises(ProviderTimeoutError):
+        await anext(output)
+
+    assert first.stream_calls == 1 and second.stream_calls == 0
+    assert len(accounting.calls) == 1
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["provider_timeout"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_blocks_fallback_when_uncertain_reply_is_ambiguous():
+    class AmbiguousAccounting(TrackingAccounting):
+        async def uncertain(self, authorization, reason):
+            self.uncertain_reasons.append((authorization, reason))
+            return UncertainDecision("AMBIGUOUS")
+
+    accounting = AmbiguousAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    first.stream_actions = [ProviderTimeoutError("gemini")]
+    second.stream_actions = [[chunk("model-b", finish="stop"), usage_chunk("model-b")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    with pytest.raises(ExecutionAccountingError):
+        await anext(output)
+
+    assert first.stream_calls == 1 and second.stream_calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
 @pytest.mark.asyncio
 async def test_accounting_zero_missing_and_malformed_usage_are_distinct():
     team = AuthenticatedTeam("team_a", "Team A", "key_a")
@@ -2364,6 +2926,123 @@ def priced_plan(candidates, *ordered):
 
 
 @pytest.mark.asyncio
+async def test_accounting_stream_settlement_failure_blocks_fallback_and_cleans_permit():
+    class FailingSettlement(TrackingAccounting):
+        async def settle(self, authorization, usage):
+            self.settled.append((authorization, usage))
+            raise RuntimeError("synthetic-sensitive-settlement-marker")
+
+    accounting = FailingSettlement()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    first.stream_actions = [[chunk("model-a", finish="stop"), usage_chunk("model-a")]]
+    second.stream_actions = [[chunk("model-b", finish="stop"), usage_chunk("model-b")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    with pytest.raises(ExecutionAccountingError):
+        [item async for item in output]
+
+    assert first.stream_calls == 1 and second.stream_calls == 0
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["accounting_failure"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.parametrize("changed", ["commitment", "replay"])
+@pytest.mark.asyncio
+async def test_accounting_stream_rechecks_commitment_and_replay_before_provider_io(changed):
+    accounting = TrackingAccounting()
+    state = {"committed": False, "replay": True}
+    original_authorize = accounting.authorize
+
+    async def changing_authorize(team, chat_request, target, pricing):
+        result = await original_authorize(team, chat_request, target, pricing)
+        state["committed"] = changed == "commitment"
+        state["replay"] = changed != "replay"
+        return result
+
+    accounting.authorize = changing_authorize
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    first.stream_actions = [[chunk("model-a", finish="stop"), usage_chunk("model-a")]]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+        committed=lambda: state["committed"],
+        replay_permitted=lambda: state["replay"],
+    )
+
+    with pytest.raises(ExecutionAccountingError):
+        await anext(output)
+
+    assert first.stream_calls == 0
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["accounting_failure"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_requires_declared_streaming_usage_capability():
+    accounting = TrackingAccounting()
+    executor, _, _, _, first, _, candidates = setup(accounting=accounting)
+    first.caps = replace(CAPS, streaming_usage_reporting=False)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    with pytest.raises(ValueError, match="incompatible model"):
+        await anext(output)
+
+    assert accounting.calls == []
+    assert first.stream_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_stream_deadline_marks_live_attempt_uncertain():
+    accounting = TrackingAccounting()
+    executor, breaker, clock, _, first, _, candidates = setup(
+        accounting=accounting,
+        policy=ExecutionPolicy(RetryPolicy(), 4, 1),
+    )
+    first.stream_actions = [
+        [chunk("model-a"), chunk("model-a", finish="stop"), usage_chunk("model-a")]
+    ]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    output = stream(
+        executor,
+        candidates,
+        ordered=("gemini",),
+        req=request(stream=True),
+        team=team,
+        with_pricing=True,
+    )
+
+    assert (await anext(output)).model == "model-a"
+    clock.now = 1.0
+    with pytest.raises(ExecutionDeadlineError):
+        await anext(output)
+
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["provider_timeout"]
+    assert first.closes == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
 async def test_configured_accounting_authorizes_each_real_attempt():
     accounting = Accounting("AUTHORIZED")
     executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
@@ -2431,7 +3110,7 @@ async def test_accounting_denial_ambiguous_and_missing_team_do_not_invoke_provid
 
 
 @pytest.mark.asyncio
-async def test_missing_pricing_and_streaming_bypass_are_blocked():
+async def test_missing_completion_pricing_fails_but_accounted_streaming_is_supported():
     accounting = Accounting("AUTHORIZED")
     executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
     team = AuthenticatedTeam("team_a", "Team A", "key_a")
@@ -2448,15 +3127,18 @@ async def test_missing_pricing_and_streaming_bypass_are_blocked():
     assert first.calls == 0
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
-    with pytest.raises(ExecutionAccountingError):
-        executor.stream(
-            request(stream=True),
-            priced_plan(candidates, "gemini"),
-            authorize=allow,
-            committed=uncommitted,
-            replay_permitted=True,
-            team=team,
-        )
+    first.stream_actions = [[chunk("model-a", finish="stop"), usage_chunk("model-a")]]
+    output = executor.stream(
+        request(stream=True),
+        priced_plan(candidates, "gemini"),
+        authorize=allow,
+        committed=uncommitted,
+        replay_permitted=True,
+        team=team,
+    )
+    received = [item async for item in output]
+    assert len(received) == 1 and received[0].choices[0].finish_reason == "stop"
+    assert first.stream_calls == 1 and len(accounting.calls) == 1
 
 
 @pytest.mark.asyncio

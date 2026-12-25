@@ -1185,9 +1185,19 @@ async def test_duplicate_conflicting_settlement_and_uncertain_retention() -> Non
     assert state[0].held_units == 2
 
 
-@pytest.mark.parametrize("reserved_units", [10**18, 325 * 10**16, 5 * 10**18])
+@pytest.mark.parametrize(
+    ("reserved_units", "relation"),
+    [
+        (10**18, "above"),
+        (325 * 10**16, "equal"),
+        (5 * 10**18, "below"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_exact_settlement_replaces_hold_with_full_actual_cost(reserved_units: int) -> None:
+async def test_exact_settlement_replaces_hold_with_full_actual_cost(
+    reserved_units: int, relation: str
+) -> None:
+    actual_units = 325 * 10**16
     fake = ScriptedRedis()
     budget = service(fake)
     await budget.initialize("team_a", 10**21, provisioning_authorized=True)
@@ -1202,7 +1212,15 @@ async def test_exact_settlement_replaces_hold_with_full_actual_cost(reserved_uni
     settled = await budget.settle(marked.record, evidence)
     assert settled.status == "SETTLED" and settled.state is not None
     assert settled.state.held_units == 0
-    assert settled.state.settled_units == 325 * 10**16
+    assert settled.state.settled_units == actual_units
+    assert settled.state.available_units == 10**21 - actual_units
+    assert (
+        "above"
+        if actual_units > reserved_units
+        else "equal"
+        if actual_units == reserved_units
+        else "below"
+    ) == relation
     assert settled.record is not None
     payload = json.loads(settled.record.to_storage())
     assert payload["amount"] == str(reserved_units)

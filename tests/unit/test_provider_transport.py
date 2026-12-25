@@ -211,6 +211,27 @@ async def test_usage_only_after_finish_is_allowed_but_later_choice_is_rejected(a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("adapter_type", [GeminiAdapter, GroqAdapter])
+async def test_partial_terminal_usage_is_rejected(adapter_type):
+    partial_usage = chunk(
+        choices=[],
+        usage={"prompt_tokens": 2, "completion_tokens": 1},
+    )
+    stream = TrackedStream([event(chunk()), event(partial_usage), b"data: [DONE]\n\n"])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+    ) as client:
+        with pytest.raises(ProviderProtocolError):
+            _ = [
+                part
+                async for part in adapter(adapter_type, client).stream(
+                    request(), model="configured-model"
+                )
+            ]
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_type", [GeminiAdapter, GroqAdapter])
 async def test_outer_generator_close_immediately_closes_retained_inner_stream(
     adapter_type, monkeypatch
 ):
