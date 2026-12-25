@@ -11,7 +11,11 @@ from .budget import (
     ReservationId,
     ReservationRecord,
     ReservationRequest,
+    SettlementDecision,
+    SettlementEvidence,
     TeamBudgetState,
+    UncertainDecision,
+    UncertainEvidence,
 )
 from .money import AttemptCost
 from .pricing import PricingSnapshot, actual_cost, estimate_request_cost, estimated_cost
@@ -29,7 +33,11 @@ __all__ = [
     "ReservationId",
     "ReservationRecord",
     "ReservationRequest",
+    "SettlementDecision",
+    "SettlementEvidence",
     "TeamBudgetState",
+    "UncertainDecision",
+    "UncertainEvidence",
     "actual_cost",
     "estimate_request_cost",
     "estimated_cost",

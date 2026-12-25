@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Literal, Protocol, runtime_checkable
+from weakref import WeakValueDictionary
 
 from services.gateway.accounting.money import MAX_ATTEMPT_COST_UNITS, AttemptCost
 from services.gateway.accounting.pricing import (
     PricingSnapshot,
     _per_token_units,
+    actual_cost,
     estimate_request_cost,
 )
-from services.gateway.api.schemas import ChatCompletionRequest
+from services.gateway.api.schemas import ChatCompletionRequest, TokenUsage
 from services.gateway.auth.models import AuthenticatedTeam, validate_identifier
 from services.gateway.chat.resolver import ResolvedTarget
 from shared.redis.client import RedisFoundation
@@ -34,6 +38,12 @@ MAX_CAS_ATTEMPTS = 3
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _NATURAL = re.compile(r"(?:0|[1-9][0-9]*)\Z")
 _BASE = frozenset(("team", "generation", "limit", "settled", "held", "version", "count"))
+
+
+def _stable_operation_id(namespace: str, *parts: str) -> ReservationId:
+    digest = hashlib.sha256("\0".join((namespace, *parts)).encode("utf-8")).hexdigest()
+    return ReservationId(digest[:32])
+
 
 _READ = """
 if #KEYS ~= 1 or #ARGV ~= 0 then return {3} end
@@ -145,6 +155,49 @@ redis.call('HSET', KEYS[1], 'version', ARGV[12], 'held', ARGV[13], ARGV[8], ARGV
 return 1
 """.strip()
 
+_RECONCILE = """
+if #KEYS ~= 1 or #ARGV ~= 15 then return 2 end
+local function natural(s, maximum)
+  return s and #s >= 1 and #s <= maximum and string.match(s, '^%d+$')
+    and (#s == 1 or string.sub(s, 1, 1) ~= '0')
+end
+local function increment(s)
+  local digits = {}
+  local carry = 1
+  for i = #s, 1, -1 do
+    local digit = string.byte(s, i) - 48 + carry
+    if digit == 10 then digit = 0 else carry = 0 end
+    digits[i] = string.char(48 + digit)
+  end
+  return (carry == 1 and '1' or '') .. table.concat(digits)
+end
+if #ARGV[1] < 1 or #ARGV[1] > 64
+   or not string.match(ARGV[1], '^[A-Za-z0-9][A-Za-z0-9_-]*$')
+   or #ARGV[2] ~= 32 or not string.match(ARGV[2], '^[0-9a-f]+$')
+   or not natural(ARGV[3], 60) or not natural(ARGV[4], 60)
+   or not natural(ARGV[5], 60) or not natural(ARGV[6], 18)
+   or not natural(ARGV[7], 4) or tonumber(ARGV[7]) > 1024
+   or #ARGV[8] ~= 34 or not string.match(ARGV[8], '^a:[0-9a-f]+$')
+   or #ARGV[9] ~= 34 or not string.match(ARGV[9], '^o:[0-9a-f]+$')
+   or #ARGV[10] < 1 or #ARGV[10] > 4096
+   or #ARGV[11] < 1 or #ARGV[11] > 4096
+   or not natural(ARGV[12], 18) or ARGV[12] ~= increment(ARGV[6])
+   or not natural(ARGV[13], 60)
+   or not natural(ARGV[14], 60)
+   or (ARGV[15] ~= 'SETTLED' and ARGV[15] ~= 'UNCERTAIN') then return 2 end
+if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then return 2 end
+local names = {'team','generation','limit','settled','held','version','count'}
+for i = 1, 7 do
+  if redis.call('HGET', KEYS[1], names[i]) ~= ARGV[i] then return 0 end
+end
+if redis.call('HLEN', KEYS[1]) ~= 7 + 2 * tonumber(ARGV[7])
+   or redis.call('HGET', KEYS[1], ARGV[8]) ~= ARGV[10]
+   or redis.call('HGET', KEYS[1], ARGV[9]) ~= ARGV[8] then return 0 end
+redis.call('HSET', KEYS[1], 'version', ARGV[12], 'held', ARGV[13],
+  'settled', ARGV[14], ARGV[8], ARGV[11])
+return 1
+""".strip()
+
 
 class BudgetContractError(ValueError):
     def __init__(self) -> None:
@@ -250,19 +303,40 @@ class ReservationRequest:
         generation: str,
         version: int,
         *,
-        status: Literal["RESERVED", "IN_FLIGHT", "RELEASED"] = "RESERVED",
+        status: Literal[
+            "RESERVED",
+            "IN_FLIGHT",
+            "RELEASED",
+            "SETTLED",
+            "UNCERTAIN",
+        ] = "RESERVED",
         transition_id: ReservationId | None = None,
+        evidence_id: ReservationId | None = None,
+        actual_cost_units: int | None = None,
+        usage: TokenUsage | None = None,
+        reason: str | None = None,
+        provenance: str | None = None,
+        prior_uncertain_id: ReservationId | None = None,
+        prior_uncertain_reason: str | None = None,
+        prior_uncertain_provenance: str | None = None,
     ) -> str:
         """Canonical bounded record; numeric price units preserve exact tariff values."""
         _identity(generation)
         _number(version, MAX_STATE_VERSION)
         if version == 0:
             raise BudgetContractError from None
-        if type(status) is not str or status not in {"RESERVED", "IN_FLIGHT", "RELEASED"}:
+        if type(status) is not str or status not in {
+            "RESERVED",
+            "IN_FLIGHT",
+            "RELEASED",
+            "SETTLED",
+            "UNCERTAIN",
+        }:
             raise BudgetContractError from None
-        if (status == "RESERVED") != (transition_id is None):
-            raise BudgetContractError from None
-        if transition_id is not None:
+        if status == "RESERVED":
+            if transition_id is not None or evidence_id is not None:
+                raise BudgetContractError from None
+        else:
             if type(transition_id) is not ReservationId:
                 raise BudgetContractError from None
             _identity(transition_id.value)
@@ -283,6 +357,60 @@ class ReservationRequest:
         }
         if transition_id is not None:
             fields["transition"] = transition_id.value
+        if status == "SETTLED":
+            if (
+                type(evidence_id) is not ReservationId
+                or type(actual_cost_units) is not int
+                or type(usage) is not TokenUsage
+                or type(provenance) is not str
+                or not provenance.strip()
+                or len(provenance) > 200
+            ):
+                raise BudgetContractError from None
+            _number(actual_cost_units, MAX_ATTEMPT_COST_UNITS)
+            fields["settlement"] = evidence_id.value
+            fields["actual_cost"] = str(actual_cost_units)
+            fields["prompt_tokens"] = str(usage.prompt_tokens)
+            fields["completion_tokens"] = str(usage.completion_tokens)
+            fields["total_tokens"] = str(usage.total_tokens)
+            fields["reconciliation_provenance"] = provenance
+            if prior_uncertain_id is not None:
+                if (
+                    type(prior_uncertain_id) is not ReservationId
+                    or type(prior_uncertain_reason) is not str
+                    or prior_uncertain_reason not in UncertainReason.__args__
+                    or type(prior_uncertain_provenance) is not str
+                    or not prior_uncertain_provenance.strip()
+                    or len(prior_uncertain_provenance) > 200
+                ):
+                    raise BudgetContractError from None
+                fields["prior_uncertain"] = prior_uncertain_id.value
+                fields["prior_reason"] = prior_uncertain_reason
+                fields["prior_provenance"] = prior_uncertain_provenance
+            elif prior_uncertain_reason is not None or prior_uncertain_provenance is not None:
+                raise BudgetContractError from None
+        elif status == "UNCERTAIN":
+            if (
+                type(evidence_id) is not ReservationId
+                or type(reason) is not str
+                or reason
+                not in {
+                    "provider_timeout",
+                    "network_disconnection",
+                    "cancellation",
+                    "missing_usage",
+                    "malformed_usage",
+                    "provider_error",
+                    "accounting_failure",
+                }
+                or type(provenance) is not str
+                or not provenance.strip()
+                or len(provenance) > 200
+            ):
+                raise BudgetContractError from None
+            fields["uncertain"] = evidence_id.value
+            fields["reason"] = reason
+            fields["reconciliation_provenance"] = provenance
         result = json.dumps(
             fields,
             ensure_ascii=True,
@@ -299,19 +427,28 @@ class ReservationRecord:
     request: ReservationRequest
     generation: str = field(repr=False)
     state_version: int
-    status: Literal["RESERVED", "IN_FLIGHT", "RELEASED"] = "RESERVED"
+    status: Literal["RESERVED", "IN_FLIGHT", "RELEASED", "SETTLED", "UNCERTAIN"] = "RESERVED"
     transition_id: ReservationId | None = field(default=None, repr=False)
+    evidence_id: ReservationId | None = field(default=None, repr=False)
+    actual_cost_units: int | None = field(default=None, repr=False)
+    usage: TokenUsage | None = field(default=None, repr=False)
+    reason: str | None = field(default=None, repr=False)
+    reconciliation_provenance: str | None = field(default=None, repr=False)
+    prior_uncertain_id: ReservationId | None = field(default=None, repr=False)
+    prior_uncertain_reason: str | None = field(default=None, repr=False)
+    prior_uncertain_provenance: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (
             type(self.request) is not ReservationRequest
             or type(self.status) is not str
-            or self.status not in {"RESERVED", "IN_FLIGHT", "RELEASED"}
+            or self.status not in {"RESERVED", "IN_FLIGHT", "RELEASED", "SETTLED", "UNCERTAIN"}
         ):
             raise BudgetContractError from None
-        if (self.status == "RESERVED") != (self.transition_id is None):
-            raise BudgetContractError from None
-        if self.transition_id is not None and type(self.transition_id) is not ReservationId:
+        if self.status == "RESERVED":
+            if self.transition_id is not None or self.evidence_id is not None:
+                raise BudgetContractError from None
+        elif type(self.transition_id) is not ReservationId:
             raise BudgetContractError from None
         _identity(self.generation)
         _number(self.state_version, MAX_STATE_VERSION)
@@ -324,6 +461,14 @@ class ReservationRecord:
             self.state_version,
             status=self.status,
             transition_id=self.transition_id,
+            evidence_id=self.evidence_id,
+            actual_cost_units=self.actual_cost_units,
+            usage=self.usage,
+            reason=self.reason,
+            provenance=self.reconciliation_provenance,
+            prior_uncertain_id=self.prior_uncertain_id,
+            prior_uncertain_reason=self.prior_uncertain_reason,
+            prior_uncertain_provenance=self.prior_uncertain_provenance,
         )
 
 
@@ -460,10 +605,15 @@ AttemptAccountingStatus = Literal[
     "UNAVAILABLE",
 ]
 
+_ISSUED_AUTHORIZATIONS: WeakValueDictionary[int, AttemptAccountingAuthorization] = (
+    WeakValueDictionary()
+)
+_ISSUANCE_LOCK = Lock()
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class AttemptAccountingAuthorization:
-    """A one-use proof that a newly confirmed IN_FLIGHT transition owns this attempt."""
+    """An identity-bound one-use receipt issued after a confirmed NEW transition."""
 
     record: ReservationRecord = field(repr=False)
     transition_id: ReservationId = field(repr=False)
@@ -474,8 +624,26 @@ class AttemptAccountingAuthorization:
             type(self.record) is not ReservationRecord
             or self.record.status != "IN_FLIGHT"
             or type(self.transition_id) is not ReservationId
+            or self.record.transition_id != self.transition_id
         ):
             raise BudgetContractError from None
+
+    @classmethod
+    def _issue_from_new_transition(
+        cls, decision: TransitionDecision, transition_id: ReservationId
+    ) -> AttemptAccountingAuthorization:
+        """Only trusted accounting code may issue a receipt from authoritative NEW evidence."""
+        if (
+            type(decision) is not TransitionDecision
+            or not decision.newly_authorized
+            or decision.record is None
+            or decision.record.transition_id != transition_id
+        ):
+            raise BudgetContractError from None
+        issued = cls(decision.record, transition_id)
+        with _ISSUANCE_LOCK:
+            _ISSUED_AUTHORIZATIONS[id(issued)] = issued
+        return issued
 
     def is_owned_by(
         self,
@@ -484,8 +652,11 @@ class AttemptAccountingAuthorization:
         target: ResolvedTarget,
         pricing: PricingSnapshot,
     ) -> bool:
-        if self._used:
-            return False
+        with _ISSUANCE_LOCK:
+            if self._used or _ISSUED_AUTHORIZATIONS.get(id(self)) is not self:
+                return False
+            _ISSUED_AUTHORIZATIONS.pop(id(self), None)
+            object.__setattr__(self, "_used", True)
         if (
             type(team) is not AuthenticatedTeam
             or type(request) is not ChatCompletionRequest
@@ -510,8 +681,6 @@ class AttemptAccountingAuthorization:
             and snapshot.pricing.target.provider == target.provider
             and snapshot.pricing.target.model == target.model
         )
-        if owned:
-            object.__setattr__(self, "_used", True)
         return owned
 
 
@@ -549,6 +718,162 @@ class NonInvocationProof:
             raise BudgetContractError from None
 
 
+@dataclass(frozen=True, slots=True)
+class SettlementEvidence:
+    team_id: str
+    generation: str = field(repr=False)
+    attempt_id: ReservationId
+    operation_id: ReservationId
+    provider: str
+    model: str
+    pricing: PricingSnapshot = field(repr=False)
+    usage: TokenUsage
+    settlement_id: ReservationId
+    provenance: str = field(repr=False)
+    _usage_values: tuple[int, int, int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        try:
+            validate_identifier(self.team_id)
+        except ValueError:
+            raise BudgetContractError from None
+        _identity(self.generation)
+        if (
+            type(self.attempt_id) is not ReservationId
+            or type(self.operation_id) is not ReservationId
+            or type(self.provider) is not str
+            or type(self.model) is not str
+            or type(self.pricing) is not PricingSnapshot
+            or type(self.usage) is not TokenUsage
+            or type(self.settlement_id) is not ReservationId
+            or type(self.provenance) is not str
+            or not self.provenance.strip()
+            or len(self.provenance) > 200
+            or self.attempt_id == self.operation_id
+            or self.settlement_id in {self.attempt_id, self.operation_id}
+            or self.pricing.target.provider != self.provider
+            or self.pricing.target.model != self.model
+        ):
+            raise BudgetContractError from None
+        try:
+            actual_cost(self.usage, self.pricing)
+        except (ValueError, TypeError):
+            raise BudgetContractError from None
+        object.__setattr__(
+            self,
+            "_usage_values",
+            (self.usage.prompt_tokens, self.usage.completion_tokens, self.usage.total_tokens),
+        )
+
+    def validated_usage(self) -> TokenUsage:
+        prompt, completion, total = self._usage_values
+        return TokenUsage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)
+
+    def actual_cost(self) -> AttemptCost:
+        try:
+            return actual_cost(self.validated_usage(), self.pricing)
+        except (ValueError, TypeError):
+            raise BudgetContractError from None
+
+
+UncertainReason = Literal[
+    "provider_timeout",
+    "network_disconnection",
+    "cancellation",
+    "missing_usage",
+    "malformed_usage",
+    "provider_error",
+    "accounting_failure",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class UncertainEvidence:
+    team_id: str
+    generation: str = field(repr=False)
+    attempt_id: ReservationId
+    operation_id: ReservationId
+    uncertain_id: ReservationId
+    reason: UncertainReason
+    provenance: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        try:
+            validate_identifier(self.team_id)
+        except ValueError:
+            raise BudgetContractError from None
+        _identity(self.generation)
+        if (
+            type(self.attempt_id) is not ReservationId
+            or type(self.operation_id) is not ReservationId
+            or type(self.uncertain_id) is not ReservationId
+            or type(self.reason) is not str
+            or self.reason
+            not in {
+                "provider_timeout",
+                "network_disconnection",
+                "cancellation",
+                "missing_usage",
+                "malformed_usage",
+                "provider_error",
+                "accounting_failure",
+            }
+            or type(self.provenance) is not str
+            or not self.provenance.strip()
+            or len(self.provenance) > 200
+            or self.attempt_id == self.operation_id
+            or self.uncertain_id in {self.attempt_id, self.operation_id}
+        ):
+            raise BudgetContractError from None
+
+
+SettlementStatus = Literal[
+    "SETTLED",
+    "UNCERTAIN",
+    "EXISTING",
+    "CONFLICT",
+    "MISSING",
+    "CORRUPTED",
+    "CONTENTION",
+    "VERSION_EXHAUSTED",
+    "BOUNDS",
+    "UNAVAILABLE",
+    "AMBIGUOUS",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class SettlementDecision:
+    status: SettlementStatus
+    state: TeamBudgetState | None = None
+    record: ReservationRecord | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.status) is not str or self.status not in SettlementStatus.__args__:
+            raise BudgetContractError from None
+        if (self.status in {"SETTLED", "EXISTING"}) != (type(self.record) is ReservationRecord):
+            raise BudgetContractError from None
+        if self.status == "SETTLED" and (self.record is None or self.record.status != "SETTLED"):
+            raise BudgetContractError from None
+
+
+@dataclass(frozen=True, slots=True)
+class UncertainDecision:
+    status: SettlementStatus
+    state: TeamBudgetState | None = None
+    record: ReservationRecord | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.status) is not str or self.status not in SettlementStatus.__args__:
+            raise BudgetContractError from None
+        if (self.status in {"UNCERTAIN", "EXISTING"}) != (type(self.record) is ReservationRecord):
+            raise BudgetContractError from None
+        if self.status == "UNCERTAIN" and (
+            self.record is None or self.record.status != "UNCERTAIN"
+        ):
+            raise BudgetContractError from None
+
+
 @runtime_checkable
 class ProviderAttemptAccounting(Protocol):
     async def authorize(
@@ -558,6 +883,18 @@ class ProviderAttemptAccounting(Protocol):
         target: ResolvedTarget,
         pricing: PricingSnapshot,
     ) -> AttemptAccountingDecision: ...
+
+    async def settle(
+        self,
+        authorization: AttemptAccountingAuthorization,
+        usage: TokenUsage | None,
+    ) -> SettlementDecision: ...
+
+    async def uncertain(
+        self,
+        authorization: AttemptAccountingAuthorization,
+        reason: UncertainReason,
+    ) -> UncertainDecision: ...
 
 
 class BudgetAttemptAccounting:
@@ -610,16 +947,20 @@ class BudgetAttemptAccounting:
         transition_id = ReservationId.new()
         transitioned = await self._service.mark_in_flight(reserved.record, transition_id)
         if transitioned.status == "NEW" and transitioned.record is not None:
-            authorization = AttemptAccountingAuthorization(
-                transitioned.record,
-                transition_id,
+            authorization = AttemptAccountingAuthorization._issue_from_new_transition(
+                transitioned, transition_id
             )
             return AttemptAccountingDecision("AUTHORIZED", authorization)
         if transitioned.status == "AMBIGUOUS":
             return AttemptAccountingDecision("AMBIGUOUS")
         if transitioned.status == "UNAVAILABLE":
             return AttemptAccountingDecision("UNAVAILABLE")
-        if transitioned.status == "CONTENTION":
+        if transitioned.status in {
+            "CONFLICT",
+            "CORRUPTED",
+            "CONTENTION",
+            "VERSION_EXHAUSTED",
+        }:
             proof = NonInvocationProof(
                 reserved.record.request.attempt_id,
                 reserved.record.request.operation_id,
@@ -633,6 +974,69 @@ class BudgetAttemptAccounting:
             if released.status in {"NEW", "EXISTING"}:
                 return AttemptAccountingDecision("DENIED")
         return AttemptAccountingDecision("DENIED")
+
+    async def settle(
+        self,
+        authorization: AttemptAccountingAuthorization,
+        usage: TokenUsage | None,
+    ) -> SettlementDecision:
+        if type(authorization) is not AttemptAccountingAuthorization:
+            raise BudgetContractError from None
+        if not authorization._used:
+            return SettlementDecision("CORRUPTED")
+        if type(usage) is not TokenUsage:
+            return SettlementDecision("CORRUPTED")
+        record = authorization.record
+        evidence = SettlementEvidence(
+            record.request.team_id,
+            record.generation,
+            record.request.attempt_id,
+            record.request.operation_id,
+            record.request.pricing.target.provider,
+            record.request.pricing.target.model,
+            record.request.pricing,
+            usage,
+            _stable_operation_id(
+                "settlement",
+                record.request.team_id,
+                record.generation,
+                record.request.attempt_id.value,
+                record.request.operation_id.value,
+                record.request.pricing.target.provider,
+                record.request.pricing.target.model,
+            ),
+            "provider_adapter",
+        )
+        return await self._service.settle(record, evidence)
+
+    async def uncertain(
+        self,
+        authorization: AttemptAccountingAuthorization,
+        reason: UncertainReason,
+    ) -> UncertainDecision:
+        if type(authorization) is not AttemptAccountingAuthorization:
+            raise BudgetContractError from None
+        if not authorization._used:
+            return UncertainDecision("CORRUPTED")
+        record = authorization.record
+        evidence = UncertainEvidence(
+            record.request.team_id,
+            record.generation,
+            record.request.attempt_id,
+            record.request.operation_id,
+            _stable_operation_id(
+                "uncertain",
+                record.request.team_id,
+                record.generation,
+                record.request.attempt_id.value,
+                record.request.operation_id.value,
+                reason,
+                "provider_adapter",
+            ),
+            reason,
+            "provider_adapter",
+        )
+        return await self._service.uncertain(record, evidence)
 
 
 def _reply(raw: object) -> object:
@@ -687,7 +1091,8 @@ def _state(raw: object, team_id: str) -> tuple[TeamBudgetState, dict[str, str]]:
     if len(attempts) != state.reservation_count or len(operations) != state.reservation_count:
         raise BudgetContractError from None
     reserved_total = 0
-    record_fields = {
+    settled_total = 0
+    reserved_fields = {
         "team",
         "attempt",
         "operation",
@@ -710,9 +1115,7 @@ def _state(raw: object, team_id: str) -> tuple[TeamBudgetState, dict[str, str]]:
         if (
             type(parsed) is not dict
             or type(parsed.get("status")) is not str
-            or parsed["status"] not in {"RESERVED", "IN_FLIGHT", "RELEASED"}
-            or set(parsed)
-            != (record_fields if parsed["status"] == "RESERVED" else record_fields | {"transition"})
+            or parsed["status"] not in {"RESERVED", "IN_FLIGHT", "RELEASED", "SETTLED", "UNCERTAIN"}
             or parsed["team"] != team_id
             or parsed["generation"] != state.generation
             or parsed["attempt"] != attempt
@@ -721,12 +1124,107 @@ def _state(raw: object, team_id: str) -> tuple[TeamBudgetState, dict[str, str]]:
         ):
             raise BudgetContractError from None
         _identity(parsed["operation"])
-        if parsed["status"] != "RESERVED":
+        status = parsed["status"]
+        if status in {"IN_FLIGHT", "RELEASED"}:
             _identity(parsed["transition"])
+            if parsed["transition"] in {attempt, parsed["operation"]}:
+                raise BudgetContractError from None
+            if set(parsed) != reserved_fields | {"transition"}:
+                raise BudgetContractError from None
+        elif status == "SETTLED":
+            expected_fields = reserved_fields | {
+                "transition",
+                "settlement",
+                "actual_cost",
+                "prompt_tokens",
+                "completion_tokens",
+                "total_tokens",
+                "reconciliation_provenance",
+            }
+            if "prior_uncertain" in parsed:
+                expected_fields |= {"prior_uncertain", "prior_reason", "prior_provenance"}
+            if set(parsed) != expected_fields:
+                raise BudgetContractError from None
+            _identity(parsed["transition"])
+            _identity(parsed["settlement"])
+            if parsed["transition"] in {attempt, parsed["operation"]} or parsed["settlement"] in {
+                attempt,
+                parsed["operation"],
+            }:
+                raise BudgetContractError from None
+            if "prior_uncertain" in parsed:
+                _identity(parsed["prior_uncertain"])
+                if parsed["prior_uncertain"] in {
+                    attempt,
+                    parsed["operation"],
+                    parsed["settlement"],
+                }:
+                    raise BudgetContractError from None
+                if parsed["prior_reason"] not in UncertainReason.__args__:
+                    raise BudgetContractError from None
+                if (
+                    type(parsed["prior_provenance"]) is not str
+                    or not parsed["prior_provenance"].strip()
+                    or len(parsed["prior_provenance"]) > 200
+                ):
+                    raise BudgetContractError from None
+            actual_cost_units = _parse_number(parsed["actual_cost"], MAX_ATTEMPT_COST_UNITS)
+            settled_total += actual_cost_units
+            for token_field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                maximum = 2 * 10**10 if token_field == "total_tokens" else 10**10
+                _parse_number(parsed[token_field], maximum)
+            if int(parsed["total_tokens"]) != (
+                int(parsed["prompt_tokens"]) + int(parsed["completion_tokens"])
+            ):
+                raise BudgetContractError from None
+            if (
+                type(parsed["reconciliation_provenance"]) is not str
+                or not parsed["reconciliation_provenance"].strip()
+                or len(parsed["reconciliation_provenance"]) > 200
+            ):
+                raise BudgetContractError from None
+            input_units = _parse_number(parsed["input_price"], 10**27)
+            output_units = _parse_number(parsed["output_price"], 10**27)
+            try:
+                recalculated_units = (
+                    int(parsed["prompt_tokens"]) * input_units
+                    + int(parsed["completion_tokens"]) * output_units
+                )
+            except (ValueError, TypeError):
+                raise BudgetContractError from None
+            if recalculated_units != actual_cost_units:
+                raise BudgetContractError from None
+        elif status == "UNCERTAIN":
+            expected_fields = reserved_fields | {
+                "transition",
+                "uncertain",
+                "reason",
+                "reconciliation_provenance",
+            }
+            if set(parsed) != expected_fields:
+                raise BudgetContractError from None
+            _identity(parsed["transition"])
+            _identity(parsed["uncertain"])
+            if parsed["transition"] in {attempt, parsed["operation"]} or parsed["uncertain"] in {
+                attempt,
+                parsed["operation"],
+            }:
+                raise BudgetContractError from None
+            if parsed["reason"] not in UncertainReason.__args__:
+                raise BudgetContractError from None
+            if (
+                type(parsed["reconciliation_provenance"]) is not str
+                or not parsed["reconciliation_provenance"].strip()
+                or len(parsed["reconciliation_provenance"]) > 200
+            ):
+                raise BudgetContractError from None
+        else:
+            if set(parsed) != reserved_fields:
+                raise BudgetContractError from None
         if operations.get(parsed["operation"]) != "a:" + attempt:
             raise BudgetContractError from None
         amount = _parse_number(parsed["amount"], MAX_ATTEMPT_COST_UNITS)
-        if parsed["status"] != "RELEASED":
+        if parsed["status"] in {"RESERVED", "IN_FLIGHT", "UNCERTAIN"}:
             reserved_total += amount
         _parse_number(parsed["input_price"], 10**27)
         _parse_number(parsed["output_price"], 10**27)
@@ -744,6 +1242,8 @@ def _state(raw: object, team_id: str) -> tuple[TeamBudgetState, dict[str, str]]:
         ):
             raise BudgetContractError from None
     if reserved_total != state.held_units:
+        raise BudgetContractError from None
+    if settled_total != state.settled_units:
         raise BudgetContractError from None
     return state, data
 
@@ -893,6 +1393,313 @@ class BudgetReservationService:
         self, record: ReservationRecord, transition_id: ReservationId
     ) -> TransitionDecision:
         return await self._transition(record, transition_id, "IN_FLIGHT")
+
+    async def settle(
+        self,
+        record: ReservationRecord,
+        evidence: SettlementEvidence,
+    ) -> SettlementDecision:
+        if (
+            type(record) is not ReservationRecord
+            or record.status not in {"IN_FLIGHT", "UNCERTAIN"}
+            or type(evidence) is not SettlementEvidence
+        ):
+            raise BudgetContractError from None
+        source = ReservationRecord(
+            _snapshot_request(record.request),
+            record.generation,
+            record.state_version,
+            record.status,
+            record.transition_id,
+            record.evidence_id,
+            reason=record.reason,
+            reconciliation_provenance=record.reconciliation_provenance,
+        )
+        if (
+            evidence.team_id != source.request.team_id
+            or evidence.generation != source.generation
+            or evidence.attempt_id != source.request.attempt_id
+            or evidence.operation_id != source.request.operation_id
+            or evidence.provider != source.request.pricing.target.provider
+            or evidence.model != source.request.pricing.target.model
+            or evidence.pricing != source.request.pricing
+        ):
+            raise BudgetContractError from None
+        try:
+            actual = evidence.actual_cost()
+        except BudgetContractError:
+            return SettlementDecision("CORRUPTED")
+        usage = evidence.validated_usage()
+        key = self._keys.team_accounting(source.request.team_id)
+        attempt_field = "a:" + source.request.attempt_id.value
+        operation_field = "o:" + source.request.operation_id.value
+        for _ in range(MAX_CAS_ATTEMPTS):
+            try:
+                found = await self._read(source.request.team_id)
+            except BudgetContractError:
+                return SettlementDecision("CORRUPTED")
+            except (RedisConnectivityError, RedisOperationTimeout, RedisInvalidResponse):
+                return SettlementDecision("UNAVAILABLE")
+            if found is None:
+                return SettlementDecision("MISSING")
+            state, data = found
+            if state.generation != source.generation:
+                return SettlementDecision("CONFLICT", state)
+            current = data.get(attempt_field)
+            if current is None or data.get(operation_field) != attempt_field:
+                return SettlementDecision("CORRUPTED", state)
+            parsed = json.loads(current)
+            if parsed.get("status") != source.status:
+                if parsed.get("status") == "SETTLED":
+                    version = _parse_number(parsed["version"], MAX_STATE_VERSION)
+                    matching = source.request.payload(
+                        state.generation,
+                        version,
+                        status="SETTLED",
+                        transition_id=source.transition_id,
+                        evidence_id=evidence.settlement_id,
+                        actual_cost_units=actual.units,
+                        usage=usage,
+                        provenance=evidence.provenance,
+                        prior_uncertain_id=source.evidence_id
+                        if source.status == "UNCERTAIN"
+                        else None,
+                        prior_uncertain_reason=source.reason
+                        if source.status == "UNCERTAIN"
+                        else None,
+                        prior_uncertain_provenance=(
+                            source.reconciliation_provenance
+                            if source.status == "UNCERTAIN"
+                            else None
+                        ),
+                    )
+                    if current == matching:
+                        return SettlementDecision(
+                            "EXISTING",
+                            state,
+                            ReservationRecord(
+                                source.request,
+                                state.generation,
+                                version,
+                                "SETTLED",
+                                source.transition_id,
+                                evidence_id=evidence.settlement_id,
+                                actual_cost_units=actual.units,
+                                usage=usage,
+                                reconciliation_provenance=evidence.provenance,
+                                prior_uncertain_id=source.evidence_id
+                                if source.status == "UNCERTAIN"
+                                else None,
+                                prior_uncertain_reason=source.reason
+                                if source.status == "UNCERTAIN"
+                                else None,
+                                prior_uncertain_provenance=(
+                                    source.reconciliation_provenance
+                                    if source.status == "UNCERTAIN"
+                                    else None
+                                ),
+                            ),
+                        )
+                return SettlementDecision("CONFLICT", state)
+            if current != source.to_storage():
+                return SettlementDecision("CONFLICT", state)
+            if state.version == MAX_STATE_VERSION:
+                return SettlementDecision("VERSION_EXHAUSTED", state)
+            held = state.held_units - source.request.amount.units
+            if held < 0:
+                return SettlementDecision("CORRUPTED", state)
+            settled = state.settled_units + actual.units
+            if settled > MAX_CUMULATIVE_UNITS:
+                return SettlementDecision("BOUNDS", state)
+            next_record = ReservationRecord(
+                source.request,
+                state.generation,
+                state.version + 1,
+                "SETTLED",
+                source.transition_id,
+                evidence_id=evidence.settlement_id,
+                actual_cost_units=actual.units,
+                usage=usage,
+                reconciliation_provenance=evidence.provenance,
+                prior_uncertain_id=source.evidence_id if source.status == "UNCERTAIN" else None,
+                prior_uncertain_reason=source.reason if source.status == "UNCERTAIN" else None,
+                prior_uncertain_provenance=(
+                    source.reconciliation_provenance if source.status == "UNCERTAIN" else None
+                ),
+            )
+            new_payload = next_record.to_storage()
+            args = (
+                source.request.team_id,
+                state.generation,
+                str(state.limit_units),
+                str(state.settled_units),
+                str(state.held_units),
+                str(state.version),
+                str(state.reservation_count),
+                attempt_field,
+                operation_field,
+                current,
+                new_payload,
+                str(state.version + 1),
+                str(held),
+                str(settled),
+                "SETTLED",
+            )
+            try:
+                result = await self._foundation.execute_script(
+                    TrustedScript("budget_reconcile_v1", _RECONCILE, _reply),
+                    (key,),
+                    args,
+                )
+            except (RedisConnectivityError, RedisOperationTimeout, RedisInvalidResponse):
+                return SettlementDecision("AMBIGUOUS")
+            if result == 2:
+                return SettlementDecision("CORRUPTED")
+            if result == 0:
+                continue
+            try:
+                confirmed = await self._read(source.request.team_id)
+            except (
+                BudgetContractError,
+                RedisConnectivityError,
+                RedisOperationTimeout,
+                RedisInvalidResponse,
+            ):
+                return SettlementDecision("AMBIGUOUS")
+            if confirmed is None or confirmed[1].get(attempt_field) != new_payload:
+                return SettlementDecision("AMBIGUOUS")
+            return SettlementDecision("SETTLED", confirmed[0], next_record)
+        return SettlementDecision("CONTENTION")
+
+    async def uncertain(
+        self,
+        record: ReservationRecord,
+        evidence: UncertainEvidence,
+    ) -> UncertainDecision:
+        if (
+            type(record) is not ReservationRecord
+            or record.status != "IN_FLIGHT"
+            or type(evidence) is not UncertainEvidence
+        ):
+            raise BudgetContractError from None
+        source = ReservationRecord(
+            _snapshot_request(record.request),
+            record.generation,
+            record.state_version,
+            "IN_FLIGHT",
+            record.transition_id,
+        )
+        if (
+            evidence.team_id != source.request.team_id
+            or evidence.generation != source.generation
+            or evidence.attempt_id != source.request.attempt_id
+            or evidence.operation_id != source.request.operation_id
+        ):
+            raise BudgetContractError from None
+        key = self._keys.team_accounting(source.request.team_id)
+        attempt_field = "a:" + source.request.attempt_id.value
+        operation_field = "o:" + source.request.operation_id.value
+        for _ in range(MAX_CAS_ATTEMPTS):
+            try:
+                found = await self._read(source.request.team_id)
+            except BudgetContractError:
+                return UncertainDecision("CORRUPTED")
+            except (RedisConnectivityError, RedisOperationTimeout, RedisInvalidResponse):
+                return UncertainDecision("UNAVAILABLE")
+            if found is None:
+                return UncertainDecision("MISSING")
+            state, data = found
+            if state.generation != source.generation:
+                return UncertainDecision("CONFLICT", state)
+            current = data.get(attempt_field)
+            if current is None or data.get(operation_field) != attempt_field:
+                return UncertainDecision("CORRUPTED", state)
+            parsed = json.loads(current)
+            if parsed.get("status") != "IN_FLIGHT":
+                if parsed.get("status") == "UNCERTAIN":
+                    version = _parse_number(parsed["version"], MAX_STATE_VERSION)
+                    matching = source.request.payload(
+                        state.generation,
+                        version,
+                        status="UNCERTAIN",
+                        transition_id=source.transition_id,
+                        evidence_id=evidence.uncertain_id,
+                        reason=evidence.reason,
+                        provenance=evidence.provenance,
+                    )
+                    if current == matching:
+                        return UncertainDecision(
+                            "EXISTING",
+                            state,
+                            ReservationRecord(
+                                source.request,
+                                state.generation,
+                                version,
+                                "UNCERTAIN",
+                                source.transition_id,
+                                evidence_id=evidence.uncertain_id,
+                                reason=evidence.reason,
+                                reconciliation_provenance=evidence.provenance,
+                            ),
+                        )
+                return UncertainDecision("CONFLICT", state)
+            if current != source.to_storage():
+                return UncertainDecision("CONFLICT", state)
+            if state.version == MAX_STATE_VERSION:
+                return UncertainDecision("VERSION_EXHAUSTED", state)
+            next_record = ReservationRecord(
+                source.request,
+                state.generation,
+                state.version + 1,
+                "UNCERTAIN",
+                source.transition_id,
+                evidence_id=evidence.uncertain_id,
+                reason=evidence.reason,
+                reconciliation_provenance=evidence.provenance,
+            )
+            new_payload = next_record.to_storage()
+            args = (
+                source.request.team_id,
+                state.generation,
+                str(state.limit_units),
+                str(state.settled_units),
+                str(state.held_units),
+                str(state.version),
+                str(state.reservation_count),
+                attempt_field,
+                operation_field,
+                current,
+                new_payload,
+                str(state.version + 1),
+                str(state.held_units),
+                str(state.settled_units),
+                "UNCERTAIN",
+            )
+            try:
+                result = await self._foundation.execute_script(
+                    TrustedScript("budget_reconcile_v1", _RECONCILE, _reply),
+                    (key,),
+                    args,
+                )
+            except (RedisConnectivityError, RedisOperationTimeout, RedisInvalidResponse):
+                return UncertainDecision("AMBIGUOUS")
+            if result == 2:
+                return UncertainDecision("CORRUPTED")
+            if result == 0:
+                continue
+            try:
+                confirmed = await self._read(source.request.team_id)
+            except (
+                BudgetContractError,
+                RedisConnectivityError,
+                RedisOperationTimeout,
+                RedisInvalidResponse,
+            ):
+                return UncertainDecision("AMBIGUOUS")
+            if confirmed is None or confirmed[1].get(attempt_field) != new_payload:
+                return UncertainDecision("AMBIGUOUS")
+            return UncertainDecision("UNCERTAIN", confirmed[0], next_record)
+        return UncertainDecision("CONTENTION")
 
     async def release_uninvoked(
         self,

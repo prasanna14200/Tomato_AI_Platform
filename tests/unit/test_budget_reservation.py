@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from decimal import ROUND_DOWN, Decimal, Inexact, Rounded, localcontext
 
 import pytest
@@ -12,6 +13,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from services.gateway.accounting.budget import (
     _INIT,
     _READ,
+    _RECONCILE,
     _RESERVE,
     _TRANSITION,
     MAX_CAS_ATTEMPTS,
@@ -26,11 +28,14 @@ from services.gateway.accounting.budget import (
     ReservationId,
     ReservationRecord,
     ReservationRequest,
+    SettlementEvidence,
     TeamBudgetState,
+    UncertainEvidence,
 )
 from services.gateway.accounting.money import MAX_ATTEMPT_COST_UNITS, AttemptCost
 from services.gateway.accounting.pricing import PricingSnapshot
-from services.gateway.api.schemas import ChatCompletionRequest
+from services.gateway.api.schemas import ChatCompletionRequest, TokenUsage
+from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
 from shared.config import Settings
 from shared.redis.client import RedisFoundation, RedisOptions
@@ -44,11 +49,13 @@ class ScriptedRedis:
         self.calls: list[str] = []
         self.reserve_conflicts = 0
         self.reserve_failure: BaseException | None = None
+        self.reconcile_lost_reply = False
         self._shas = {
             TrustedScript("read", _READ, lambda x: x).sha1: "read",
             TrustedScript("init", _INIT, lambda x: x).sha1: "init",
             TrustedScript("reserve", _RESERVE, lambda x: x).sha1: "reserve",
             TrustedScript("transition", _TRANSITION, lambda x: x).sha1: "transition",
+            TrustedScript("reconcile", _RECONCILE, lambda x: x).sha1: "reconcile",
         }
 
     async def evalsha(self, sha: str, numkeys: int, *values: object) -> object:
@@ -97,6 +104,32 @@ class ScriptedRedis:
             state[b"held"] = str(args[12]).encode()
             state[attempt] = new_payload.encode()
             state[operation] = attempt
+            return 1
+        if kind == "reconcile":
+            args = values[1:]
+            state = self.data.get(key)
+            if state is None:
+                return 2
+            names = ("team", "generation", "limit", "settled", "held", "version", "count")
+            if any(
+                state.get(name.encode()) != str(value).encode()
+                for name, value in zip(names, args[:7], strict=True)
+            ):
+                return 0
+            attempt = str(args[7]).encode()
+            operation = str(args[8]).encode()
+            expected = str(args[9])
+            new_payload = str(args[10])
+            if state.get(attempt) != expected.encode() or state.get(operation) != attempt:
+                return 0
+            state[b"version"] = str(args[11]).encode()
+            state[b"held"] = str(args[12]).encode()
+            state[b"settled"] = str(args[13]).encode()
+            state[attempt] = new_payload.encode()
+            state[operation] = attempt
+            if self.reconcile_lost_reply:
+                self.reconcile_lost_reply = False
+                raise RedisTimeoutError
             return 1
         if self.reserve_failure is not None:
             raise self.reserve_failure
@@ -265,8 +298,16 @@ async def test_exact_budget_boundary_zero_cost_and_negative_balance() -> None:
     assert (await budget.reserve(request(amount=1))).status == "INSUFFICIENT"
     zero = await budget.reserve(request(amount=0))
     assert zero.status == "ADMITTED" and zero.state.held_units == 3
-    key = next(iter(fake.data))
-    fake.data[key][b"settled"] = b"4"
+    assert first.record is not None
+    marked = await budget.mark_in_flight(first.record, ReservationId.new())
+    assert marked.record is not None
+    settled = await budget.settle(
+        marked.record,
+        settlement_evidence(
+            marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+        ),
+    )
+    assert settled.state is not None and settled.state.available_units < 0
     assert (await budget.reserve(request(amount=0))).status == "INSUFFICIENT"
 
 
@@ -286,7 +327,7 @@ async def test_cumulative_limit_exceeds_per_attempt_without_lua_money_math() -> 
 async def test_duplicate_and_conflicting_identity_payloads() -> None:
     fake = ScriptedRedis()
     budget = service(fake)
-    await budget.initialize("team_a", 100, provisioning_authorized=True)
+    await budget.initialize("team_a", 10**30, provisioning_authorized=True)
     item = request(amount=7)
     first = await budget.reserve(item)
     assert first.status == "ADMITTED"
@@ -389,7 +430,7 @@ async def test_corrupt_generation_and_record_sum_fail_closed() -> None:
 async def test_missing_or_conflicting_record_mappings_fail_closed() -> None:
     fake = ScriptedRedis()
     budget = service(fake)
-    await budget.initialize("team_a", 10, provisioning_authorized=True)
+    await budget.initialize("team_a", 10**30, provisioning_authorized=True)
     item = request(amount=2)
     assert (await budget.reserve(item)).status == "ADMITTED"
     key = next(iter(fake.data))
@@ -667,10 +708,17 @@ async def test_capacity_boundary_and_existing_evidence_at_capacity() -> None:
     assert fake.data[key][b"held"] == b"0" and fake.data[key][b"settled"] == b"0"
 
 
-def test_transition_lua_contains_no_monetary_arithmetic() -> None:
-    assert "tonumber(ARGV[5])" not in _TRANSITION
-    assert "tonumber(ARGV[3])" not in _TRANSITION
-    assert "tonumber(ARGV[4])" not in _TRANSITION
+def test_budget_lua_scripts_do_not_convert_monetary_values_to_numbers() -> None:
+    assert "tonumber(" not in _INIT
+    assert "tonumber(ARGV[7])" in _RECONCILE
+    monetary_arguments = {
+        _RESERVE: (3, 4, 5, 9),
+        _TRANSITION: (3, 4, 5, 13, 15),
+        _RECONCILE: (3, 4, 5, 13, 14),
+    }
+    for script, indexes in monetary_arguments.items():
+        for index in indexes:
+            assert f"tonumber(ARGV[{index}])" not in script
     assert "subtract(" not in _TRANSITION
 
 
@@ -826,3 +874,604 @@ async def test_budget_attempt_accounting_authorizes_only_new_in_flight() -> None
         ),
     )
     assert mismatched.status == "DENIED"
+
+
+@pytest.mark.asyncio
+async def test_standalone_adapter_settlement_requires_execution_ownership_and_is_stable() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**30, provisioning_authorized=True)
+    accounting = BudgetAttemptAccounting(budget)
+    chat_request = ChatCompletionRequest.model_validate(
+        {
+            "model": "model",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+    )
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    target = ResolvedTarget("gemini", "model")
+    prices = PricingSnapshot(target, Decimal("1.25"), Decimal("2"), "test")
+
+    decision = await accounting.authorize(team, chat_request, target, prices)
+    assert decision.status == "AUTHORIZED" and decision.authorization is not None
+    authorization = decision.authorization
+    assert not authorization._used
+    assert (
+        await accounting.settle(
+            authorization,
+            TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        )
+    ).status == "CORRUPTED"
+    assert authorization.is_owned_by(team, chat_request, target, prices)
+    usage = TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    first = await accounting.settle(authorization, usage)
+    second = await accounting.settle(authorization, usage)
+    assert first.status == "SETTLED"
+    assert second.status == "EXISTING"
+
+
+@pytest.mark.asyncio
+async def test_settlement_usage_accepts_supported_twenty_billion_total() -> None:
+    usage = TokenUsage(
+        prompt_tokens=10_000_000_000,
+        completion_tokens=10_000_000_000,
+        total_tokens=20_000_000_000,
+    )
+    fake = ScriptedRedis()
+    budget = service(fake)
+    assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+    assert (
+        await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    ).available_units == 10**21
+
+
+def settlement_evidence(record: ReservationRecord, usage: TokenUsage) -> SettlementEvidence:
+    return SettlementEvidence(
+        record.request.team_id,
+        record.generation,
+        record.request.attempt_id,
+        record.request.operation_id,
+        record.request.pricing.target.provider,
+        record.request.pricing.target.model,
+        record.request.pricing,
+        usage,
+        ReservationId.new(),
+        "provider_adapter",
+    )
+
+
+@pytest.mark.asyncio
+async def test_settlement_below_equal_above_and_zero_usage() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**30, provisioning_authorized=True)
+
+    reserved = await budget.reserve(request(amount=10))
+    assert reserved.status == "ADMITTED" and reserved.record is not None
+    marked = await budget.mark_in_flight(
+        reserved.record,
+        ReservationId.new(),
+    )
+    assert marked.status == "NEW" and marked.record is not None
+    zero = await budget.settle(
+        marked.record,
+        settlement_evidence(
+            marked.record, TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+        ),
+    )
+    assert zero.status == "SETTLED"
+    state = await budget._read("team_a")
+    assert state is not None and state[0].held_units == 0
+    assert state[0].settled_units == 0
+
+    for amount, usage in (
+        (20, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)),
+        (30, TokenUsage(prompt_tokens=100, completion_tokens=100, total_tokens=200)),
+    ):
+        reserved = await budget.reserve(request(amount=amount))
+        assert reserved.status == "ADMITTED" and reserved.record is not None
+        marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+        assert marked.status == "NEW" and marked.record is not None
+        result = await budget.settle(
+            marked.record,
+            settlement_evidence(marked.record, usage),
+        )
+        assert result.status == "SETTLED"
+
+    state = await budget._read("team_a")
+    assert state is not None
+    assert state[0].settled_units > 0
+
+
+@pytest.mark.asyncio
+async def test_settlement_record_actual_cost_must_match_usage_and_pricing() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=10))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    evidence = settlement_evidence(
+        marked.record,
+        TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+    )
+    settled = await budget.settle(marked.record, evidence)
+    assert settled.record is not None
+    key = next(iter(fake.data))
+    attempt_field = "a:" + marked.record.request.attempt_id.value
+    parsed = json.loads(fake.data[key][attempt_field.encode()].decode())
+    parsed["actual_cost"] = str(int(parsed["actual_cost"]) + 1)
+    fake.data[key][attempt_field.encode()] = json.dumps(
+        parsed, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode()
+    with pytest.raises(BudgetContractError):
+        await budget._read("team_a")
+
+
+@pytest.mark.asyncio
+async def test_settlement_evidence_must_match_reservation_identity_and_pricing() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=10))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    evidence = settlement_evidence(
+        marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    )
+    other_provider = ResolvedTarget("other", evidence.model)
+    other_model = ResolvedTarget(evidence.provider, "other")
+    mismatched = (
+        replace(evidence, team_id="team_b"),
+        replace(evidence, generation="b" * 32),
+        replace(evidence, attempt_id=ReservationId("0" * 32)),
+        replace(evidence, operation_id=ReservationId("1" * 32)),
+        replace(
+            evidence,
+            provider=other_provider.provider,
+            pricing=PricingSnapshot(
+                other_provider,
+                evidence.pricing.input_inr_per_million_tokens,
+                evidence.pricing.output_inr_per_million_tokens,
+                "test",
+            ),
+        ),
+        replace(
+            evidence,
+            model=other_model.model,
+            pricing=PricingSnapshot(
+                other_model,
+                evidence.pricing.input_inr_per_million_tokens,
+                evidence.pricing.output_inr_per_million_tokens,
+                "test",
+            ),
+        ),
+        replace(
+            evidence,
+            pricing=PricingSnapshot(
+                evidence.pricing.target,
+                Decimal("9"),
+                evidence.pricing.output_inr_per_million_tokens,
+                "changed_snapshot",
+            ),
+        ),
+    )
+    for invalid_evidence in mismatched:
+        with pytest.raises(BudgetContractError):
+            await budget.settle(marked.record, invalid_evidence)
+    state = await budget._read("team_a")
+    assert state is not None
+    assert state[0].held_units == 10 and state[0].settled_units == 0
+    with pytest.raises(BudgetContractError):
+        settlement_evidence(
+            marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=3)
+        )
+
+
+@pytest.mark.asyncio
+async def test_settlement_cumulative_bound_fails_without_mutation(monkeypatch) -> None:
+    actual_units = 325 * 10**16
+    monkeypatch.setattr("services.gateway.accounting.budget.MAX_CUMULATIVE_UNITS", actual_units - 1)
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 100, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=10))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+
+    result = await budget.settle(
+        marked.record,
+        settlement_evidence(
+            marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+        ),
+    )
+
+    assert result.status == "BOUNDS"
+    state = await budget._read("team_a")
+    assert state is not None
+    assert state[0].held_units == 10 and state[0].settled_units == 0
+    assert fake.calls.count("reconcile") == 0
+
+
+@pytest.mark.asyncio
+async def test_state_rejects_settled_total_inconsistent_with_historical_records() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=10))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    settled = await budget.settle(
+        marked.record,
+        settlement_evidence(
+            marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+        ),
+    )
+    assert settled.status == "SETTLED" and settled.state is not None
+
+    key = next(iter(fake.data))
+    fake.data[key][b"settled"] = str(settled.state.settled_units + 1).encode()
+    assert (await budget.reserve(request(amount=1))).status == "CORRUPTED"
+
+
+@pytest.mark.asyncio
+async def test_state_maps_missing_settlement_evidence_to_corrupted() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=10))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    settled = await budget.settle(
+        marked.record,
+        settlement_evidence(
+            marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+        ),
+    )
+    assert settled.status == "SETTLED"
+
+    key = next(iter(fake.data))
+    attempt_field = "a:" + marked.record.request.attempt_id.value
+    parsed = json.loads(fake.data[key][attempt_field.encode()].decode())
+    del parsed["settlement"]
+    fake.data[key][attempt_field.encode()] = json.dumps(
+        parsed, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode()
+    assert (await budget.reserve(request(amount=1))).status == "CORRUPTED"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_conflicting_settlement_and_uncertain_retention() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**30, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=3))
+    assert reserved.status == "ADMITTED" and reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.status == "NEW" and marked.record is not None
+    evidence = settlement_evidence(
+        marked.record,
+        TokenUsage(prompt_tokens=2, completion_tokens=1, total_tokens=3),
+    )
+    first = await budget.settle(marked.record, evidence)
+    second = await budget.settle(marked.record, evidence)
+    assert first.status == "SETTLED"
+    assert second.status == "EXISTING"
+
+    reserved = await budget.reserve(request(amount=2))
+    assert reserved.status == "ADMITTED" and reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.status == "NEW" and marked.record is not None
+    uncertain = await budget.uncertain(
+        marked.record,
+        UncertainEvidence(
+            marked.record.request.team_id,
+            marked.record.generation,
+            marked.record.request.attempt_id,
+            marked.record.request.operation_id,
+            ReservationId.new(),
+            "provider_timeout",
+            "provider_adapter",
+        ),
+    )
+    assert uncertain.status == "UNCERTAIN"
+    state = await budget._read("team_a")
+    assert state is not None
+    assert state[0].held_units == 2
+
+
+@pytest.mark.parametrize("reserved_units", [10**18, 325 * 10**16, 5 * 10**18])
+@pytest.mark.asyncio
+async def test_exact_settlement_replaces_hold_with_full_actual_cost(reserved_units: int) -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=reserved_units))
+    assert reserved.status == "ADMITTED" and reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.status == "NEW" and marked.record is not None
+    evidence = settlement_evidence(
+        marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    )
+    evidence.usage.prompt_tokens = 999  # Caller mutation must not change the captured evidence.
+    settled = await budget.settle(marked.record, evidence)
+    assert settled.status == "SETTLED" and settled.state is not None
+    assert settled.state.held_units == 0
+    assert settled.state.settled_units == 325 * 10**16
+    assert settled.record is not None
+    payload = json.loads(settled.record.to_storage())
+    assert payload["amount"] == str(reserved_units)
+    assert payload["provenance"] == "test"
+    assert payload["reconciliation_provenance"] == "provider_adapter"
+    assert payload["transition"] == marked.record.transition_id.value
+    assert (await budget.settle(marked.record, evidence)).status == "EXISTING"
+    assert (
+        await budget.settle(
+            marked.record,
+            settlement_evidence(
+                marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+            ),
+        )
+    ).status == "CONFLICT"
+
+
+@pytest.mark.asyncio
+async def test_late_settlement_preserves_uncertain_evidence_and_releases_hold_once() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=4 * 10**18))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    uncertain_evidence = UncertainEvidence(
+        "team_a",
+        marked.record.generation,
+        marked.record.request.attempt_id,
+        marked.record.request.operation_id,
+        ReservationId.new(),
+        "provider_timeout",
+        "provider_adapter",
+    )
+    uncertain = await budget.uncertain(marked.record, uncertain_evidence)
+    assert uncertain.status == "UNCERTAIN" and uncertain.record is not None
+    assert uncertain.state is not None and uncertain.state.held_units == 4 * 10**18
+    evidence = settlement_evidence(
+        marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    )
+    settled = await budget.settle(uncertain.record, evidence)
+    assert settled.status == "SETTLED" and settled.state is not None
+    assert settled.state.held_units == 0
+    assert settled.state.settled_units == 325 * 10**16
+    assert settled.record is not None
+    payload = json.loads(settled.record.to_storage())
+    assert payload["prior_uncertain"] == uncertain_evidence.uncertain_id.value
+    assert payload["prior_reason"] == "provider_timeout"
+    assert payload["prior_provenance"] == "provider_adapter"
+    assert (await budget.settle(uncertain.record, evidence)).status == "EXISTING"
+    assert (await budget.uncertain(marked.record, uncertain_evidence)).status == "CONFLICT"
+
+
+@pytest.mark.asyncio
+async def test_settlement_and_uncertain_race_has_one_atomic_winner() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=3 * 10**18))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    uncertain_evidence = UncertainEvidence(
+        "team_a",
+        marked.record.generation,
+        marked.record.request.attempt_id,
+        marked.record.request.operation_id,
+        ReservationId.new(),
+        "provider_timeout",
+        "provider_adapter",
+    )
+    settlement, uncertain = await asyncio.gather(
+        budget.settle(
+            marked.record,
+            settlement_evidence(
+                marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+            ),
+        ),
+        budget.uncertain(marked.record, uncertain_evidence),
+    )
+    assert sorted((settlement.status, uncertain.status)) in (
+        ["CONFLICT", "SETTLED"],
+        ["CONFLICT", "UNCERTAIN"],
+    )
+    state = await budget._read("team_a")
+    assert state is not None
+    assert (state[0].held_units, state[0].settled_units) in ((0, 325 * 10**16), (3 * 10**18, 0))
+
+
+@pytest.mark.asyncio
+async def test_lost_uncertain_reply_retains_hold_without_automatic_replay() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=4 * 10**18))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    evidence = UncertainEvidence(
+        "team_a",
+        marked.record.generation,
+        marked.record.request.attempt_id,
+        marked.record.request.operation_id,
+        ReservationId.new(),
+        "provider_timeout",
+        "provider_adapter",
+    )
+    fake.reconcile_lost_reply = True
+    before = fake.calls.count("reconcile")
+    first = await budget.uncertain(marked.record, evidence)
+    assert first.status == "AMBIGUOUS"
+    assert fake.calls.count("reconcile") == before + 1
+    state = await budget._read("team_a")
+    assert state is not None
+    assert state[0].held_units == 4 * 10**18
+    duplicate = await budget.uncertain(marked.record, evidence)
+    assert duplicate.status == "EXISTING"
+    assert (await budget._read("team_a"))[0].held_units == 4 * 10**18
+
+
+@pytest.mark.asyncio
+async def test_lost_settlement_reply_retains_exact_result_without_automatic_replay() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=4 * 10**18))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    evidence = settlement_evidence(
+        marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    )
+    fake.reconcile_lost_reply = True
+    before = fake.calls.count("reconcile")
+    decision = await budget.settle(marked.record, evidence)
+    assert decision.status == "AMBIGUOUS"
+    assert fake.calls.count("reconcile") == before + 1
+    state = await budget._read("team_a")
+    assert state is not None
+    assert state[0].held_units == 0
+    assert state[0].settled_units == 325 * 10**16
+    assert (await budget.settle(marked.record, evidence)).status == "EXISTING"
+    later = await budget._read("team_a")
+    assert later is not None and later[0].settled_units == 325 * 10**16
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_settlement_mutation_cannot_regress_to_uncertain() -> None:
+    class CancelAfterSettlementWriteRedis(ScriptedRedis):
+        cancelled = False
+
+        async def evalsha(self, sha: str, numkeys: int, *values: object) -> object:
+            result = await super().evalsha(sha, numkeys, *values)
+            if self._shas[sha] == "reconcile" and values[-1] == "SETTLED" and not self.cancelled:
+                self.cancelled = True
+                raise asyncio.CancelledError
+            return result
+
+    fake = CancelAfterSettlementWriteRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=10))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    evidence = settlement_evidence(
+        marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await budget.settle(marked.record, evidence)
+
+    state = await budget._read("team_a")
+    assert state is not None
+    assert state[0].held_units == 0 and state[0].settled_units == 325 * 10**16
+    uncertain = await budget.uncertain(
+        marked.record,
+        UncertainEvidence(
+            "team_a",
+            marked.record.generation,
+            marked.record.request.attempt_id,
+            marked.record.request.operation_id,
+            ReservationId.new(),
+            "cancellation",
+            "provider_adapter",
+        ),
+    )
+    assert uncertain.status == "CONFLICT"
+    final_state = await budget._read("team_a")
+    assert final_state is not None
+    assert (
+        json.loads(final_state[1]["a:" + marked.record.request.attempt_id.value])["status"]
+        == "SETTLED"
+    )
+
+
+@pytest.mark.asyncio
+async def test_generation_replacement_during_reconciliation_rejects_late_settlement() -> None:
+    class ReplaceDuringReconciliationRedis(ScriptedRedis):
+        replaced = False
+
+        async def evalsha(self, sha: str, numkeys: int, *values: object) -> object:
+            if self._shas[sha] == "reconcile" and values[-1] == "SETTLED" and not self.replaced:
+                self.replaced = True
+                key = values[0]
+                state = self.data[key]
+                self.data[key] = {
+                    b"team": state[b"team"],
+                    b"generation": b"b" * 32,
+                    b"limit": state[b"limit"],
+                    b"settled": b"0",
+                    b"held": b"0",
+                    b"version": b"0",
+                    b"count": b"0",
+                }
+                return 0
+            return await super().evalsha(sha, numkeys, *values)
+
+    fake = ReplaceDuringReconciliationRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=10))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    result = await budget.settle(
+        marked.record,
+        settlement_evidence(
+            marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+        ),
+    )
+    assert result.status == "CONFLICT"
+    replacement = await budget._read("team_a")
+    assert replacement is not None
+    assert replacement[0].generation == "b" * 32
+    assert replacement[0].held_units == 0 and replacement[0].settled_units == 0
+
+
+@pytest.mark.asyncio
+async def test_late_evidence_cannot_cross_generation_replacement() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    reserved = await budget.reserve(request(amount=4 * 10**18))
+    assert reserved.record is not None
+    marked = await budget.mark_in_flight(reserved.record, ReservationId.new())
+    assert marked.record is not None
+    uncertain = await budget.uncertain(
+        marked.record,
+        UncertainEvidence(
+            "team_a",
+            marked.record.generation,
+            marked.record.request.attempt_id,
+            marked.record.request.operation_id,
+            ReservationId.new(),
+            "provider_timeout",
+            "provider_adapter",
+        ),
+    )
+    assert uncertain.record is not None
+    fake.data.clear()  # Simulate an externally authorized new generation in this fake only.
+    replacement = await budget.initialize("team_a", 10**21, provisioning_authorized=True)
+    assert replacement.generation != marked.record.generation
+    result = await budget.settle(
+        uncertain.record,
+        settlement_evidence(
+            marked.record, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+        ),
+    )
+    assert result.status == "CONFLICT"
+    assert replacement.held_units == 0 and replacement.settled_units == 0

@@ -482,7 +482,7 @@ class ResilienceExecutor:
         plan: RankedPlan,
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
-    ) -> CircuitPermit | None:
+    ) -> tuple[CircuitPermit, object | None] | None:
         allowed = await self._timed(deadline, lambda: authorize(target, sequence))
         if type(allowed) is not bool:
             raise ValueError("authorization must return a boolean")
@@ -496,6 +496,7 @@ class ResilienceExecutor:
             raise ExecutionDeadlineError from None
         if not admission.admitted:
             return None
+        accounting_authorization = None
         try:
             self._remaining(deadline)
             if self._accounting is not None:
@@ -519,12 +520,74 @@ class ResilienceExecutor:
                     raise ExecutionAccountingError
                 if not authorization.is_owned_by(team, request, target, pricing):
                     raise ExecutionAccountingError
+                accounting_authorization = authorization
                 if self._committed(committed) or not self._replay_allowed(replay_permitted):
                     raise ExecutionAccountingError
         except BaseException as error:
+            cleanup_cancelled, _ = await self._reconcile_uncertain(
+                accounting_authorization,
+                "cancellation"
+                if isinstance(error, asyncio.CancelledError)
+                else "accounting_failure",
+            )
             await self._settle(admission.permit, "abandon", primary=error)
+            if cleanup_cancelled and not isinstance(error, asyncio.CancelledError):
+                raise asyncio.CancelledError from None
             raise
-        return admission.permit
+        return admission.permit, accounting_authorization
+
+    async def _reconcile_success(
+        self,
+        accounting_authorization: object | None,
+        usage: object | None,
+    ) -> None:
+        if accounting_authorization is None:
+            return
+        if self._accounting is None:
+            return
+        from services.gateway.api.schemas import TokenUsage
+
+        try:
+            if type(usage) is TokenUsage:
+                decision = await self._cleanup(
+                    lambda: self._accounting.settle(accounting_authorization, usage)
+                )
+                accepted = {"SETTLED", "EXISTING"}
+            else:
+                reason = "missing_usage" if usage is None else "malformed_usage"
+                decision = await self._cleanup(
+                    lambda: self._accounting.uncertain(accounting_authorization, reason)
+                )
+                accepted = {"UNCERTAIN", "EXISTING"}
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raise ExecutionAccountingError from None
+        status = getattr(decision, "status", None)
+        if status not in accepted:
+            raise ExecutionAccountingError
+
+    async def _reconcile_uncertain(
+        self,
+        accounting_authorization: object | None,
+        reason: str,
+    ) -> tuple[bool, bool]:
+        if accounting_authorization is None or self._accounting is None:
+            return False, True
+        try:
+            decision = await self._cleanup(
+                lambda: self._accounting.uncertain(accounting_authorization, reason)
+            )
+        except asyncio.CancelledError:
+            return True, False
+        except BaseException:
+            _logger.error("Attempt reconciliation remained uncertain; internal_error")
+            return False, False
+        status = getattr(decision, "status", None)
+        if status not in {"UNCERTAIN", "EXISTING"}:
+            _logger.error("Attempt reconciliation remained uncertain; internal_error")
+            return False, False
+        return False, True
 
     async def _retry_wait(
         self,
@@ -562,16 +625,35 @@ class ResilienceExecutor:
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
         last_error: ProviderError | None,
+        accounting_authorization: object | None,
     ) -> None:
         if not prior_attempt:
             return
         try:
             blocked = self._committed(committed) or not self._replay_allowed(replay_permitted)
         except BaseException as error:
+            reason = (
+                "cancellation"
+                if isinstance(error, asyncio.CancelledError)
+                else "provider_timeout"
+                if isinstance(error, ExecutionDeadlineError)
+                else "accounting_failure"
+            )
+            cleanup_cancelled, _ = await self._reconcile_uncertain(
+                accounting_authorization,
+                reason,
+            )
             await self._settle(permit, "abandon", primary=error)
+            if cleanup_cancelled and not isinstance(error, asyncio.CancelledError):
+                raise asyncio.CancelledError from None
             raise
         if blocked:
+            cleanup_cancelled, _ = await self._reconcile_uncertain(
+                accounting_authorization, "accounting_failure"
+            )
             await self._settle(permit, "abandon", primary=last_error)
+            if cleanup_cancelled:
+                raise asyncio.CancelledError from None
             if last_error is not None:
                 raise last_error
             raise ExecutionUnavailableError
@@ -648,7 +730,7 @@ class ResilienceExecutor:
                         raise last_error
                     raise ExecutionUnavailableError
                 sequence = len(records) + 1
-                permit = await self._admit(
+                admission = await self._admit(
                     target,
                     deadline,
                     authorize,
@@ -659,14 +741,16 @@ class ResilienceExecutor:
                     committed=committed,
                     replay_permitted=replay_permitted,
                 )
-                if permit is None:
+                if admission is None:
                     break
+                permit, accounting_authorization = admission
                 await self._after_admission(
                     permit,
                     prior_attempt=bool(records),
                     committed=committed,
                     replay_permitted=replay_permitted,
                     last_error=last_error,
+                    accounting_authorization=accounting_authorization,
                 )
                 initiated = False
 
@@ -683,7 +767,22 @@ class ResilienceExecutor:
                         raise ProviderProtocolError("gateway")
                 except ProviderError as error:
                     classification = classify_failure(error)
+                    reason = (
+                        "provider_timeout"
+                        if classification.category == "provider_timeout"
+                        else "network_disconnection"
+                        if classification.category == "provider_connection_error"
+                        else "missing_usage"
+                        if classification.category == "provider_invalid_request"
+                        else "provider_error"
+                    )
+                    cleanup_cancelled, reconciled = await self._reconcile_uncertain(
+                        accounting_authorization,
+                        reason,
+                    )
                     await self._settle(permit, "failure", classification, primary=error)
+                    if cleanup_cancelled:
+                        raise asyncio.CancelledError from None
                     record(
                         AttemptRecord(
                             target.provider,
@@ -696,6 +795,8 @@ class ResilienceExecutor:
                     )
                     last_error = error
                     failed_providers.add(target.provider)
+                    if accounting_authorization is not None and not reconciled:
+                        raise ExecutionAccountingError from None
                     decision = evaluate_retry(
                         classification,
                         response_committed=self._committed(committed),
@@ -713,7 +814,17 @@ class ResilienceExecutor:
                             continue
                     break
                 except BaseException as error:
+                    cleanup_cancelled, _ = await self._reconcile_uncertain(
+                        accounting_authorization,
+                        "cancellation"
+                        if isinstance(error, asyncio.CancelledError)
+                        else "provider_timeout"
+                        if isinstance(error, ExecutionDeadlineError)
+                        else "accounting_failure",
+                    )
                     await self._settle(permit, "abandon", primary=error)
+                    if cleanup_cancelled and not isinstance(error, asyncio.CancelledError):
+                        raise asyncio.CancelledError from None
                     if initiated:
                         record(
                             AttemptRecord(
@@ -729,6 +840,26 @@ class ResilienceExecutor:
                         )
                     raise
                 else:
+                    try:
+                        await self._reconcile_success(
+                            accounting_authorization,
+                            response.usage,
+                        )
+                    except asyncio.CancelledError as cancellation:
+                        await self._reconcile_uncertain(
+                            accounting_authorization,
+                            "cancellation",
+                        )
+                        await self._settle(permit, "abandon", primary=cancellation)
+                        raise
+                    except BaseException as accounting_error:
+                        cleanup_cancelled, _ = await self._reconcile_uncertain(
+                            accounting_authorization, "accounting_failure"
+                        )
+                        await self._settle(permit, "abandon", primary=accounting_error)
+                        if cleanup_cancelled:
+                            raise asyncio.CancelledError from None
+                        raise ExecutionAccountingError from None
                     await self._settle(permit, "success")
                     record(
                         AttemptRecord(
@@ -835,7 +966,7 @@ class ResilienceExecutor:
                         raise last_error
                     raise ExecutionUnavailableError
                 sequence = len(records) + 1
-                permit = await self._admit(
+                admission = await self._admit(
                     target,
                     deadline,
                     authorize,
@@ -846,14 +977,16 @@ class ResilienceExecutor:
                     committed=committed,
                     replay_permitted=replay_permitted,
                 )
-                if permit is None:
+                if admission is None:
                     break
+                permit, accounting_authorization = admission
                 await self._after_admission(
                     permit,
                     prior_attempt=bool(records),
                     committed=committed,
                     replay_permitted=replay_permitted,
                     last_error=last_error,
+                    accounting_authorization=accounting_authorization,
                 )
                 chunks = None
                 handed_off = False

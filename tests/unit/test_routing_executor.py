@@ -1,8 +1,9 @@
 """Offline resilience execution over authorized ranked plans."""
 
 import asyncio
+import copy
 from contextlib import suppress
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from decimal import Decimal
 
 import anyio
@@ -14,6 +15,9 @@ from services.gateway.accounting.budget import (
     ReservationId,
     ReservationRecord,
     ReservationRequest,
+    SettlementDecision,
+    TransitionDecision,
+    UncertainDecision,
 )
 from services.gateway.accounting.pricing import PricingSnapshot, estimate_request_cost
 from services.gateway.api.chaos import ChaosAuthorizationError, authorize_chaos_header
@@ -245,11 +249,40 @@ class Accounting:
             "IN_FLIGHT",
             transition,
         )
-        authorization = AttemptAccountingAuthorization(record, transition)
+        authorization = AttemptAccountingAuthorization._issue_from_new_transition(
+            TransitionDecision("NEW", record=record), transition
+        )
         return AttemptAccountingDecision(
             "AUTHORIZED",
             authorization,
         )
+
+    async def settle(self, authorization, usage):
+        record = ReservationRecord(
+            authorization.record.request,
+            authorization.record.generation,
+            authorization.record.state_version,
+            "SETTLED",
+            authorization.record.transition_id,
+            evidence_id=ReservationId.new(),
+            actual_cost_units=0,
+            usage=usage,
+            reconciliation_provenance="test",
+        )
+        return SettlementDecision("SETTLED", record=record)
+
+    async def uncertain(self, authorization, reason):
+        record = ReservationRecord(
+            authorization.record.request,
+            authorization.record.generation,
+            authorization.record.state_version,
+            "UNCERTAIN",
+            authorization.record.transition_id,
+            evidence_id=ReservationId.new(),
+            reason=reason,
+            reconciliation_provenance="test",
+        )
+        return UncertainDecision("UNCERTAIN", record=record)
 
 
 async def complete(
@@ -1651,6 +1684,386 @@ async def test_attempt_observer_cancellation_propagates_after_provider_cleanup()
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
 
+class TrackingAccounting(Accounting):
+    def __init__(self):
+        super().__init__("AUTHORIZED")
+        self.settled = []
+        self.uncertain_reasons = []
+
+    async def settle(self, authorization, usage):
+        self.settled.append((authorization, usage))
+        return await super().settle(authorization, usage)
+
+    async def uncertain(self, authorization, reason):
+        self.uncertain_reasons.append((authorization, reason))
+        return await super().uncertain(authorization, reason)
+
+
+@pytest.mark.asyncio
+async def test_accounting_zero_missing_and_malformed_usage_are_distinct():
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    for usage, expected in (
+        (None, "missing_usage"),
+        ("invalid", "malformed_usage"),
+        (None, "zero"),
+    ):
+        accounting = TrackingAccounting()
+        executor, breaker, _, _, adapter, _, candidates = setup(accounting=accounting)
+        base = response("model-a")
+        if expected == "zero":
+            usage = base.usage.model_copy(
+                update={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+            )
+        adapter.actions = [base.model_copy(update={"usage": usage})]
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+        assert adapter.calls == 1
+        assert (await breaker.snapshot("gemini")).in_flight == 0
+        if expected == "zero":
+            assert len(accounting.settled) == 1
+            assert accounting.uncertain_reasons == []
+        else:
+            assert accounting.settled == []
+            assert [reason for _, reason in accounting.uncertain_reasons] == [expected]
+
+
+@pytest.mark.asyncio
+async def test_inconsistent_provider_usage_fails_closed_as_uncertain_accounting():
+    class RejectingAccounting(TrackingAccounting):
+        async def settle(self, authorization, usage):
+            self.settled.append((authorization, usage))
+            if usage.total_tokens != usage.prompt_tokens + usage.completion_tokens:
+                return SettlementDecision("CORRUPTED")
+            return await super().settle(authorization, usage)
+
+    accounting = RejectingAccounting()
+    executor, breaker, _, _, adapter, fallback, candidates = setup(accounting=accounting)
+    valid = response("model-a")
+    inconsistent = valid.usage.model_copy(update={"total_tokens": valid.usage.total_tokens + 1})
+    adapter.actions = [valid.model_copy(update={"usage": inconsistent})]
+    fallback.actions = [response("model-b")]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini", "groq"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+
+    assert adapter.calls == 1 and fallback.calls == 0
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["accounting_failure"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_reconciliation_failure_fails_closed_and_cleans_permit(caplog):
+    class FailingAccounting(TrackingAccounting):
+        async def uncertain(self, authorization, reason):
+            raise RuntimeError("synthetic-sensitive-marker")
+
+    accounting = FailingAccounting()
+    executor, breaker, _, _, adapter, _, candidates = setup(
+        accounting=accounting,
+        policy=ExecutionPolicy(retry=RetryPolicy(max_attempts=1)),
+    )
+    adapter.actions = [ProviderTimeoutError("gemini")]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert adapter.calls == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert "synthetic-sensitive-marker" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_accounting_reconciliation_blocks_retry_and_fallback():
+    class AmbiguousAccounting(TrackingAccounting):
+        async def uncertain(self, authorization, reason):
+            self.uncertain_reasons.append((authorization, reason))
+            return UncertainDecision("AMBIGUOUS")
+
+    accounting = AmbiguousAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(
+        accounting=accounting,
+        policy=ExecutionPolicy(retry=RetryPolicy(max_attempts=1)),
+    )
+    first.actions = [ProviderTimeoutError("gemini")]
+    second.actions = [response("model-b")]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini", "groq"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert first.calls == 1 and second.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_accounting_reconciles_after_provider_deadline_expires():
+    accounting = TrackingAccounting()
+    executor, breaker, clock, _, adapter, _, candidates = setup(
+        accounting=accounting,
+        policy=ExecutionPolicy(overall_timeout_seconds=1),
+    )
+
+    async def expire():
+        clock.now = 2.0
+        return response("model-a")
+
+    adapter.actions = [expire]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    with pytest.raises(ExecutionDeadlineError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert adapter.calls == 1
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["provider_timeout"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_provider_execution_marks_accounting_uncertain():
+    accounting = TrackingAccounting()
+    executor, breaker, _, _, first, second, candidates = setup(accounting=accounting)
+    started = asyncio.Event()
+    never_release = asyncio.Event()
+
+    async def wait_for_cancel():
+        started.set()
+        await never_release.wait()
+
+    first.actions = [wait_for_cancel]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    task = asyncio.create_task(
+        executor.complete(
+            request(),
+            priced_plan(candidates, "gemini", "groq"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert first.calls == 1 and second.calls == 0
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["cancellation"]
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+    assert (await breaker.snapshot("groq")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_accounting_reconciliation_joins_cleanup():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class PausingAccounting(TrackingAccounting):
+        async def settle(self, authorization, usage):
+            started.set()
+            await release.wait()
+            return await super().settle(authorization, usage)
+
+    accounting = PausingAccounting()
+    executor, breaker, _, _, adapter, _, candidates = setup(accounting=accounting)
+    adapter.actions = [response("model-a")]
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    task = asyncio.create_task(
+        executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    )
+    await started.wait()
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(accounting.settled) == 1
+    assert [reason for _, reason in accounting.uncertain_reasons] == ["cancellation"]
+    assert adapter.calls == 1
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_retry_and_fallback_get_independent_financial_reconciliation():
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    for fallback in (False, True):
+        accounting = TrackingAccounting()
+        policy = ExecutionPolicy(retry=RetryPolicy(max_attempts=1)) if fallback else None
+        executor, breaker, _, _, first, second, candidates = setup(
+            accounting=accounting, policy=policy
+        )
+        first.actions = [ProviderTimeoutError("gemini")]
+        if fallback:
+            second.actions = [response("model-b")]
+            ordered = ("gemini", "groq")
+        else:
+            first.actions.append(response("model-a"))
+            ordered = ("gemini",)
+        result = await executor.complete(
+            request(),
+            priced_plan(candidates, *ordered),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+        assert len(result.attempts) == 2
+        assert len(accounting.calls) == 2
+        assert len(accounting.settled) == 1
+        assert [reason for _, reason in accounting.uncertain_reasons] == ["provider_timeout"]
+        assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_reconstructed_authorization_cannot_repeat_provider_invocation():
+    class ReconstructingAccounting(Accounting):
+        def __init__(self):
+            super().__init__("AUTHORIZED")
+            self.saved = None
+
+        async def authorize(self, team, chat_request, target, pricing):
+            if self.saved is None:
+                decision = await super().authorize(team, chat_request, target, pricing)
+                self.saved = decision.authorization
+                return decision
+            return AttemptAccountingDecision("AUTHORIZED", replace(self.saved))
+
+    accounting = ReconstructingAccounting()
+    executor, _, _, _, adapter, _, candidates = setup(accounting=accounting)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    priced = priced_plan(candidates, "gemini")
+    adapter.actions = [response("model-a"), response("model-a")]
+    await executor.complete(
+        request(),
+        priced,
+        authorize=allow,
+        committed=uncommitted,
+        replay_permitted=True,
+        team=team,
+    )
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced,
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert adapter.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_copied_and_direct_authorizations_are_not_issued():
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    req = request()
+    target = ResolvedTarget("gemini", "model-a")
+    pricing = PricingSnapshot(target, Decimal("1"), Decimal("1"), "synthetic-test")
+    issued = (await Accounting().authorize(team, req, target, pricing)).authorization
+    assert issued is not None
+
+    class FixedAccounting:
+        def __init__(self, receipt):
+            self.receipt = receipt
+
+        async def authorize(self, *_args):
+            return AttemptAccountingDecision("AUTHORIZED", self.receipt)
+
+    for receipt in (
+        copy.copy(issued),
+        replace(issued),
+        AttemptAccountingAuthorization(issued.record, issued.transition_id),
+    ):
+        executor, _, _, _, adapter, _, candidates = setup(accounting=FixedAccounting(receipt))
+        with pytest.raises(ExecutionAccountingError):
+            await executor.complete(
+                req,
+                priced_plan(candidates, "gemini"),
+                authorize=allow,
+                committed=uncommitted,
+                replay_permitted=True,
+                team=team,
+            )
+        assert adapter.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_consumption_of_one_issued_authorization_invokes_once():
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    req = request()
+    target = ResolvedTarget("gemini", "model-a")
+    pricing = PricingSnapshot(target, Decimal("1"), Decimal("1"), "synthetic-test")
+    issued = (await Accounting().authorize(team, req, target, pricing)).authorization
+    assert issued is not None
+
+    class FixedAccounting(Accounting):
+        async def authorize(self, *_args):
+            return AttemptAccountingDecision("AUTHORIZED", issued)
+
+    accounting = FixedAccounting()
+    executor_one, _, _, _, adapter_one, _, candidates_one = setup(accounting=accounting)
+    executor_two, _, _, _, adapter_two, _, candidates_two = setup(accounting=accounting)
+    adapter_one.actions = [response("model-a")]
+    adapter_two.actions = [response("model-a")]
+    results = await asyncio.gather(
+        *(
+            executor.complete(
+                req,
+                priced_plan(candidates, "gemini"),
+                authorize=allow,
+                committed=uncommitted,
+                replay_permitted=True,
+                team=team,
+            )
+            for executor, candidates in (
+                (executor_one, candidates_one),
+                (executor_two, candidates_two),
+            )
+        ),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(item, ExecutionResult) for item in results) == 1
+    assert sum(isinstance(item, ExecutionAccountingError) for item in results) == 1
+    assert adapter_one.calls + adapter_two.calls == 1
+
+
 async def test_attempt_observer_work_cannot_finish_after_executor_deadline():
     executor, _breaker, clock, _waits, first, _second, candidates = setup(
         policy=ExecutionPolicy(overall_timeout_seconds=1)
@@ -1971,7 +2384,7 @@ async def test_configured_accounting_authorizes_each_real_attempt():
 
 
 @pytest.mark.asyncio
-async def test_accounting_denial_and_missing_team_do_not_invoke_provider():
+async def test_accounting_denial_ambiguous_and_missing_team_do_not_invoke_provider():
     denied = Accounting("DENIED")
     executor, breaker, _, _, first, _, candidates = setup(accounting=denied)
     team = AuthenticatedTeam("team_a", "Team A", "key_a")
@@ -1985,6 +2398,21 @@ async def test_accounting_denial_and_missing_team_do_not_invoke_provider():
             team=team,
         )
     assert len(denied.calls) == 1
+    assert first.calls == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+    ambiguous = Accounting("AMBIGUOUS")
+    executor, breaker, _, _, first, _, candidates = setup(accounting=ambiguous)
+    with pytest.raises(ExecutionAccountingError):
+        await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+    assert len(ambiguous.calls) == 1
     assert first.calls == 0
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
@@ -2059,15 +2487,16 @@ async def test_deadline_during_accounting_starts_no_provider_and_cleans_permit()
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
 
+@pytest.mark.parametrize("changed", ["commitment", "replay"])
 @pytest.mark.asyncio
-async def test_commitment_and_replay_changes_during_accounting_block_provider():
+async def test_commitment_and_replay_changes_during_accounting_block_provider(changed):
     accounting = Accounting("AUTHORIZED")
     state = {"committed": False, "replay": True}
 
     async def changing_authorize(team, chat_request, target, pricing):
         accounting.calls.append((team, chat_request, target, pricing))
-        state["committed"] = True
-        state["replay"] = False
+        state["committed"] = changed == "commitment"
+        state["replay"] = changed != "replay"
         return await Accounting.authorize(accounting, team, chat_request, target, pricing)
 
     accounting.authorize = changing_authorize
