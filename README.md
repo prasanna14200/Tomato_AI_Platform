@@ -59,6 +59,10 @@ The default unit tests validate Python contracts using scripted replies; they do
 
 `AttemptCost` stores a **nonnegative per-attempt** amount as canonical integer units of `10^-24` INR. Storage accepts at most 38 ASCII digits; exact Decimal input accepts at most 128 coefficient digits. Prices are trusted INR per million tokens; integer multiplication yields exact costs without float arithmetic or rounding. Estimated cost uses the existing request-size heuristic and identifies whether its output allowance came from `max_tokens`, `max_completion_tokens`, or the default of 256. That default is not sent as a provider generation limit or guaranteed spending ceiling. Actual cost uses only explicit validated prompt and completion usage. Missing pricing or usage is never treated as zero, and inconsistent totals fail safely. Neither calculation reserves or settles a budget.
 
+### Standalone team budget reservations (Stage 4.5)
+
+`BudgetReservationService` initializes a trusted team budget only on an explicit provisioning-authorized call, then reserves a modeled `AttemptCost` against that team's Redis hash. The same hash contains the state, attempt record and operation mapping. One guarded `HSET` changes held units, version and both identity fields together. Money is calculated in Python integer units; Lua compares canonical strings and does not perform monetary arithmetic. A duplicate identity returns existing evidence only when its full payload matches. Reservation records have no TTL. The service is internal: no public chat request invokes it or receives budget enforcement. The five existing and three new real Redis tests require `RUN_REDIS_INTEGRATION=1`, `REDIS_TEST_URL`, and a running local Redis service; skipped tests are not execution evidence.
+
 ### Running the gateway
 
 ```powershell
