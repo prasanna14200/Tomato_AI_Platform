@@ -3,7 +3,7 @@
 import json
 import logging
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import fields
 
@@ -11,7 +11,11 @@ import httpx
 from fastapi import FastAPI, Request
 from starlette.types import Receive, Scope, Send
 
-from services.gateway.accounting.budget import BudgetReservationService
+from services.gateway.accounting.budget import (
+    BudgetReservationService,
+    ProviderAttemptAccounting,
+)
+from services.gateway.accounting.rate_limit import RateLimitService, RatePolicy
 from services.gateway.api.chat import router as chat_router
 from services.gateway.api.error_handlers import (
     install_chat_error_handlers,
@@ -129,6 +133,12 @@ def create_app(
     execution_policy: ExecutionPolicy | None = None,
     executor_factory: Callable[[ProviderRegistry, InMemoryCircuitBreaker], ResilienceExecutor]
     | None = None,
+    rate_limit_service: RateLimitService | None = None,
+    rpm_policy_resolver: Callable[[object], RatePolicy | None | Awaitable[RatePolicy | None]]
+    | None = None,
+    accounting: ProviderAttemptAccounting | None = None,
+    accounting_enforcement_active: bool = False,
+    accounting_eligibility: Callable[[ResolvedTarget], bool] | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -176,6 +186,39 @@ def create_app(
         raise ValueError("execution policy has an invalid type")
     if executor_factory is not None and not callable(executor_factory):
         raise ValueError("executor factory must be callable")
+    if type(accounting_enforcement_active) is not bool:
+        raise ValueError("accounting enforcement must be boolean")
+    if rate_limit_service is not None and type(rate_limit_service) is not RateLimitService:
+        raise ValueError("rate limit service must be trusted")
+    if rpm_policy_resolver is not None and not callable(rpm_policy_resolver):
+        raise ValueError("RPM policy resolver must be callable")
+    if accounting is not None and not callable(getattr(accounting, "authorize", None)):
+        raise ValueError("accounting dependency must implement ProviderAttemptAccounting")
+    if accounting_eligibility is not None and not callable(accounting_eligibility):
+        raise ValueError("accounting eligibility must be callable")
+    if accounting_enforcement_active and (accounting is None or accounting_eligibility is None):
+        raise ValueError("active accounting requires accounting and eligibility dependencies")
+    if not accounting_enforcement_active and (
+        accounting is not None or accounting_eligibility is not None
+    ):
+        raise ValueError("disabled accounting cannot configure accounting dependencies")
+    if accounting_enforcement_active and executor_factory is not None:
+        raise ValueError("active accounting requires the application-owned executor")
+    if chat_service is not None:
+        if not isinstance(chat_service, ChatService):
+            raise ValueError("chat service must be a trusted ChatService")
+        if accounting_enforcement_active:
+            executor = getattr(chat_service, "_executor", None)
+            if (
+                not isinstance(executor, ResilienceExecutor)
+                or not chat_service._strict_routing
+                or not getattr(executor, "_accounting_enforcement_active", False)
+                or getattr(executor, "_accounting", None) is not accounting
+                or getattr(executor, "_accounting_eligibility", None) is not accounting_eligibility
+            ):
+                raise ValueError(
+                    "active accounting requires a matching accounting-enabled ChatService"
+                )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -248,10 +291,21 @@ def create_app(
             executor = (
                 executor_factory(registry, breaker)
                 if executor_factory is not None
-                else ResilienceExecutor(registry, breaker, execution_policy)
+                else ResilienceExecutor(
+                    registry,
+                    breaker,
+                    execution_policy,
+                    accounting=accounting,
+                    accounting_enforcement_active=accounting_enforcement_active,
+                    accounting_eligibility=accounting_eligibility,
+                )
             )
             if not isinstance(executor, ResilienceExecutor):
                 raise TypeError("executor factory must return ResilienceExecutor")
+            if getattr(executor, "_accounting_enforcement_active", False) != (
+                accounting_enforcement_active
+            ):
+                raise ValueError("accounting enforcement composition is inconsistent")
             strict_routing = any(
                 item is not None
                 for item in (
@@ -318,13 +372,22 @@ def create_app(
             application.state.budget_reservation_service = (
                 BudgetReservationService(redis_foundation) if redis_foundation is not None else None
             )
-            application.state.accounting_enforcement_active = False
+            application.state.rate_limit_service = (
+                rate_limit_service
+                if rate_limit_service is not None
+                else (RateLimitService(redis_foundation) if redis_foundation is not None else None)
+            )
+            application.state.rpm_policy_resolver = rpm_policy_resolver
+            application.state.accounting_enforcement_active = accounting_enforcement_active
+            application.state.accounting_eligibility = accounting_eligibility
             yield
         finally:
             application.state.chat_service = None
             application.state.auth_service = None
             application.state.redis_foundation = None
             application.state.budget_reservation_service = None
+            application.state.rate_limit_service = None
+            application.state.rpm_policy_resolver = None
             failure_active = sys.exc_info()[0] is not None
             try:
                 if redis_foundation is not None:

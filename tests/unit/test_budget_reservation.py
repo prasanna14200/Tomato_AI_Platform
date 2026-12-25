@@ -879,6 +879,23 @@ async def test_safe_release_duplicate_and_release_in_flight_race() -> None:
 
 
 @pytest.mark.asyncio
+async def test_budget_attempt_accounting_distinguishes_insufficient_funds() -> None:
+    fake = ScriptedRedis()
+    budget = service(fake)
+    await budget.initialize("team_a", 0, provisioning_authorized=True)
+    accounting = BudgetAttemptAccounting(budget)
+    decision = await accounting.authorize(
+        AuthenticatedTeam("team_a", "Team A", "key_a"),
+        ChatCompletionRequest.model_validate(
+            {"model": "model", "messages": [{"role": "user", "content": "Hi"}]}
+        ),
+        ResolvedTarget("gemini", "model"),
+        PricingSnapshot(ResolvedTarget("gemini", "model"), Decimal("1"), Decimal("1"), "test"),
+    )
+    assert decision.status == "INSUFFICIENT"
+
+
+@pytest.mark.asyncio
 async def test_budget_attempt_accounting_authorizes_only_new_in_flight() -> None:
     fake = ScriptedRedis()
     budget = service(fake)

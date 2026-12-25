@@ -93,6 +93,11 @@ class ExecutionAccountingError(RuntimeError):
         super().__init__("Provider attempt accounting authorization failed.")
 
 
+class ExecutionInsufficientBudgetError(ExecutionAccountingError):
+    def __init__(self) -> None:
+        RuntimeError.__init__(self, "Provider attempt budget is insufficient.")
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionPolicy:
     retry: RetryPolicy = field(default_factory=RetryPolicy)
@@ -231,6 +236,8 @@ class ResilienceExecutor:
             [Callable[[], Awaitable[_T]], float], Awaitable[_T]
         ] = _default_timeout,
         accounting: "ProviderAttemptAccounting | None" = None,
+        accounting_enforcement_active: bool = False,
+        accounting_eligibility: Callable[[ResolvedTarget], bool] | None = None,
     ) -> None:
         if not isinstance(registry, ProviderRegistry) or not isinstance(
             breaker, InMemoryCircuitBreaker
@@ -242,6 +249,14 @@ class ResilienceExecutor:
             raise TypeError("execution dependencies must be callable")
         if accounting is not None and not callable(getattr(accounting, "authorize", None)):
             raise TypeError("accounting must implement ProviderAttemptAccounting")
+        if type(accounting_enforcement_active) is not bool:
+            raise TypeError("accounting enforcement flag must be boolean")
+        if accounting_eligibility is not None and not callable(accounting_eligibility):
+            raise TypeError("accounting eligibility must be callable")
+        if accounting_enforcement_active and accounting is None:
+            raise ExecutionAccountingError
+        if accounting_enforcement_active and accounting_eligibility is None:
+            raise ExecutionAccountingError
         self._registry = registry
         self._breaker = breaker
         self._policy = policy or ExecutionPolicy()
@@ -250,6 +265,8 @@ class ResilienceExecutor:
         self._jitter = jitter
         self._timeout_runner = timeout_runner
         self._accounting = accounting
+        self._accounting_enforcement_active = accounting_enforcement_active
+        self._accounting_eligibility = accounting_eligibility
         self._last_time: float | None = None
 
     def _now(self) -> float:
@@ -502,19 +519,38 @@ class ResilienceExecutor:
         accounting_authorization = None
         try:
             self._remaining(deadline)
+            if self._accounting_enforcement_active:
+                if self._accounting is None or self._accounting_eligibility is None:
+                    raise ExecutionAccountingError
+                try:
+                    eligible = self._accounting_eligibility(target)
+                except BaseException as error:
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
+                    raise ExecutionAccountingError from None
+                if type(eligible) is not bool or not eligible:
+                    raise ExecutionAccountingError
             if self._accounting is not None:
                 if type(team) is not AuthenticatedTeam:
                     raise ExecutionAccountingError
                 pricing = self._pricing_for(plan, target)
                 if pricing is None:
                     raise ExecutionAccountingError
-                accounting = await self._timed(
-                    deadline,
-                    lambda: self._accounting.authorize(team, request, target, pricing),
-                )
-                if getattr(accounting, "status", None) != "AUTHORIZED" or not getattr(
-                    accounting, "newly_authorized", False
-                ):
+                try:
+                    accounting = await self._timed(
+                        deadline,
+                        lambda: self._accounting.authorize(team, request, target, pricing),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except ExecutionDeadlineError:
+                    raise
+                except BaseException:
+                    raise ExecutionAccountingError from None
+                status = getattr(accounting, "status", None)
+                if status == "INSUFFICIENT":
+                    raise ExecutionInsufficientBudgetError
+                if status != "AUTHORIZED" or not getattr(accounting, "newly_authorized", False):
                     raise ExecutionAccountingError
                 from services.gateway.accounting.budget import AttemptAccountingAuthorization
 

@@ -601,6 +601,7 @@ class TransitionDecision:
 AttemptAccountingStatus = Literal[
     "AUTHORIZED",
     "DENIED",
+    "INSUFFICIENT",
     "AMBIGUOUS",
     "UNAVAILABLE",
 ]
@@ -943,6 +944,8 @@ class BudgetAttemptAccounting:
         if reserved.status != "ADMITTED" or reserved.record is None:
             if reserved.status in {"UNAVAILABLE", "MISSING"}:
                 return AttemptAccountingDecision("UNAVAILABLE")
+            if reserved.status == "INSUFFICIENT":
+                return AttemptAccountingDecision("INSUFFICIENT")
             return AttemptAccountingDecision("DENIED")
         transition_id = ReservationId.new()
         transitioned = await self._service.mark_in_flight(reserved.record, transition_id)

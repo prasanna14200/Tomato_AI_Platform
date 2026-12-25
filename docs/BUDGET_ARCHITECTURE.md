@@ -2,6 +2,16 @@
 
 **Status:** Stages 4.2–4.8 provide Redis infrastructure, internal per-key RPM admission, exact modeled attempt-cost arithmetic, standalone team-budget and provider-attempt lifecycles, usage reconciliation, and executor-level streaming accounting. Stage 4.9 provisions evaluation policy and initializes team budget state before credential delivery. Authenticated chat RPM admission and request-time budget enforcement remain unimplemented and belong to Stage 4.10.
 
+## Stage 4.10 source integration boundary
+
+Stage 4.10 source integration may compose the existing RPM, budget and attempt-accounting primitives with the authenticated chat route through trusted injected dependencies. It does not activate public enforcement by default: `accounting_enforcement_active=False` in the production bootstrap. No environment setting, normal-team policy field, provider/model acceptance field or automatic policy initialization is added.
+
+When enforcement is explicitly active in a trusted composed application, authentication precedes one RPM admission. The admission is scoped by the authenticated key ID and the injected or evaluation-derived trusted RPM policy. A denied admission returns `429/rpm_exceeded`; unavailable or missing policy returns `503/accounting_unavailable`. No accounting-free static chat fallback is permitted in this mode.
+
+Every routed actual provider invocation retains the existing `BudgetAttemptAccounting` boundary: independent reservation, confirmed IN_FLIGHT authorization, one-use receipt, exact usage reconciliation and conservative uncertain liability. Synthetic chaos and circuit-denied candidates remain non-financial. Retries and fallbacks receive independent accounting authorizations and do not consume another client RPM slot.
+
+This is source integration, not operational activation. Normal-team billing policy provisioning, durable accounting recovery, restricted-ingress verification, provider/model streaming usage acceptance and trusted pricing activation remain mandatory external gates.
+
 ## 1. Source contract and requirement map
 
 | M3 need | Existing contract | Proposed owner and boundary |
@@ -106,7 +116,7 @@ The budget hash must be absent: Stage 4.9 uses create-only initialization and fa
 
 Stage 4.9 is provisioning-only. `EvaluationPolicyStore` and the default auth repository remain process-local; the Redis budget hash is not a durable provisioning authority. Restricted ingress is an external operational assumption, not a source-enforced authorization mechanism. The authenticated chat route still does not consume the stored RPM policy, check budget state, or attach `BudgetAttemptAccounting`; `accounting_enforcement_active` remains false. Request-time RPM/budget enforcement and public error mapping belong to Stage 4.10. Live Gemini/Groq streaming usage compatibility remains a mandatory per-provider/model Stage 4.10 activation gate; do not enable accounting for an unverified target.
 
-Proposed fixed OpenAI-style errors, pending organizer confirmation: per-key RPM `429`/`rpm_exceeded` with bounded `Retry-After`; INR or token budget `402`/`budget_exhausted`; missing accounting policy or Redis unavailable `503`/`accounting_unavailable`; reservation conflict `409`/`reservation_conflict`; invalid or incomplete provider usage `502`/`provider_usage_unverified` before commitment, or a safe terminal SSE error after commitment; overall executor deadline retains `504`/`execution_deadline`. All messages are fixed and omit Redis errors, keys, prompts and raw provider data. Cancellation remains cancellation. The proposed 402/409/502 mappings and whether invalid authenticated requests consume RPM require organizer confirmation.
+Temporary Stage 4.10 HTTP mapping: insufficient modeled budget preserves the existing safe accounting failure mapping `503/accounting_unavailable`; the dedicated INR budget `402/budget_exhausted` contract is not activated without organizer confirmation. Internally, reservation insufficiency is preserved as `INSUFFICIENT` rather than conflated with Redis or reconciliation infrastructure failure. Missing accounting policy or Redis unavailable also use `503/accounting_unavailable`; reservation conflict has no newly invented public code. Invalid or incomplete provider usage retains uncertain liability and uses the existing provider/stream error contract; the dedicated `502/provider_usage_unverified` mapping remains pending confirmation. Overall executor deadline retains `504/execution_deadline`. All messages are fixed and omit Redis errors, keys, prompts and raw provider data. Cancellation remains cancellation.
 
 ## 10. Implementation roadmap after architecture acceptance
 

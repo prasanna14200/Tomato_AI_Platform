@@ -44,6 +44,14 @@ These are design commitments, not implemented production behavior. Deployment an
 - Cancellation or partial failure disables the team, revokes an already-issued key when possible, and removes only local routing/evaluation installations. An initialized budget state remains for reconciliation; it is not used as proof of a usable key unless initialization was confirmed and key issuance succeeds.
 - Public chat RPM admission, public budget reservation/checking, accounting failure mapping and `accounting_enforcement_active=true` are not added in Stage 4.9. Evaluation provisioning is distinct from request-time financial enforcement and must not be reported as such.
 
+## Stage 4.10 source integration
+
+- Stage 4.10 integrates trusted injected RPM and accounting dependencies after authentication. Production bootstrap keeps `accounting_enforcement_active=False`.
+- RPM admission occurs once per authenticated request and is keyed by `AuthenticatedTeam.key_id`; retries and fallbacks do not add another client admission.
+- Missing policy, missing state, Redis failure and ambiguous accounting fail closed. When enforcement is active, static chat execution cannot silently bypass the routed accounting executor.
+- No normal-team policy, unlimited budget, provider/model acceptance field or environment activation flag is invented. Operational activation remains externally gated.
+- Insufficient modeled budget internally remains `INSUFFICIENT` and is temporarily exposed through the existing safe `503/accounting_unavailable` mapping. A dedicated `402/budget_exhausted` contract is not invented and remains organizer-confirmation pending.
+
 ## Stage 4.6 standalone provider-attempt accounting
 
 - Stage 4.6 adds only RESERVED -> IN_FLIGHT and RESERVED -> RELEASED transitions. IN_FLIGHT means a newly confirmed ownership-safe execution authorization, not proof of provider receipt or billing. Existing IN_FLIGHT evidence does not authorize provider invocation, and the same transition ID is retained across retries.

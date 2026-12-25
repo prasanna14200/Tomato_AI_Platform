@@ -7,6 +7,10 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
+from services.gateway.accounting.rate_limit import (
+    RateLimitDeniedError,
+    RateLimitUnavailableError,
+)
 from services.gateway.api.chaos import ChaosAuthorizationError
 from services.gateway.api.schemas import ErrorDetail, ErrorResponse
 from services.gateway.chat.errors import ChatConfigurationError, ChatRequestError
@@ -23,9 +27,11 @@ from services.gateway.providers.errors import (
 )
 from services.gateway.routing.chaos import ChaosDirectiveError
 from services.gateway.routing.executor import (
+    ExecutionAccountingError,
     ExecutionAuthorizationError,
     ExecutionCleanupError,
     ExecutionDeadlineError,
+    ExecutionInsufficientBudgetError,
     ExecutionUnavailableError,
 )
 
@@ -136,7 +142,44 @@ async def chaos_authorization_error_handler(
     )
 
 
+async def rate_limit_denied_error_handler(
+    _request: Request, exc: RateLimitDeniedError
+) -> JSONResponse:
+    return _error(
+        429,
+        message="Per-key request limit exceeded.",
+        type_="rate_limit_error",
+        code="rpm_exceeded",
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+async def rate_limit_unavailable_error_handler(
+    _request: Request, _exc: RateLimitUnavailableError
+) -> JSONResponse:
+    return _error(
+        503,
+        message="Request accounting unavailable.",
+        type_="service_unavailable",
+        code="accounting_unavailable",
+    )
+
+
 async def execution_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, ExecutionInsufficientBudgetError):
+        return _error(
+            503,
+            message="Provider attempt accounting unavailable.",
+            type_="service_unavailable",
+            code="accounting_unavailable",
+        )
+    if isinstance(exc, ExecutionAccountingError):
+        return _error(
+            503,
+            message="Provider attempt accounting unavailable.",
+            type_="service_unavailable",
+            code="accounting_unavailable",
+        )
     if isinstance(exc, ExecutionAuthorizationError):
         return _error(
             403,
@@ -172,7 +215,11 @@ def install_chat_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ProviderError, provider_error_handler)
     app.add_exception_handler(ChaosDirectiveError, chaos_directive_error_handler)
     app.add_exception_handler(ChaosAuthorizationError, chaos_authorization_error_handler)
+    app.add_exception_handler(RateLimitDeniedError, rate_limit_denied_error_handler)
+    app.add_exception_handler(RateLimitUnavailableError, rate_limit_unavailable_error_handler)
     for error_type in (
+        ExecutionAccountingError,
+        ExecutionInsufficientBudgetError,
         ExecutionAuthorizationError,
         ExecutionDeadlineError,
         ExecutionCleanupError,

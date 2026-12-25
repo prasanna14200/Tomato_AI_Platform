@@ -97,6 +97,10 @@ The gateway validates and fetches the first provider chunk before sending HTTP 2
 
 Evaluation budget provisioning is not evidence that public chat calls are financially enforced. Stage 4.10 must integrate per-key RPM and per-attempt budget checks and map authorization/accounting failures before provider I/O. Live streaming usage compatibility must first be accepted separately for each provider/model; unverified targets must remain ineligible for accounting-enabled calls.
 
+Stage 4.10 source integration adds trusted injected seams for one RPM admission per authenticated chat request and for routed attempt accounting. The public bootstrap remains disabled and creates no normal-team limits or accounting eligibility. Trusted compositions must supply RPM policy, accounting dependencies and provider/model eligibility explicitly. Missing policy or eligibility fails closed and no accounting-free provider fallback is permitted in enforced mode. This is source integration only; production activation also requires normal-team provisioning, durable recovery, deployment-ingress verification, trusted pricing and provider/model live usage acceptance.
+
+Insufficient modeled budget is temporarily surfaced through the existing safe `503/accounting_unavailable` contract. The dedicated `402/budget_exhausted` organizer contract remains pending; source accounting preserves `INSUFFICIENT` internally and never invokes a provider.
+
 `GET /api/eval/providers` returns HTTP 200 `{"providers":["gemini","groq"]}` when those names are registered, sorted lexically; an empty registry returns `{"providers":[]}`. This envelope is a proposed assumption. Discovery reports configuration, not live availability, and does not contact providers. The authenticated public chat route accepts `X-Tomato-Chaos: fail-provider=<name>` only with evaluation hooks enabled and trusted evaluation policy membership. It skips that provider in the current request without changing shared circuit health; malformed directives return 400 and unauthorized or disabled use returns 403. The evaluation provisioning route must be restricted at deployment ingress.
 
 ## Tool calling

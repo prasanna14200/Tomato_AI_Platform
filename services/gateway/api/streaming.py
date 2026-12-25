@@ -19,7 +19,11 @@ from services.gateway.api.schemas import (
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.service import ChatService
 from services.gateway.providers.errors import ProviderError, ProviderProtocolError
-from services.gateway.routing.executor import ExecutionDeadlineError, ExecutionUnavailableError
+from services.gateway.routing.executor import (
+    ExecutionAccountingError,
+    ExecutionDeadlineError,
+    ExecutionUnavailableError,
+)
 
 STREAM_STATE_KEY = "_tomato_owned_stream_response"
 _logger = logging.getLogger("tomato.gateway")
@@ -40,7 +44,9 @@ def _frame(chunk: ChatCompletionChunk) -> bytes:
 
 
 def _terminal_error(exc: Exception) -> bytes:
-    if isinstance(exc, ProviderError):
+    if isinstance(exc, ExecutionAccountingError):
+        code, message = "accounting_unavailable", "Provider attempt accounting unavailable."
+    elif isinstance(exc, ProviderError):
         code, message = exc.code, exc.safe_message
     elif isinstance(exc, ExecutionDeadlineError):
         code, message = "execution_deadline", "Overall execution deadline expired."

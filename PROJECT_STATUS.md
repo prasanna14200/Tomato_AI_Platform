@@ -1,5 +1,16 @@
 # Project status
 
+## Stage 4.10 source gateway integration (current implementation)
+
+- **Source integration: IMPLEMENTATION PRESENT, INDEPENDENT REVIEW PENDING.** The authenticated chat route now has an injection seam for ordered RPM admission and an enforcement seam that prevents accounting-free static chat fallback.
+- **Production bootstrap: DISABLED.** `accounting_enforcement_active=False`; no normal-team limits or provider/model eligibility are inferred.
+- **RPM scope:** admitted once after authentication and trusted JSON/chaos validation, keyed by `AuthenticatedTeam.key_id`. Retries and fallbacks do not add another client RPM admission.
+- **Financial scope:** routed actual provider invocations use the existing executor accounting dependency, independent reservation/IN_FLIGHT ownership and Stage 4.7/4.8 reconciliation. Synthetic and circuit-denied candidates remain unreserved.
+- **Streaming:** existing owned-stream and usage-only evidence contracts are unchanged. `[DONE]` is not settlement evidence.
+- **Insufficient budget:** temporarily uses safe `503/accounting_unavailable`; the dedicated `402/budget_exhausted` organizer contract remains pending confirmation.
+- **Streaming cancellation closure:** actual Redis ASGI coverage verifies one RPM admission, confirmed IN_FLIGHT authorization, cancellation after provider iteration begins, no unsafe release, zero settled balance, retained held liability and zero live circuit permits.
+- **Operational gates:** normal-team billing provisioning, durable recovery authority, restricted ingress verification, source-enforced provisioning authorization, trusted pricing, approved provider/model eligibility and live streaming usage verification remain mandatory outside source integration.
+
 ## Stage 4.9 evaluation policy provisioning (current implementation)
 
 - **Source-level status: IMPLEMENTATION PRESENT, INDEPENDENT REVIEW PENDING.** Stage 4.9 validates the existing evaluation `rpm`, `budget_inr`, and `blocked_topics` fields and creates an isolated Redis team-budget state before issuing the evaluation API key.

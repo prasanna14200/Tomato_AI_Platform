@@ -14,6 +14,20 @@ WINDOW_MS = 60_000
 IDLE_TTL_SECONDS = 65
 _REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
 
+
+class RateLimitDeniedError(RuntimeError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        if type(retry_after_seconds) is not int or not 1 <= retry_after_seconds <= 60:
+            raise RedisConfigurationError from None
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__("Per-key RPM limit exceeded.")
+
+
+class RateLimitUnavailableError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("Per-key RPM admission unavailable.")
+
+
 # All argument checks and the future-clock check precede the first write. The
 # script prunes expired entries, then either returns an existing admission,
 # admits one new member, or denies without adding a member or refreshing TTL.

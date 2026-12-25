@@ -1,10 +1,18 @@
 """Authenticated Chat Completions HTTP endpoint."""
 
+import asyncio
+import inspect
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
+from services.gateway.accounting.rate_limit import (
+    RateLimitDeniedError,
+    RateLimitService,
+    RateLimitUnavailableError,
+    RatePolicy,
+)
 from services.gateway.api.chaos import authorize_chaos_header
 from services.gateway.api.schemas import ChatCompletionRequest, ChatCompletionResponse
 from services.gateway.api.streaming import STREAM_STATE_KEY, prepare_stream
@@ -14,8 +22,50 @@ from services.gateway.chat.dependencies import get_chat_service
 from services.gateway.chat.errors import ChatConfigurationError
 from services.gateway.chat.service import ChatService
 from services.gateway.providers.registry import ProviderRegistry
+from services.gateway.routing.executor import ExecutionAccountingError
 
 router = APIRouter()
+
+
+async def _admit_authenticated_request(
+    application_state,
+    team: AuthenticatedTeam,
+) -> None:
+    if not getattr(application_state, "accounting_enforcement_active", False):
+        return
+    service = getattr(application_state, "rate_limit_service", None)
+    resolver = getattr(application_state, "rpm_policy_resolver", None)
+    if type(service) is not RateLimitService:
+        raise RateLimitUnavailableError
+    policy = None
+    if callable(resolver):
+        result = resolver(team)
+        if inspect.isawaitable(result):
+            result = await result
+        policy = result
+    else:
+        eval_store = getattr(application_state, "eval_policy_store", None)
+        from services.gateway.api.eval_hooks import EvaluationPolicyStore
+
+        if isinstance(eval_store, EvaluationPolicyStore):
+            eval_policy = eval_store.get(team.team_id)
+            if eval_policy is not None:
+                policy = RatePolicy(eval_policy.rpm)
+    if type(policy) is not RatePolicy:
+        raise RateLimitUnavailableError
+    request_id = service.new_request_id()
+    try:
+        decision = await service.admit(team, policy, request_id)
+    except asyncio.CancelledError:
+        raise
+    except BaseException:
+        raise RateLimitUnavailableError from None
+    if type(decision.admitted) is not bool:
+        raise RateLimitUnavailableError
+    if not decision.admitted:
+        if decision.retry_after_seconds is None:
+            raise RateLimitUnavailableError
+        raise RateLimitDeniedError(decision.retry_after_seconds)
 
 
 @router.post("/v1/chat/completions", response_model=ChatCompletionResponse)
@@ -44,6 +94,10 @@ async def create_chat_completion(
         for name, _ in raw_headers
     ):
         raise ChatConfigurationError
+    if getattr(application_state, "accounting_enforcement_active", False):
+        if not isinstance(service, ChatService) or not service._strict_routing:
+            raise ExecutionAccountingError
+    await _admit_authenticated_request(application_state, team)
     execution_kwargs = None
     if isinstance(service, ChatService) and service._strict_routing:
         state["_tomato_execution_evidence"] = {"attempts": [], "synthetic": []}
