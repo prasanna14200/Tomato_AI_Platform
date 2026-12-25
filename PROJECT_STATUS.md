@@ -1,5 +1,15 @@
 # Project status
 
+## Stage 5.2 trusted guardrail policy contracts (current implementation)
+
+- Stage 5.2 adds immutable guardrail policy snapshots and server-side resolver contracts only.
+- Existing `EvaluationPolicy.blocked_topics` can be adapted into a team-bound normalized snapshot.
+- Missing, explicitly empty and unavailable policies are distinct.
+- Policy identity is derived from team, source version, normalization mode and normalized restrictions.
+- The process-local `EvaluationPolicyStore` remains non-durable and must not be treated as a global policy identity source.
+- No blocked-topic rejection, PII detection, output guardrail, cache, streaming guardrail or public policy activation was added.
+- Production financial activation remains disabled.
+
 ## Stage 5.1 guardrail and cache architecture (proposed)
 
 - Stage 5.1 is documentation-only. No guardrail, cache, moderation or PII source code is implemented.

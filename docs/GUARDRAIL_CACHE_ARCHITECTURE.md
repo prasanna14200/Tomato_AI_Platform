@@ -4,6 +4,10 @@
 roadmap, policy contract or implementation specification. No Stage 5 source code,
 configuration field or production activation is included.
 
+Stage 5.2 implementation now adds immutable, team-bound policy snapshots and
+trusted resolver contracts. It does not add enforcement, PII detection, cache
+storage or public activation.
+
 ## Purpose and scope
 
 Stage 5 should add a bounded, auditable policy boundary around provider I/O and

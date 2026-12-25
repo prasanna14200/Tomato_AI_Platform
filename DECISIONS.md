@@ -24,6 +24,9 @@ These are design commitments, not implemented production behavior. Deployment an
 - The initial cache is exact-match and excludes streaming, tools, evaluation-bypass requests, PII-sensitive requests, failed or uncertain results and requests with missing versions.
 - A 300-second TTL and 64 KiB entry bound are proposed engineering recommendations, not approved defaults.
 - Guarded streaming is unsupported until buffering, incremental inspection or an approved alternate contract is selected.
+- Stage 5.2 implemented immutable `GuardrailPolicySnapshot`, validated `GuardrailPolicyVersion`, normalized topic tuples and server-side resolver contracts only.
+- `EvaluationGuardrailPolicyResolver` adapts the existing process-local `EvaluationPolicyStore`; its process-local state is not durable cache-policy provenance.
+- Policy identity is derived from team, source version, normalization mode and effective normalized restrictions; it changes when restrictions change and deduplicates equivalent normalized topics.
 - RPM precedes input guardrails for authenticated, schema-valid requests; later guardrail rejection remains RPM-neutral from the provider-accounting perspective.
 - A trusted evaluation cache bypass skips lookup and population but never bypasses authentication, RPM, guardrails or financial authorization.
 
