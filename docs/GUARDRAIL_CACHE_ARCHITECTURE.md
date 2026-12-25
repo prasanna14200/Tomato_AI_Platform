@@ -1,0 +1,414 @@
+# Stage 5.1 guardrail and cache architecture
+
+**Status:** Proposed architecture only. This is not an organizer-approved Stage 5
+roadmap, policy contract or implementation specification. No Stage 5 source code,
+configuration field or production activation is included.
+
+## Purpose and scope
+
+Stage 5 should add a bounded, auditable policy boundary around provider I/O and
+an exact-match cache for eligible non-streaming responses. It must not weaken
+authentication, team isolation, RPM, routing, provider accounting or SSE
+lifecycle guarantees.
+
+Stage 4 remains source-integrated but not operationally activated:
+
+- public `accounting_enforcement_active=False`;
+- live Gemini/Groq usage compatibility is pending;
+- normal-team billing provisioning and durable financial recovery are pending;
+- the public insufficient-budget contract remains temporary;
+- evaluation provisioning remains behind restricted external ingress.
+
+## Proposed roadmap
+
+The proposed decomposition is:
+
+1. **5.1 Guardrail and cache architecture**: shared trust boundaries, versions,
+   identity and failure modes.
+2. **5.2 Trusted guardrail policy contracts**: immutable policy types, policy
+   versions and a server-side policy resolver.
+3. **5.3 Input blocked-topic enforcement**: compatibility with existing
+   `EvaluationPolicy.blocked_topics`.
+4. **5.4 PII detection and protection**: proposed local input/output detector.
+5. **5.5 Output guardrails**: pre-delivery validation and safe rejection.
+6. **5.6 Cache identity and tenant isolation**: canonical exact-match keying.
+7. **5.7 Redis cache storage and TTL**: bounded storage and failure behavior.
+8. **5.8 Cache eligibility and invalidation**: conservative cacheability rules.
+9. **5.9 Streaming compatibility and evaluation bypass**: separate streaming
+   policy and explicit evaluation bypass.
+10. **5.10 Gateway integration**: ordered request lifecycle and operational gates.
+
+This is a dependency-ordered proposal, not an organizer-approved plan. PII and
+output validation are separate policy concerns, while cache work depends on
+stable policy, prompt and routing versions. Streaming should remain unsupported
+until output validation has a safe contract.
+
+## Trust and policy resolution
+
+The policy source must be server-side. Chat requests and headers must not supply:
+
+- blocked topics;
+- PII policy;
+- policy mode or threshold;
+- cache identity;
+- cache bypass;
+- provider/model eligibility;
+- routing or price versions.
+
+The existing `EvaluationPolicy` is a compatibility source:
+
+- `rpm`;
+- `budget_minor`;
+- immutable `blocked_topics`;
+- policy version.
+
+Its topic strings are bounded to 32 nonblank strings of at most 100 characters.
+This stored tuple is not a moderation classifier and must not be interpreted as
+one.
+
+Recommended Stage 5.2 contracts, subject to approval:
+
+- `GuardrailPolicyVersion`: stable opaque version.
+- `BlockedTopicPolicy`: immutable tuple plus normalization mode.
+- `PIIPolicy`: detected categories, input action and output action.
+- `CachePolicy`: eligibility mode, entry scope and retention limit.
+- `PolicySnapshot`: team, policy versions and provenance.
+
+Every request should resolve one immutable snapshot before guardrail, cache or
+provider work. Policy replacement must not mutate an in-progress snapshot.
+
+## Blocked-topic matching
+
+The initial implementation should use deterministic normalized matching, not
+semantic moderation:
+
+1. Strict UTF-8 text.
+2. Unicode NFKC normalization.
+3. Trim and collapse whitespace.
+4. Unicode case folding.
+5. Exact phrase or escaped literal matching over normalized text.
+
+No substring, transliteration, stemming, synonym or model-based interpretation
+is guaranteed in this initial design.
+
+Known limitations include:
+
+- false positives from short common phrases;
+- false negatives from typos, reordered words, aliases and obfuscated text;
+- Unicode lookalike characters after permitted normalization;
+- no semantic or intent understanding;
+- no multilingual agreement unless separately tested and versioned.
+
+Policy mismatch must produce a fixed safe error. The response must not echo the
+blocked phrase or matched text.
+
+Input guardrail rejection must occur before provider I/O, RPM admission in
+enforced deployments, cache lookup, routing and financial reservation. It should
+not consume the provider attempt or create an accounting hold.
+
+The exact public status and error code require organizer approval. Proposed local
+defaults are not adopted here.
+
+## PII policy
+
+Proposed initial PII detection is deterministic and local:
+
+- validated labels for common identifiers;
+- explicit regex or parser evidence;
+- no paid third-party moderation dependency;
+- no provider call for classification;
+- confidence thresholds only if explicitly versioned and reviewed.
+
+Detection is not proof of identity or completeness.
+
+Masking and rejection are separate policy modes:
+
+- **Reject**: fail before provider I/O or cache lookup.
+- **Mask**: replace identified spans with fixed placeholders and record an
+  immutable `pii_action` in policy evidence.
+- **Pass**: permitted only by an explicit policy; not the default.
+
+Masking must not change the cache key ambiguously: the provider request and
+cache identity must use the same approved canonical representation. Raw PII must
+not be written to cache keys, logs, traces or prompt telemetry.
+
+Output validation must happen before delivery. A rejected output retains any
+provider expenditure already incurred and must not erase or settle against
+uncertain usage. Cache population is prohibited for guardrail-rejected or
+uncertain output.
+
+Guardrail detector failure should fail closed for enforcement-enabled requests,
+unless a separately approved fail-open mode exists. Fail-open must not be the
+default and must not be implied by missing configuration.
+
+## Request lifecycle
+
+Recommended request lifecycle:
+
+1. Authenticate the team.
+2. Validate the strict chat request.
+3. Parse and authorize the chaos directive.
+4. When enforcement is enabled, perform one RPM admission.
+5. Resolve an immutable guardrail policy snapshot.
+6. Apply input guardrails.
+7. Resolve prompt and routing policy.
+8. Determine cache eligibility.
+9. Perform exact cache lookup.
+10. On cache miss, select and authorize provider/model/routing.
+11. Reserve and confirm independent attempt accounting.
+12. Invoke the provider.
+13. Reconcile actual usage and financial liability.
+14. Apply output guardrails before client delivery.
+15. Populate cache only for eligible, complete and guarded results.
+16. Return JSON or SSE.
+
+RPM precedes input guardrails for authenticated, schema-valid requests because
+this is the accepted Stage 4.10 request boundary: authentication and request/
+chaos validation complete, then one key-scoped RPM admission occurs, before
+provider or financial work. This makes the RPM decision independent of later
+guardrail outcomes and prevents provider/RPM policy from being supplied by the
+client. It also means a later guardrail rejection consumes the one valid
+authenticated request admission.
+
+Malformed requests are rejected before RPM admission. An explicitly blocked
+input guardrail runs after RPM admission and therefore must not create provider
+financial authorization or a cache entry.
+
+Provider reservations must not occur for input or cache-hit guardrail decisions.
+
+## Exact-match cache
+
+The initial cache is exact-match only. No semantic embedding, similarity search
+or nearest-neighbor lookup is allowed.
+
+The canonical key should be a versioned SHA-256 identity over:
+
+- team ID;
+- prompt version;
+- provider identity;
+- exact concrete model ID;
+- canonicalized message representation;
+- `temperature`;
+- `top_p`;
+- `max_tokens` and `max_completion_tokens`;
+- tool declarations and tool choice;
+- response format;
+- routing policy version;
+- guardrail policy version;
+- PII input transformation version;
+- cache format version.
+
+Do not include the API key, key ID, credential digest or response.
+
+SHA-256 is an identity function, not encryption. It does not protect the
+prompt or response. Sensitive content must not be retained merely because the
+key is hashed.
+
+Tenant isolation requires the trusted team identity to be bound into the key
+and independently validated against cached-entry ownership. A matching hash
+without a matching team/entry binding is not a cache hit.
+
+The identity must include every response-affecting parameter. It must use the
+actual resolved concrete provider and model, not an unresolved `auto` label or
+a primary target that was not selected. If routing or fallback changes the actual
+target, a cache entry may be stored only under the identity of that actual
+provider/model and only for an eligible, complete, guarded response.
+
+Fallback responses must not be stored under a primary-provider identity. If the
+actual provider/model cannot be safely resolved or pinned, cache lookup and
+population are bypassed. Missing prompt, routing, guardrail or cache-format
+versions make the request ineligible.
+
+The key namespace should be isolated by team and cache type. A proposed shape is:
+
+`tomato:m3:v1:cache:{team:<team_id>}:completion:<sha256>`
+
+The exact namespace is implementation design, not organizer approval.
+
+Canonicalization must reject or disable caching when:
+
+- schema-normalization is ambiguous;
+- tool arguments are noncanonical;
+- prompt version is missing;
+- routing policy version is missing;
+- guardrail policy version is missing;
+- provider/model is not an exact concrete target;
+- response metadata depends on wall clock or provider generation state.
+
+## Cache entry contract
+
+An entry should contain only:
+
+- canonical key version;
+- team ID;
+- provider/model;
+- guarded normalized response;
+- guardrail policy and result versions;
+- prompt/policy generations;
+- creation time;
+- bounded payload size;
+- cache format version.
+
+Do not cache raw credentials, provider response headers, raw provider bodies,
+internal Redis keys, attempt records or financial evidence.
+
+The initial bounded TTL is proposed as 300 seconds. This is a provisional
+engineering default, not organizer approval. It also requires bounded entry size,
+for example 64 KiB, and Redis `noeviction` or equivalent operator controls.
+The actual TTL and size must be approved before implementation.
+
+## Cache failures and corruption
+
+Cache read failure should fail open to provider execution only when caching is
+optional and the financial/routing path remains intact. It must not weaken
+guardrail, authentication or accounting enforcement.
+
+Cache write failure must not change the provider response. It should not retry
+financial operations or open a provider attempt.
+
+Corrupt entries must be treated as misses and removed with a fixed safe
+diagnostic. Key/value mismatch, invalid response shape, missing versions or
+unexpected team/provider metadata prevents use.
+
+Corrupt-entry cleanup must be conditional: compare the entry's canonical key,
+team, format version and current generation before deleting it, or use a
+generation-fenced Redis operation. Cleanup must not delete a concurrently
+replaced valid entry.
+
+Cache expiration and eviction must not mutate held, settled or uncertain
+financial records.
+
+A cache hit creates no provider attempt evidence, reservation, IN_FLIGHT
+transition, usage record or expenditure. It must not fabricate historical
+provider usage or present cached usage as current provider usage.
+
+## Cache eligibility
+
+Conservative initial exclusions:
+
+- streaming requests;
+- tool-call requests or tool-call responses;
+- evaluation workloads unless explicit trusted bypass and isolation are approved;
+- personalized or PII-containing requests;
+- guardrail-rejected requests;
+- failed provider responses;
+- incomplete or malformed responses;
+- missing usage if provider accounting requires usage;
+- uncertain usage or reconciliation;
+- missing prompt, routing, provider/model or guardrail versions;
+- non-repeatable response formats or provider metadata;
+- requests where cache population would expose cross-team content.
+
+Trusted evaluation cache bypass means skipping cache lookup and cache population
+and executing the normal provider path. It does not bypass authentication,
+RPM admission, input/output guardrails, provider eligibility or required
+financial authorization. The bypass privilege must be server-issued and
+identity-bound; chat fields and headers cannot set it.
+
+Evaluation workers should explicitly request cache bypass. This is compatible
+with the existing architecture, which already requires explicit model/prompt
+versions and controlled cache bypass.
+
+## Streaming tradeoffs
+
+### Full-response buffering
+
+Pros:
+
+- complete output guardrail validation;
+- no token delivery before final safety decision;
+- simpler cache eligibility.
+
+Cons:
+
+- changes streaming latency and memory use;
+- requires output guardrail before `[DONE]`;
+- must preserve cancellation and financial reconciliation;
+- cannot stream during provider execution.
+
+### Incremental inspection
+
+Pros:
+
+- preserves low latency;
+- detects local PII or blocked output during generation.
+
+Cons:
+
+- no final proof until stream completion;
+- output can be retracted only before first delivery;
+- partial provider text may already be disclosed;
+- provider retry must stop after commitment.
+
+### Unsupported guarded streaming
+
+The recommended initial posture is to reject guarded streaming requests with a
+fixed safe contract until output validation semantics are approved. This avoids
+silent partial disclosure and preserves existing financial liability and SSE
+ownership. Unguarded streaming remains a separate, explicitly non-guardrail
+operational mode.
+
+No proposal should weaken existing `[DONE]`, cancellation, usage, reconciliation
+or post-commit SSE error behavior.
+
+## Security and privacy risks
+
+- Cross-team cache leakage.
+- Prompt or response PII retention.
+- Cache key collision or incorrect canonicalization.
+- Stale cache after policy, model or prompt generation change.
+- Cache poisoning.
+- Logging provider text or guardrail matches.
+- Guardrail detector failure or silent bypass.
+- Evaluation identity overriding normal-team policy.
+- Cache reads before authentication or RPM.
+- Financial state mutation through cache operations.
+- Redis eviction or outage causing unsafe cache assumptions.
+- Memory amplification through oversized cache values.
+- Tool calls or personalized data being cached incorrectly.
+
+## Operational blockers and approval decisions
+
+Unresolved organizer requirements:
+
+- block-topic matching contract;
+- PII categories and mask/reject policy;
+- output guardrail contract;
+- public guardrail error codes;
+- cache enablement;
+- cache TTL;
+- cache entry size;
+- evaluation cache bypass policy;
+- cache storage and encryption;
+- live provider streaming guardrails;
+- provider/model eligibility;
+- normal-team guardrail and cache policies;
+- token or prompt retention limits;
+- organizer-confirmed RPM behavior before or after guardrail rejection.
+
+Unresolved Stage 4 production blockers remain independently applicable:
+
+- trusted provisioning authority;
+- restricted ingress verification;
+- durable financial recovery;
+- trusted pricing;
+- live provider usage compatibility;
+- public accounting activation.
+
+## Proposed Stage 5.2 scope
+
+Stage 5.2 should implement trusted policy contracts only:
+
+- immutable policy snapshot types;
+- policy resolver interfaces;
+- blocked-topic policy validation;
+- policy version identity;
+- deterministic normalized matching contract;
+- fixed safe error types;
+- no provider I/O;
+- no cache implementation;
+- no PII detector implementation;
+- no financial or public activation.
+
+Stage 5.2 requires developer approval of the blocked-topic semantics and policy
+version source before implementation.

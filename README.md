@@ -101,6 +101,14 @@ Stage 4.10 source integration adds trusted injected seams for one RPM admission 
 
 Insufficient modeled budget is temporarily surfaced through the existing safe `503/accounting_unavailable` contract. The dedicated `402/budget_exhausted` organizer contract remains pending; source accounting preserves `INSUFFICIENT` internally and never invokes a provider.
 
+## Proposed Stage 5.1 guardrails and cache
+
+Stage 5.1 is architecture documentation only. [The proposed guardrail and cache architecture](docs/GUARDRAIL_CACHE_ARCHITECTURE.md) describes deterministic blocked-topic matching, proposed local PII policy, output validation, exact-match team-isolated cache identity and conservative cache eligibility. It is not an implementation or organizer-approved contract.
+
+No guardrail or cache source code is active. Public accounting remains disabled. Guarded streaming is unsupported until an approved complete-output or incremental-inspection contract exists. The proposed 300-second TTL and 64 KiB cache-entry bound require developer approval; they are not current defaults.
+
+The proposed Stage 5.1 lifecycle performs RPM admission after authentication/request/chaos validation and before input guardrails. Evaluation cache bypass, if enabled later, skips cache lookup/population only; it never bypasses authentication, RPM, guardrails or required accounting. Cache hits create no provider attempt or expenditure evidence.
+
 `GET /api/eval/providers` returns HTTP 200 `{"providers":["gemini","groq"]}` when those names are registered, sorted lexically; an empty registry returns `{"providers":[]}`. This envelope is a proposed assumption. Discovery reports configuration, not live availability, and does not contact providers. The authenticated public chat route accepts `X-Tomato-Chaos: fail-provider=<name>` only with evaluation hooks enabled and trusted evaluation policy membership. It skips that provider in the current request without changing shared circuit health; malformed directives return 400 and unauthorized or disabled use returns 403. The evaluation provisioning route must be restricted at deployment ingress.
 
 ## Tool calling

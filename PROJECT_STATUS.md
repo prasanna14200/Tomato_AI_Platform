@@ -1,5 +1,16 @@
 # Project status
 
+## Stage 5.1 guardrail and cache architecture (proposed)
+
+- Stage 5.1 is documentation-only. No guardrail, cache, moderation or PII source code is implemented.
+- The repository has no organizer-approved Stage 5 substage or implementation contract.
+- Proposed Stage 5.2 scope is trusted policy contracts and blocked-topic normalization; it remains pending developer approval.
+- The proposed architecture preserves team isolation, exact-match caching, provider-independent policy versions and existing Stage 4 financial/cancellation guarantees.
+- Streamed guarded responses are unsupported until a complete-buffering or incremental-inspection contract is approved.
+- Proposed 300-second cache TTL and 64 KiB entry bound are engineering recommendations, not approved defaults.
+- RPM precedes input guardrails for authenticated schema-valid requests; trusted evaluation cache bypass skips lookup/population but not authentication, RPM, guardrails or accounting.
+- Public financial enforcement, live Gemini/Groq usage verification and other Stage 4 operational gates remain unchanged.
+
 ## Stage 4.10 source gateway integration (current implementation)
 
 - **Source integration: IMPLEMENTATION PRESENT, INDEPENDENT REVIEW PENDING.** The authenticated chat route now has an injection seam for ordered RPM admission and an enforcement seam that prevents accounting-free static chat fallback.

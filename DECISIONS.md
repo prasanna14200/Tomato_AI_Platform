@@ -13,6 +13,20 @@
 
 These are design commitments, not implemented production behavior. Deployment and provider assumptions remain unresolved in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
+## Proposed Stage 5.1 guardrail and cache architecture
+
+- Stage 5.1 is architecture-only. It does not implement moderation, PII, cache storage or cache invalidation.
+- The proposed initial policy is deterministic normalized literal matching over immutable `EvaluationPolicy.blocked_topics`. It is not comprehensive semantic moderation.
+- A proposed local PII detector may reject or mask input/output, but masking and rejection actions require organizer approval.
+- Input guardrail rejection must precede provider I/O, accounting reservation and cache population.
+- Output rejection preserves provider expenditure and never erases uncertain liability.
+- Cache identity must include team, prompt/model/provider, generation parameters, prompt/routing/guardrail versions and a cache format version.
+- The initial cache is exact-match and excludes streaming, tools, evaluation-bypass requests, PII-sensitive requests, failed or uncertain results and requests with missing versions.
+- A 300-second TTL and 64 KiB entry bound are proposed engineering recommendations, not approved defaults.
+- Guarded streaming is unsupported until buffering, incremental inspection or an approved alternate contract is selected.
+- RPM precedes input guardrails for authenticated, schema-valid requests; later guardrail rejection remains RPM-neutral from the provider-accounting perspective.
+- A trusted evaluation cache bypass skips lookup and population but never bypasses authentication, RPM, guardrails or financial authorization.
+
 ## Stage 4.4 exact modeled attempt costs
 
 - Final review confirmed that direct construction of `EstimatedRequestCost` needs strict field-type and output-source validation. The constructor now rejects invalid objects with a fixed safe error; only `estimate_request_cost()` derives a result from request, estimate and snapshot together. A direct caller can still supply a semantically unrelated but valid cost because the result does not store its pricing snapshot; future financial integration must use the factory and bind the snapshot to the actual invoked target and durable price version.
