@@ -55,6 +55,12 @@ The script also rejects wrong argument counts and pre-existing sets above 10,000
 
 The default unit tests validate Python contracts using scripted replies; they do not execute Lua. To run the actual script against isolated local keys after starting the Compose service above, use the same `RUN_REDIS_INTEGRATION=1` and `REDIS_TEST_URL` variables, then run `.\.venv\Scripts\python.exe -m pytest -q tests/integration/test_rate_limit_real.py`. The real test does not flush the database or other keys.
 
+### Exact modeled attempt costs (Stage 4.4)
+
+`AttemptCost` stores a **nonnegative per-attempt** amount as canonical integer units of `10^-24` INR. Storage accepts at most 38 ASCII digits; exact Decimal input accepts at most 128 coefficient digits. Prices are trusted INR per million tokens; integer multiplication yields exact costs without float arithmetic or rounding. Estimated cost uses the existing request-size heuristic and identifies whether its output allowance came from `max_tokens`, `max_completion_tokens`, or the default of 256. That default is not sent as a provider generation limit or guaranteed spending ceiling. Actual cost uses only explicit validated prompt and completion usage. Missing pricing or usage is never treated as zero, and inconsistent totals fail safely. Neither calculation reserves or settles a budget.
+
+### Running the gateway
+
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn services.gateway.main:app --host 127.0.0.1 --port 8000
 Invoke-RestMethod http://127.0.0.1:8000/health/live
