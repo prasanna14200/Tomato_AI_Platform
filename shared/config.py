@@ -7,11 +7,18 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True
+    )
 
     app_env: str = "development"
     database_url: SecretStr | None = None
     redis_url: SecretStr | None = None
+    enable_redis_foundation: bool = False
+    redis_connect_timeout_seconds: str = "2"
+    redis_operation_timeout_seconds: str = "2"
+    redis_max_connections: str = "16"
+    redis_accounting_namespace: str = "tomato:m3:v1"
     gemini_api_key: SecretStr | None = None
     gemini_model: str | None = None
     gemini_model_capabilities_json: str | None = None

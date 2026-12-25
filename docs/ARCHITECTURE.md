@@ -1,6 +1,8 @@
 # Architecture
 
-The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Gateway bootstrap, provider adapters, internal team-key authentication, and a chat endpoint with JSON and SSE responses exist. Production routing and the other services remain pending. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
+The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Gateway bootstrap, provider adapters, internal team-key authentication, and a chat endpoint with JSON and SSE responses exist. Stage 3.10 integrates trusted routing and resilience with mock-provider verification; durable production state and live provider verification remain pending. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
+
+Stage 4.1 proposes the separate [M3 budget and rate-limiting architecture](BUDGET_ARCHITECTURE.md). Stage 4.2 adds optional application-scoped Redis connectivity, versioned key builders and bounded trusted Lua execution. RPM, reservation, reconciliation and durable-ledger behavior remain design only; no accounting enforcement exists yet.
 
 ## Boundaries and communication
 
@@ -17,7 +19,7 @@ PostgreSQL with pgvector is planned for durable records and vectors; Redis for o
 
 ## Future full request lifecycle
 
-Authenticate team key; resolve policy and prompt; apply rate/budget checks and guardrails; select model/provider; check team-isolated cache; call provider with bounded retry/fallback policy; validate output; account for actual usage; emit sanitized versioned trace event; return OpenAI-compatible response or SSE stream. Stage 2.6 implements only authentication, deterministic model selection, capability validation, one provider completion, and response serialization.
+Authenticate team key; resolve policy and prompt; apply rate/budget checks and guardrails; select model/provider; check team-isolated cache; call provider with bounded retry/fallback policy; validate output; account for actual usage; emit sanitized versioned trace event; return OpenAI-compatible response or SSE stream. Stage 3.10 covers authentication, trusted routing, capability validation, bounded resilience and JSON/SSE delivery with mock-provider evidence. Rate limiting, budgets, financial settlement, caching, guardrails and durable tracing remain future work.
 
 ## Stage 3.1 routing contracts and candidate boundary
 

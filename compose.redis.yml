@@ -1,0 +1,21 @@
+services:
+  accounting-redis:
+    image: redis:7.4.12-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "127.0.0.1:6379:6379"
+    mem_limit: 256m
+    volumes:
+      - accounting_redis_data:/data
+
+volumes:
+  accounting_redis_data:

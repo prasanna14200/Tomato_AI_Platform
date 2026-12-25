@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sys
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import fields
@@ -41,6 +42,7 @@ from services.gateway.routing.repository import (
 )
 from services.gateway.routing.router import CandidateDiscovery
 from shared.config import Settings
+from shared.redis.client import RedisClientProtocol, RedisFoundation, RedisOptions
 
 _logger = logging.getLogger("tomato.gateway")
 
@@ -113,6 +115,7 @@ def create_app(
     model_resolver: ModelResolver | None = None,
     chat_service: ChatService | None = None,
     http_client: httpx.AsyncClient | None = None,
+    redis_client: RedisClientProtocol | None = None,
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
     provider_capabilities: Mapping[str, Mapping[str, ModelCapabilities]] | None = None,
     team_defaults: Mapping[str, ResolvedTarget] | None = None,
@@ -134,6 +137,11 @@ def create_app(
     if http_client is not None and client_factory is not None:
         raise ValueError("provide either http_client or client_factory")
     configuration = settings if settings is not None else Settings()
+    if redis_client is not None and not configuration.enable_redis_foundation:
+        raise ValueError("Redis client requires enabled foundation")
+    redis_options = (
+        RedisOptions.from_settings(configuration) if configuration.enable_redis_foundation else None
+    )
     if configuration.routing_config_file not in (None, ""):
         if any(
             item is not None
@@ -172,6 +180,7 @@ def create_app(
     async def lifespan(application: FastAPI):
         client = http_client
         owns_client = client is None
+        redis_foundation = None
         try:
             if client is None:
                 client = (client_factory or _new_client)()
@@ -297,12 +306,32 @@ def create_app(
                         _logger.error("Unregistered evaluation default; provisioning unavailable")
                         configured_target = None
                 application.state.eval_default_target = configured_target
+            if redis_options is not None:
+                redis_foundation = (
+                    RedisFoundation(redis_options, redis_client, owns_client=False)
+                    if redis_client is not None
+                    else RedisFoundation.create(redis_options)
+                )
+                await redis_foundation.check_connectivity()
+            application.state.redis_foundation = redis_foundation
+            application.state.accounting_enforcement_active = False
             yield
         finally:
             application.state.chat_service = None
             application.state.auth_service = None
-            if owns_client and client is not None:
-                await client.aclose()
+            application.state.redis_foundation = None
+            failure_active = sys.exc_info()[0] is not None
+            try:
+                if redis_foundation is not None:
+                    try:
+                        await redis_foundation.aclose()
+                    except Exception:
+                        _logger.error("Redis cleanup failed; infrastructure_unavailable")
+                        if not failure_active:
+                            raise
+            finally:
+                if owns_client and client is not None:
+                    await client.aclose()
 
     application = GatewayApplication(title="Tomato AI Gateway", lifespan=lifespan)
     install_auth_error_handler(application)

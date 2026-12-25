@@ -23,6 +23,28 @@ With no routing file, the module-level app retains the earlier static resolver f
 
 ## Gateway
 
+### Local Redis foundation (Stage 4.2)
+
+Redis is optional and disabled by default. When `ENABLE_REDIS_FOUNDATION=true`, the gateway validates `REDIS_URL` and bounded settings, creates one pooled async client in lifespan, and requires a successful `PING` at startup. It closes only its own client. `GET /health/ready` still describes bootstrap readiness; a connected Redis client does **not** mean RPM or budget enforcement is active. The public chat path does not use Redis in Stage 4.2.
+
+Use a local Docker daemon and the dedicated, localhost-bound Redis service:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e '.[dev]'
+docker compose -f compose.redis.yml up -d
+docker compose -f compose.redis.yml exec -T accounting-redis redis-cli PING
+# In private .env, set REDIS_URL=redis://127.0.0.1:6379/0 and ENABLE_REDIS_FOUNDATION=true
+.\.venv\Scripts\python.exe -m pytest -q tests/unit/test_redis_foundation.py tests/unit/test_redis_lifespan.py
+$env:RUN_REDIS_INTEGRATION = '1'
+$env:REDIS_TEST_URL = 'redis://127.0.0.1:6379/0'
+.\.venv\Scripts\python.exe -m pytest -q tests/integration/test_redis_real.py
+Remove-Item Env:RUN_REDIS_INTEGRATION
+Remove-Item Env:REDIS_TEST_URL
+docker compose -f compose.redis.yml down
+```
+
+The Compose service uses Redis 7.4, a 128 MiB Redis memory limit, a 256 MiB container limit, `noeviction`, and an AOF on a named volume. `down` preserves the volume. AOF `everysec` can lose recent writes on crash; this local service is no durable financial ledger. The underlying async Redis connection has an explicit zero-retry policy; the foundation separately reloads and retries once only after a definite `NOSCRIPT`. A timeout or lost connection after a Lua write has an ambiguous outcome and is never replayed automatically. A Lua runtime error does not roll back writes already made by that script. Future financial operations need operation-specific idempotency, durable reconciliation, and fail-closed accounting admission before enforcement can be claimed.
+
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn services.gateway.main:app --host 127.0.0.1 --port 8000
 Invoke-RestMethod http://127.0.0.1:8000/health/live
