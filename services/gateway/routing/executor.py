@@ -26,6 +26,7 @@ from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.observability.attempts import ActualAttemptEvidence
 from services.gateway.observability.correlation import current_correlation
+from services.gateway.observability.metrics import ProviderMetrics
 from services.gateway.providers.base import ProviderAdapter
 from services.gateway.providers.errors import (
     ProviderCapabilityError,
@@ -508,6 +509,7 @@ class ResilienceExecutor:
         accounting: ProviderAttemptAccounting | None = None,
         accounting_enforcement_active: bool = False,
         accounting_eligibility: Callable[[ResolvedTarget], bool] | None = None,
+        provider_metrics: ProviderMetrics | None = None,
     ) -> None:
         if not isinstance(registry, ProviderRegistry) or not isinstance(
             breaker, InMemoryCircuitBreaker
@@ -523,6 +525,8 @@ class ResilienceExecutor:
             raise TypeError("accounting enforcement flag must be boolean")
         if accounting_eligibility is not None and not callable(accounting_eligibility):
             raise TypeError("accounting eligibility must be callable")
+        if provider_metrics is not None and type(provider_metrics) is not ProviderMetrics:
+            raise TypeError("provider metrics must be application-owned")
         if accounting_enforcement_active and accounting is None:
             raise ExecutionAccountingError
         if accounting_enforcement_active and accounting_eligibility is None:
@@ -537,7 +541,37 @@ class ResilienceExecutor:
         self._accounting = accounting
         self._accounting_enforcement_active = accounting_enforcement_active
         self._accounting_eligibility = accounting_eligibility
+        self._provider_metrics = provider_metrics
         self._last_time: float | None = None
+
+    def _metric_begin(self, evidence: ActualAttemptEvidence) -> object | None:
+        if self._provider_metrics is None:
+            return None
+        try:
+            return self._provider_metrics.begin(evidence)
+        except Exception:
+            _logger.error("Provider metrics failed; internal_error")
+            return None
+
+    def _metric_finish(
+        self, token: object | None, evidence: ActualAttemptEvidence | None, outcome: str
+    ) -> None:
+        if self._provider_metrics is None or token is None or evidence is None:
+            return
+        try:
+            self._provider_metrics.finish(token, evidence, outcome)
+        except Exception:
+            _logger.error("Provider metrics failed; internal_error")
+
+    def _metric_first_chunk(
+        self, token: object | None, evidence: ActualAttemptEvidence | None
+    ) -> None:
+        if self._provider_metrics is None or token is None or evidence is None:
+            return
+        try:
+            self._provider_metrics.first_chunk(token, evidence)
+        except Exception:
+            _logger.error("Provider metrics failed; internal_error")
 
     def _now(self) -> float:
         try:
@@ -1063,6 +1097,7 @@ class ResilienceExecutor:
                 )
                 initiated = False
                 actual_attempt: ActualAttemptEvidence | None = None
+                metric_token: object | None = None
 
                 attempt_request_fingerprint: str | None = None
 
@@ -1073,7 +1108,7 @@ class ResilienceExecutor:
                     retry_attempt: bool = local > 1,
                     fallback_attempt: bool = bool(records) and local == 1,
                 ) -> ChatCompletionResponse:
-                    nonlocal attempt_request_fingerprint, actual_attempt, initiated
+                    nonlocal attempt_request_fingerprint, actual_attempt, initiated, metric_token
                     provider_request = request
                     try:
                         if type(team) is AuthenticatedTeam:
@@ -1099,7 +1134,24 @@ class ResilienceExecutor:
                         team=team,
                     )
                     initiated = True
-                    return await adapter.complete(provider_request, model=target.model)
+                    metric_token = self._metric_begin(actual_attempt)
+                    try:
+                        result = await adapter.complete(provider_request, model=target.model)
+                        if type(result) is not ChatCompletionResponse:
+                            raise ProviderProtocolError("gateway")
+                    except ProviderError as error:
+                        self._metric_finish(
+                            metric_token, actual_attempt, classify_failure(error).category
+                        )
+                        raise
+                    except asyncio.CancelledError:
+                        self._metric_finish(metric_token, actual_attempt, "cancelled")
+                        raise
+                    except BaseException:
+                        self._metric_finish(metric_token, actual_attempt, "unknown")
+                        raise
+                    self._metric_finish(metric_token, actual_attempt, "success")
+                    return result
 
                 try:
                     response = await self._timed(deadline, invoke)
@@ -1354,6 +1406,8 @@ class ResilienceExecutor:
                 invalid_usage = False
                 close_attempted = False
                 actual_attempt: ActualAttemptEvidence | None = None
+                metric_token: object | None = None
+                metric_outcome = "unknown"
                 try:
                     chunks = adapter.stream(provider_request, model=target.model)
 
@@ -1364,7 +1418,7 @@ class ResilienceExecutor:
                         retry_attempt: bool = local > 1,
                         fallback_attempt: bool = bool(records) and local == 1,
                     ) -> ChatCompletionChunk:
-                        nonlocal actual_attempt
+                        nonlocal actual_attempt, metric_token
                         actual_attempt = ActualAttemptEvidence.new(
                             target=target,
                             sequence=attempt_sequence,
@@ -1373,6 +1427,7 @@ class ResilienceExecutor:
                             correlation=current_correlation(),
                             team=team,
                         )
+                        metric_token = self._metric_begin(actual_attempt)
                         return await anext(chunks)
 
                     try:
@@ -1383,6 +1438,15 @@ class ResilienceExecutor:
                         raise ProviderProtocolError("gateway")
                     chunk = first
                     while True:
+                        if (
+                            type(chunk) is ChatCompletionChunk
+                            and chunk.choices
+                            and (
+                                bool(chunk.choices[0].delta.content)
+                                or bool(chunk.choices[0].delta.tool_calls)
+                            )
+                        ):
+                            self._metric_first_chunk(metric_token, actual_attempt)
                         if chunk.choices and chunk.choices[0].finish_reason is not None:
                             finished = True
                         if chunk.usage is not None:
@@ -1404,6 +1468,8 @@ class ResilienceExecutor:
                         raise ProviderProtocolError("gateway")
                     close_attempted = True
                     await self._close_stream(chunks)
+                    self._metric_finish(metric_token, actual_attempt, "success")
+                    metric_token = None
                     await self._reconcile_success(
                         accounting_authorization,
                         object() if invalid_usage else usage,
@@ -1420,11 +1486,15 @@ class ResilienceExecutor:
                             actual_attempt,
                         )
                     )
+                    metric_outcome = "success"
                     return
                 except ProviderError as error:
                     cleanup_cancelled = False
                     if chunks is not None and not close_attempted:
                         cleanup_cancelled = await self._close_stream(chunks, primary=error)
+                    classification = classify_failure(error)
+                    self._metric_finish(metric_token, actual_attempt, classification.category)
+                    metric_token = None
                     reason = (
                         "provider_timeout"
                         if isinstance(error, ProviderTimeoutError)
@@ -1435,7 +1505,6 @@ class ResilienceExecutor:
                     reconciliation_cancelled, reconciled = await self._reconcile_uncertain(
                         accounting_authorization, reason
                     )
-                    classification = classify_failure(error)
                     await self._settle(permit, "failure", classification, primary=error)
                     records.append(
                         AttemptRecord(
@@ -1473,9 +1542,16 @@ class ResilienceExecutor:
                             continue
                     break
                 except BaseException as error:
+                    metric_outcome = (
+                        "cancelled"
+                        if isinstance(error, (asyncio.CancelledError, GeneratorExit))
+                        else "unknown"
+                    )
                     cleanup_cancelled = False
                     if chunks is not None and not close_attempted:
                         cleanup_cancelled = await self._close_stream(chunks, primary=error)
+                    self._metric_finish(metric_token, actual_attempt, metric_outcome)
+                    metric_token = None
                     reason = (
                         "cancellation"
                         if isinstance(error, (asyncio.CancelledError, GeneratorExit))
@@ -1503,6 +1579,8 @@ class ResilienceExecutor:
                     if cleanup_cancelled or reconciliation_cancelled:
                         raise asyncio.CancelledError from None
                     raise
+                finally:
+                    self._metric_finish(metric_token, actual_attempt, metric_outcome)
         if last_error is not None:
             raise last_error
         raise ExecutionUnavailableError(tuple(synthetic))

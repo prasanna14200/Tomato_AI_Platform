@@ -1,5 +1,31 @@
 # Architecture decisions
 
+## Stage 6.6 provider measurement ownership
+
+- Count provider attempts only after executor-issued `ActualAttemptEvidence` at
+  the JSON adapter call or first lazy stream pull. Count retries and fallbacks
+  from that evidence; in the accepted executor, retry is local attempt greater
+  than one and fallback is the first attempt on a later provider. The executor
+  conditions are mutually exclusive: a fallback attempt is `retry=False, fallback=True`,
+  while later local attempts on that provider are `retry=True, fallback=False`.
+  `ActualAttemptEvidence` permits independent booleans and remains a sequence
+  contract, but this executor never emits both flags together. Pre-invocation
+  denials and cache hits create no measurements.
+- Use process-local lifetime saturating counters and separate count-window
+  latency samples. Success/failure reliability rates divide by known successful
+  plus normalized-provider-failed terminal attempts. Cancellation, unknown and
+  active attempts are separate and excluded from that denominator. Retry and
+  fallback rates divide by actual invocations. Empty denominators are unavailable.
+- Use integer monotonic nanoseconds and nearest-rank quantiles before converting
+  to milliseconds. A maximum of 32 trusted provider/model series, 1024 active
+  leases, 256 samples per series per latency kind and 4096 total retained samples
+  bounds observations, not total Python process memory. Evict oldest samples.
+- Optional provider trace start/terminal events retain executor attempt identity
+  and bound team correlation. Event queue failure cannot cause replay or alter
+  Redis financial state. Unknown and cancelled terminal metrics remain distinct
+  even though version 1 trace events encode both as `abandoned`. No public
+  metrics endpoint or general gateway event producer is enabled.
+
 ## Stage 6.5 recovered persistence ownership
 
 - Preserve one dedicated SQLite writer thread and one outstanding write. The

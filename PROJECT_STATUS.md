@@ -1,5 +1,31 @@
 # Project status
 
+## Stage 6.6 provider latency and reliability metrics (implementation under review)
+- Added opt-in process-local `ProviderMetrics` with fixed trusted provider/model
+  targets, bounded active leases, explicit initial/retry/fallback and outcome
+  counters, saturating lifetime counts, immutable snapshots,
+  and exact nearest-rank P50/P95 over retained monotonic nanosecond samples.
+- Executor-owned Stage 6.3 actual-attempt evidence starts measurements at JSON
+  adapter invocation and the first pull of a lazy provider stream. Normalized
+  provider failures, success, cancellation and unknown outcomes finalize once.
+  Streaming measures the first chunk with choices separately from total stream
+  duration; usage-only chunks do not claim a first choice-bearing chunk.
+- Optional `ActualAttemptEvent` start and terminal production uses an injected
+  Stage 6.4 queue only when trusted bound correlation exists. Queue drops and
+  event construction failures cannot change independent metric counts or provider
+  execution. Application integration requires explicit metrics injection and
+  matching registered targets; ordinary bootstrap remains disabled.
+- Request-level, financial, token, cache and guardrail metrics; public metrics
+  retrieval; and live provider performance measurements remain unimplemented.
+- Verification after the final source correction: `pip check`, Ruff format
+  (248 files), Ruff lint, fresh import-order probes and `git diff --check`
+  passed. Focused metrics, event, correlation, executor, queue, persistence and
+  lifespan regression passed 298 tests. Real Redis returned PONG; established,
+  cache and integrated-guardrail selector groups passed 31, 9 and 8 tests.
+  The complete Redis-enabled suite passed 1533 tests, no skips, with one
+  existing `StarletteDeprecationWarning`. No live provider or production
+  performance measurement was executed.
+
 ## Stage 6.5 SQLite trace persistence (current; lifecycle inactive)
 - Independent review reproduced and corrected copied-lease ownership bypass,
   multiple-requeue FIFO inversion, repeated-initialization connection replacement,

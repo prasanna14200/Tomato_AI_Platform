@@ -303,7 +303,10 @@ class ActualAttemptEvent(TraceEventV1):
         if self.outcome == "started":
             _check(self.elapsed_ms is None and self.usage_status == "unknown")
         else:
-            _duration(self.elapsed_ms)
+            _check(
+                self.elapsed_ms is None
+                or (type(self.elapsed_ms) is int and 0 <= self.elapsed_ms <= MAX_ELAPSED_MS)
+            )
         _check(
             type(self.usage_status) is str and self.usage_status in {"known", "unknown", "invalid"}
         )

@@ -43,6 +43,11 @@ __all__ = [
     "TracePersistenceWorker",
     "PersistenceResult",
     "WorkerSnapshot",
+    "ProviderMetricConfig",
+    "ProviderMetricError",
+    "ProviderMetricSeries",
+    "ProviderMetricSnapshot",
+    "ProviderMetrics",
 ]
 
 
@@ -63,6 +68,16 @@ def __getattr__(name: str):
         from . import queue
 
         return getattr(queue, name)
+    if name in {
+        "ProviderMetricConfig",
+        "ProviderMetricError",
+        "ProviderMetricSeries",
+        "ProviderMetricSnapshot",
+        "ProviderMetrics",
+    }:
+        from . import metrics
+
+        return getattr(metrics, name)
     if name in {
         "SQLiteTraceStore",
         "TracePersistenceConfig",

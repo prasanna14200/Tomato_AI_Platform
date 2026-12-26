@@ -1,8 +1,9 @@
 # Observability architecture and contracts (Stage 6.1 proposal)
 
-**Status:** Stage 6.1–6.3 architecture contracts and the Stage 6.4 bounded
-in-memory queue are implemented. No runtime event producer, worker, database,
-metrics endpoint, or retrieval API is implemented.
+**Status:** Stages 6.1–6.4 provide architecture, correlation, event contracts
+and a bounded queue. Stage 6.5 adds opt-in SQLite persistence and a worker;
+Stage 6.6 adds opt-in provider metrics and minimal provider event production.
+No default runtime producer, public metrics endpoint or retrieval API exists.
 Stages 1–5 are accepted source-development checkpoints, not production evidence.
 The original hackathon problem statement and an authoritative Stage 6 substage
 roadmap were not found in this checkout. The sequence below is a project proposal,
@@ -97,6 +98,77 @@ backup, retention and aggregate-disk policies before production use.
 A blocked SQLite thread or process crash cannot be hard-stopped or guaranteed
 lossless. Persistence remains opt-in and does not activate runtime event
 production or retrieval.
+
+## Stage 6.6 opt-in provider attempt metrics
+
+`ProviderMetrics` is an application-owned, process-local optional observer. It
+receives only executor-issued `ActualAttemptEvidence` at the JSON adapter call
+or first pull of a lazy stream. `ProviderMetricConfig` requires a nonempty tuple
+of trusted registered provider/model targets. Provider labels are at most 32
+characters and model labels at most 128 characters; request, trace, attempt,
+event, team, prompt and exception values are never series labels. Ordinary
+bootstrap has no metrics instance. Injected metrics must match the application
+registry, optional trace queue and executor, and cannot be shared across app
+lifespans. Standalone executors remain usable without metrics.
+
+Defaults and hard bounds are 16/32 maximum series, 128/1024 maximum active
+measurements, 128/256 samples per series **for each** of total and first-choice
+chunk latency, and 4096 maximum aggregate retained samples. Configuration
+requires `2 × max_series × observations_per_series` not to exceed the aggregate
+cap. The oldest sample in a full per-series count window is evicted. These are
+object and sample bounds, not measured Python memory or process RSS limits.
+Counters saturate at `2^63−1`; saturation loses later exact counts. Snapshots
+are immutable and sorted lexically by trusted provider/model. No historical
+attempt ID set is retained; active measurement tokens are exact-object-owned
+and capped, while overflow completion ownership is retained separately up to
+the same active limit. Duplicate or foreign completion cannot change counters.
+When both active and overflow ownership are full, later actual calls may not
+receive a telemetry token and are not counted as complete by telemetry. The
+implementation cannot guarantee complete observed totals under arbitrary
+capacity exhaustion. Provider invocation and circuit behavior are unchanged.
+
+An actual adapter call increments the attempt count once. Initial, retry and
+fallback counts mark actual invocations only. Initial means neither retry nor
+fallback. The accepted executor sets retry for a
+local attempt after the first, and fallback for the first attempt on a later
+provider. The executor conditions are mutually exclusive: the fallback
+attempt is retry false/fallback true, and a later retry of that provider is
+retry true/fallback false. Successful and normalized provider-failed
+terminal attempts are known outcomes. Success and failure rates divide by their
+sum, returning unavailable (`None`) for zero. Cancellation and unknown outcomes
+are separate; active attempts are never completed failures. Retry and fallback
+rates divide by actual attempts, returning unavailable for zero. All counters
+are process lifetime; rate denominators are lifetime counts. Request admission
+and request success/failure metrics remain future work and are never mixed with
+attempt denominators.
+
+An injected monotonic nanosecond clock measures JSON adapter-call duration and
+stream duration through upstream iterator closure. Backoff, routing, financial
+authorization and reconciliation are outside those intervals. The first stream
+chunk with choices has a separate latency; usage-only metadata does not claim
+first-choice latency. This is time to first observed choice-bearing chunk, not a
+verified time to first token. Valid durations are nonnegative and at most the
+provisional 24-hour event bound. Invalid clocks or elapsed values produce an unknown duration diagnostic while
+retaining the terminal outcome. Terminal attempt events permit `elapsed_ms=None`;
+they do not fabricate duration. P50 and P95
+sort bounded integer nanosecond samples, use nearest rank
+`ceil(N × percentile)`, then convert to milliseconds. The count window includes
+known-duration terminal success, failure, cancellation and unknown outcomes;
+active attempts have no duration sample. First-choice observations have their
+own count window. Neither window represents unlimited history or measured
+production performance.
+
+When an optional Stage 6.4 queue and trusted bound correlation exist, the
+observer submits version 1 `ActualAttemptEvent` start and terminal events
+without waiting for SQLite. Event IDs are stable per submitted event and both
+events carry the same trusted actual-attempt ID and team/request/trace binding.
+The current event schema encodes cancelled and unknown terminals as
+`abandoned`; metric snapshots keep them separate. Token usage remains unknown
+in these events pending Stage 6.7. Queue overflow or event serialization failure
+increments a local diagnostic and cannot modify independent attempt counts,
+provider calls, retries, circuit permits, streaming commitment or Redis
+financial liability. Persisted events may be incomplete; they are not a
+financial ledger or an authoritative source for provider reliability.
 WAL with `synchronous=NORMAL` does not guarantee that every acknowledged commit
 survives sudden power loss. The main database page cap, advisory journal limit,
 WAL checkpoint setting and sidecar size checks do not impose one hard aggregate

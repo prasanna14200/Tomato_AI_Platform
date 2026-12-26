@@ -39,6 +39,7 @@ from services.gateway.observability.correlation import (
     enter_correlation,
     exit_correlation,
 )
+from services.gateway.observability.metrics import ProviderMetrics
 from services.gateway.observability.persistence import (
     SQLiteTraceStore,
     TracePersistenceConfig,
@@ -178,6 +179,7 @@ def create_app(
     trace_persistence: TracePersistenceConfig | None = None,
     trace_store: SQLiteTraceStore | None = None,
     trace_persistence_worker: TracePersistenceWorker | None = None,
+    provider_metrics: ProviderMetrics | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -249,6 +251,14 @@ def create_app(
         trace_persistence_worker, TracePersistenceWorker
     ):
         raise ValueError("trace persistence worker must be a TracePersistenceWorker")
+    if provider_metrics is not None and type(provider_metrics) is not ProviderMetrics:
+        raise ValueError("provider metrics must be a trusted ProviderMetrics")
+    if (
+        provider_metrics is not None
+        and provider_metrics.trace_queue is not None
+        and provider_metrics.trace_queue is not trace_queue
+    ):
+        raise ValueError("provider metrics queue must match the application trace queue")
     if (
         trace_persistence is not None
         or trace_store is not None
@@ -286,6 +296,10 @@ def create_app(
                 raise ValueError(
                     "active accounting requires a matching accounting-enabled ChatService"
                 )
+        if provider_metrics is not None and (
+            getattr(chat_service._executor, "_provider_metrics", None) is not provider_metrics
+        ):
+            raise ValueError("custom ChatService must use the application provider metrics")
 
     trace_owner_token = object()
 
@@ -302,6 +316,8 @@ def create_app(
             if trace_queue is not None:
                 trace_queue.claim_application(trace_owner_token)
                 claimed_trace_queue = True
+            if provider_metrics is not None:
+                provider_metrics.claim_application(trace_owner_token)
             if client is None:
                 client = (client_factory or _new_client)()
             if not isinstance(client, httpx.AsyncClient):
@@ -364,6 +380,14 @@ def create_app(
                 await policies.set(team_id, policy)
             discovery = CandidateDiscovery(registry, policies, model_profiles)
             breaker = InMemoryCircuitBreaker(registry)
+            if provider_metrics is not None:
+                for target in provider_metrics.config.targets:
+                    try:
+                        adapter = registry.get(target.provider)
+                    except LookupError:
+                        raise ValueError("metric target is not registered") from None
+                    if target.model not in adapter.supported_models:
+                        raise ValueError("metric model is not registered")
             executor = (
                 executor_factory(registry, breaker)
                 if executor_factory is not None
@@ -374,10 +398,15 @@ def create_app(
                     accounting=accounting,
                     accounting_enforcement_active=accounting_enforcement_active,
                     accounting_eligibility=accounting_eligibility,
+                    provider_metrics=provider_metrics,
                 )
             )
             if not isinstance(executor, ResilienceExecutor):
                 raise TypeError("executor factory must return ResilienceExecutor")
+            if provider_metrics is not None and (
+                getattr(executor, "_provider_metrics", None) is not provider_metrics
+            ):
+                raise ValueError("executor factory must use application provider metrics")
             if getattr(executor, "_accounting_enforcement_active", False) != (
                 accounting_enforcement_active
             ):
@@ -418,6 +447,7 @@ def create_app(
             application.state.candidate_discovery = discovery
             application.state.circuit_breaker = breaker
             application.state.resilience_executor = executor
+            application.state.provider_metrics = provider_metrics
             application.state.enable_eval_hooks = configuration.enable_eval_hooks
             application.state.evaluation_routing_policy = evaluation_routing_policy
             application.state.legacy_eval_compat = legacy_eval_compat
@@ -532,6 +562,7 @@ def create_app(
             application.state.trace_queue = None
             application.state.trace_store = None
             application.state.trace_persistence_worker = None
+            application.state.provider_metrics = None
             application.state.redis_foundation = None
             if trace_queue is not None and claimed_trace_queue:
                 trace_queue.close()
