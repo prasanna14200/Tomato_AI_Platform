@@ -1,12 +1,59 @@
 # Observability architecture and contracts (Stage 6.1 proposal)
 
-**Status:** Stage 6.1 architecture proposal with Stage 6.2 correlation and Stage 6.3
-structural contracts implemented. No runtime event producer, queue, worker,
-database, metrics endpoint, or retrieval API is implemented.
+**Status:** Stage 6.1–6.3 architecture contracts and the Stage 6.4 bounded
+in-memory queue are implemented. No runtime event producer, worker, database,
+metrics endpoint, or retrieval API is implemented.
 Stages 1–5 are accepted source-development checkpoints, not production evidence.
 The original hackathon problem statement and an authoritative Stage 6 substage
 roadmap were not found in this checkout. The sequence below is a project proposal,
 not an organizer requirement.
+
+## Stage 6.4 bounded asynchronous trace queue
+
+`services.gateway.observability.queue` provides `TraceQueueConfig`,
+`BoundedTraceQueue`, `TraceSubmission`, `QueuedTraceEvent`, `TraceLease`, and
+immutable `TraceSnapshot`. It is application-scoped and opt-in through
+`create_app(trace_queue=...)`; normal bootstrap leaves it absent. It is no
+runtime producer and no persistence worker.
+
+Provisional defaults are 4096 queued events, 8 MiB queued serialized bytes,
+2048 bytes per event, 64 in-flight events, and 64 KiB in-flight serialized
+bytes. These are laptop-scale safety values, not measured production capacity.
+The queue enforces both count and exact serialized-byte limits, drop-newest
+behavior, in-flight ownership, saturation counters, and closure. Serialized
+bytes exclude Python object overhead and process memory.
+
+`submit(event)` and `submit_nowait(event)` are synchronous, nonblocking operations
+for the event-loop thread. They serialize and revalidate Stage 6.3 events, retain
+immutable canonical bytes and the original event ID, and never perform I/O or
+wait for persistence. Submission is not thread-safe and has no cross-thread
+dispatch contract.
+
+Once a queue establishes an event-loop/thread owner, submission and mutating
+operations from another thread or event loop are rejected. Pre-loop synchronous
+submission is allowed for test/composition startup, but that call establishes
+thread ownership consistently before later loop use.
+
+If cancellation occurs after an event wake-up but before lease transfer, the
+acquire() performs no dequeue before a cancellation-safe notification handoff;
+the item remains queued and queued-byte accounting is preserved.
+This cancellation safety does not make cross-thread queue access safe.
+
+`acquire()` transfers one queued event to a consumer lease. `complete(lease)`
+and `discard(lease)` require exact ownership and release count/byte resources.
+Double completion and unrelated-owner completion fail. Cancellation during
+acquisition does not create a lease; cancellation after acquisition requires
+the consumer to complete or discard it explicitly.
+
+Closure rejects submissions, wakes waiting consumers and preserves accepted
+queued events until acquired or process termination. In-flight work may finish
+after closure. Repeated close calls are harmless. Queue completion proves only
+that a consumer accepted ownership, never database persistence or exactly-once
+delivery.
+
+Stage 6.5 must provide owner-specific event production and persistence. No
+queue submission failure changes authentication, RPM, guardrails, provider,
+accounting or streaming decisions.
 
 ## Stage 6.3 source checkpoint: event schemas and actual-attempt identity
 

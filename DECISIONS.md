@@ -58,6 +58,19 @@
 
 These are design commitments, not implemented production behavior. Deployment and provider assumptions remain unresolved in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
+## Stage 6.4 bounded asynchronous trace queue
+- Queue retention is application-local memory with exact count and serialized-byte
+  limits. It is no durable or exactly-once transport.
+- Provisional defaults are 4096 events, 8 MiB queued bytes, 2048 bytes per event,
+  64 in-flight events and 64 KiB in-flight bytes.
+- Submission is drop-newest and nonblocking. It uses same-event-loop
+  `asyncio.Queue` operations only; cross-thread submission is unsupported.
+- Consumer leases preserve exact in-flight ownership and resource subtraction.
+- Closure rejects submissions but retains already accepted queued events.
+- Queue failure is optional telemetry behavior and cannot change mandatory
+  gateway or financial decisions. No runtime producer or Stage 6.5 worker is
+  activated.
+
 ## Stage 5.9 standalone streaming compatibility and evaluation cache bypass
 
 - `StreamingProtectionRequirement` is an explicit trusted, team-bound injection with version 1 and either `mandatory` output protection (a same-team `PIIProtectionPolicy` is required) or explicit `not_required` protection. Missing context never means protection is disabled. `StaticStreamingProtectionRequirementResolver` snapshots its input mapping and is for tests/composition only; no production authority or public request field exists.

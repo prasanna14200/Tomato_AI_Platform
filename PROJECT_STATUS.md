@@ -1,5 +1,21 @@
 # Project status
 
+## Stage 6.4 bounded asynchronous trace queue (current; lifecycle inactive)
+- Added opt-in `BoundedTraceQueue` application composition with validated count,
+  byte, in-flight and individual-event limits.
+- Default capacity is 4096 queued events, 8 MiB queued bytes, 2048 bytes per
+  event, 64 in-flight events and 64 KiB in-flight bytes. These are provisional
+  laptop safety limits, not production measurements.
+- Submission is synchronous and nonblocking; queue operations are confined to
+  the application event loop and are not cross-thread safe.
+- Drop-newest is applied by count or byte capacity, preserving existing events.
+- Leases track in-flight resources; complete/discard require exact ownership.
+- Closure rejects submissions, wakes waiting consumers and preserves accepted
+  queued events until acquisition or process termination.
+- No event producer, persistence worker, SQLite store, metrics endpoint or
+  retrieval API is activated. Queue failures remain independent of mandatory
+  authentication, accounting and provider behavior.
+
 ## Stage 6.3 structured trace contracts and actual-attempt identity (implementation in review)
 
 - Added executor-owned `ActualAttemptId`/`ActualAttemptEvidence` for each actual JSON adapter call and each lazy streaming first pull. Retry and fallback invocations receive distinct IDs. Evidence binds the resolved target, sequence and flags, plus request/trace/team only where trusted context exists. The ID indicates adapter invocation, not provider receipt. No ID is minted for iterator construction or a pre-invocation skip.

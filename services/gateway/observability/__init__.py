@@ -26,4 +26,35 @@ __all__ = [
     "current_correlation",
     "enter_correlation",
     "exit_correlation",
+    "BoundedTraceQueue",
+    "QueuedTraceEvent",
+    "TraceLease",
+    "TraceQueueConfig",
+    "TraceQueueError",
+    "TraceQueueLease",
+    "TraceQueueSnapshot",
+    "TraceQueueSubmission",
+    "TraceSnapshot",
+    "TraceSubmission",
+    "TraceSubmitter",
 ]
+
+
+def __getattr__(name: str):
+    if name in {
+        "BoundedTraceQueue",
+        "QueuedTraceEvent",
+        "TraceLease",
+        "TraceQueueConfig",
+        "TraceQueueError",
+        "TraceQueueLease",
+        "TraceQueueSnapshot",
+        "TraceQueueSubmission",
+        "TraceSnapshot",
+        "TraceSubmission",
+        "TraceSubmitter",
+    }:
+        from . import queue
+
+        return getattr(queue, name)
+    raise AttributeError(name)

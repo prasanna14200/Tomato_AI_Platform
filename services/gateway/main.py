@@ -38,6 +38,7 @@ from services.gateway.observability.correlation import (
     enter_correlation,
     exit_correlation,
 )
+from services.gateway.observability.queue import BoundedTraceQueue
 from services.gateway.providers.base import ModelCapabilities
 from services.gateway.providers.gemini import GeminiAdapter
 from services.gateway.providers.groq import GroqAdapter
@@ -167,6 +168,7 @@ def create_app(
     accounting_enforcement_active: bool = False,
     accounting_eligibility: Callable[[ResolvedTarget], bool] | None = None,
     guardrail_integration: GuardrailGatewayIntegration | None = None,
+    trace_queue: BoundedTraceQueue | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -228,6 +230,8 @@ def create_app(
         guardrail_integration, GuardrailGatewayIntegration
     ):
         raise ValueError("guardrail integration must be a trusted composition")
+    if trace_queue is not None and not isinstance(trace_queue, BoundedTraceQueue):
+        raise ValueError("trace queue must be an application-scoped BoundedTraceQueue")
     if accounting_enforcement_active and (accounting is None or accounting_eligibility is None):
         raise ValueError("active accounting requires accounting and eligibility dependencies")
     if not accounting_enforcement_active and (
@@ -377,6 +381,7 @@ def create_app(
             application.state.model_resolver = resolver
             application.state.chat_service = service
             application.state.guardrail_integration = guardrail_integration
+            application.state.trace_queue = trace_queue
             application.state.routing_repository = policies
             application.state.candidate_discovery = discovery
             application.state.circuit_breaker = breaker
@@ -432,7 +437,10 @@ def create_app(
             application.state.chat_service = None
             application.state.auth_service = None
             application.state.guardrail_integration = None
+            application.state.trace_queue = None
             application.state.redis_foundation = None
+            if trace_queue is not None:
+                trace_queue.close()
             application.state.budget_reservation_service = None
             application.state.rate_limit_service = None
             application.state.rpm_policy_resolver = None
