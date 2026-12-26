@@ -32,6 +32,11 @@ from .input import (
     literal_topic_matches,
     normalize_input_text,
 )
+from .integration import (
+    GuardrailGatewayIntegration,
+    StaticCacheReuseResolver,
+    StaticPromptIdentityResolver,
+)
 from .output import (
     OutputProtectionError,
     OutputProtectionIdentity,
@@ -111,6 +116,9 @@ __all__ = [
     "StreamingProtectionRequirementResolver",
     "StaticStreamingProtectionRequirementResolver",
     "evaluate_streaming_compatibility",
+    "GuardrailGatewayIntegration",
+    "StaticCacheReuseResolver",
+    "StaticPromptIdentityResolver",
     "PIICategory",
     "PIIFinding",
     "PIIProtectionError",

@@ -30,6 +30,7 @@ from services.gateway.auth.repository import AuthRepository, InMemoryAuthReposit
 from services.gateway.auth.service import AuthService
 from services.gateway.chat.resolver import ModelResolver, ResolvedTarget
 from services.gateway.chat.service import ChatService
+from services.gateway.guardrails.integration import GuardrailGatewayIntegration
 from services.gateway.providers.base import ModelCapabilities
 from services.gateway.providers.gemini import GeminiAdapter
 from services.gateway.providers.groq import GroqAdapter
@@ -139,6 +140,7 @@ def create_app(
     accounting: ProviderAttemptAccounting | None = None,
     accounting_enforcement_active: bool = False,
     accounting_eligibility: Callable[[ResolvedTarget], bool] | None = None,
+    guardrail_integration: GuardrailGatewayIntegration | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -196,6 +198,10 @@ def create_app(
         raise ValueError("accounting dependency must implement ProviderAttemptAccounting")
     if accounting_eligibility is not None and not callable(accounting_eligibility):
         raise ValueError("accounting eligibility must be callable")
+    if guardrail_integration is not None and not isinstance(
+        guardrail_integration, GuardrailGatewayIntegration
+    ):
+        raise ValueError("guardrail integration must be a trusted composition")
     if accounting_enforcement_active and (accounting is None or accounting_eligibility is None):
         raise ValueError("active accounting requires accounting and eligibility dependencies")
     if not accounting_enforcement_active and (
@@ -207,6 +213,14 @@ def create_app(
     if chat_service is not None:
         if not isinstance(chat_service, ChatService):
             raise ValueError("chat service must be a trusted ChatService")
+        if guardrail_integration is not None and (
+            getattr(chat_service, "_guardrail_integration", None) is not guardrail_integration
+        ):
+            raise ValueError("custom ChatService bypasses guardrail integration")
+        if guardrail_integration is None and (
+            getattr(chat_service, "_guardrail_integration", None) is not None
+        ):
+            raise ValueError("chat service integration is inconsistent with application")
         if accounting_enforcement_active:
             executor = getattr(chat_service, "_executor", None)
             if (
@@ -315,6 +329,11 @@ def create_app(
                     routing_repository,
                 )
             )
+            if guardrail_integration is not None and guardrail_integration.cache_enabled:
+                if not strict_routing:
+                    raise ValueError("cache integration requires strict routing")
+                if not accounting_enforcement_active:
+                    raise ValueError("cache integration requires active accounting")
             service = chat_service or ChatService(
                 registry,
                 resolver,
@@ -323,6 +342,7 @@ def create_app(
                 executor=executor,
                 auth_repository=repository,
                 strict_routing=strict_routing,
+                guardrail_integration=guardrail_integration,
             )
             application.state.http_client = client
             application.state.auth_repository = repository
@@ -330,6 +350,7 @@ def create_app(
             application.state.provider_registry = registry
             application.state.model_resolver = resolver
             application.state.chat_service = service
+            application.state.guardrail_integration = guardrail_integration
             application.state.routing_repository = policies
             application.state.candidate_discovery = discovery
             application.state.circuit_breaker = breaker
@@ -384,6 +405,7 @@ def create_app(
         finally:
             application.state.chat_service = None
             application.state.auth_service = None
+            application.state.guardrail_integration = None
             application.state.redis_foundation = None
             application.state.budget_reservation_service = None
             application.state.rate_limit_service = None

@@ -1,5 +1,6 @@
 """Authenticated chat orchestration over static compatibility or trusted routing."""
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from decimal import Decimal
@@ -11,6 +12,20 @@ from services.gateway.api.schemas import (
 )
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.auth.repository import AuthRepository
+from services.gateway.guardrails.cache_eligibility import (
+    CacheEligibilityError,
+    evaluate_cache_request,
+    evaluate_cache_response,
+    reprotect_cache_candidate,
+    store_cache_population,
+)
+from services.gateway.guardrails.cache_storage import CacheReadOutcome
+from services.gateway.guardrails.input import evaluate_input_guardrails
+from services.gateway.guardrails.integration import GuardrailGatewayIntegration
+from services.gateway.guardrails.output import protect_response
+from services.gateway.guardrails.pii import StaticPIIProtectionPolicyResolver, protect_request
+from services.gateway.guardrails.policy import StaticGuardrailPolicyResolver
+from services.gateway.guardrails.streaming_compatibility import evaluate_streaming_compatibility
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.chaos import ChaosDirective, ChaosEvidence
 from services.gateway.routing.estimator import estimate_tokens
@@ -25,7 +40,15 @@ from services.gateway.routing.policies import (
 from services.gateway.routing.repository import RoutingPolicyRepository
 from services.gateway.routing.router import CandidateDiscovery
 
-from .errors import ChatConfigurationError, ChatRequestError
+from .errors import (
+    ChatConfigurationError,
+    ChatRequestError,
+    GuardrailBlockedInputError,
+    GuardrailPolicyFailureError,
+    InputPIIRejectedError,
+    OutputPIIRejectedError,
+    StreamingProtectionUnsupportedError,
+)
 from .resolver import ModelResolver, ResolvedTarget
 
 _logger = logging.getLogger("tomato.gateway")
@@ -43,6 +66,7 @@ class ChatService:
         executor: ResilienceExecutor | None = None,
         auth_repository: AuthRepository | None = None,
         strict_routing: bool = False,
+        guardrail_integration: GuardrailGatewayIntegration | None = None,
     ) -> None:
         self._registry = registry
         self._resolver = resolver
@@ -51,10 +75,111 @@ class ChatService:
         self._executor = executor
         self._auth_repository = auth_repository
         self._strict_routing = strict_routing
+        self._guardrail_integration = guardrail_integration
         if strict_routing and any(
             item is None for item in (policies, discovery, executor, auth_repository)
         ):
             raise ValueError("routed chat requires application-scoped dependencies")
+        if guardrail_integration is not None:
+            if not isinstance(guardrail_integration, GuardrailGatewayIntegration):
+                raise ValueError("invalid guardrail integration")
+
+    async def _prepare_effective_request(
+        self,
+        request: ChatCompletionRequest,
+        team: AuthenticatedTeam,
+    ) -> tuple[ChatCompletionRequest, object, object, object, object]:
+        integration = self._guardrail_integration
+        if integration is None:
+            return request, None, None, None, None
+
+        try:
+            guardrail_policy = await integration.guardrail_resolver.resolve(team.team_id)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if guardrail_policy is None:
+            raise GuardrailPolicyFailureError
+        try:
+            guardrail_policy.__post_init__()
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if guardrail_policy.team_id != team.team_id:
+            raise GuardrailPolicyFailureError
+
+        try:
+            guardrail_decision = await evaluate_input_guardrails(
+                team=team,
+                request=request,
+                resolver=StaticGuardrailPolicyResolver({team.team_id: guardrail_policy}),
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if not guardrail_decision.allowed:
+            raise GuardrailBlockedInputError
+        if guardrail_decision.reason not in {"allowed", "blocked_topic"}:
+            raise GuardrailPolicyFailureError
+
+        try:
+            input_pii_policy = await integration.input_pii_resolver.resolve(team.team_id)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if input_pii_policy is None:
+            raise GuardrailPolicyFailureError
+        try:
+            input_pii_policy.__post_init__()
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if input_pii_policy.team_id != team.team_id:
+            raise GuardrailPolicyFailureError
+
+        try:
+            pii_result = await protect_request(
+                team=team,
+                request=request,
+                resolver=StaticPIIProtectionPolicyResolver({team.team_id: input_pii_policy}),
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if pii_result.status == "rejected":
+            raise InputPIIRejectedError
+        if pii_result.status == "required_failure":
+            if pii_result.reason in {
+                "missing_policy",
+                "invalid_policy",
+                "unavailable_policy",
+                "cross_team_policy",
+            }:
+                raise GuardrailPolicyFailureError
+            raise InputPIIRejectedError
+        if pii_result.status not in {"clean", "masked"}:
+            raise GuardrailPolicyFailureError
+        effective = pii_result.protected_request
+        if type(effective) is not ChatCompletionRequest:
+            raise GuardrailPolicyFailureError
+
+        try:
+            output_policy = await integration.output_pii_resolver.resolve(team.team_id)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if output_policy is None:
+            raise GuardrailPolicyFailureError
+        try:
+            output_policy.__post_init__()
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if output_policy.team_id != team.team_id:
+            raise GuardrailPolicyFailureError
+        return effective, guardrail_decision, pii_result, output_policy, guardrail_policy
 
     async def _plan(
         self, request: ChatCompletionRequest, team: AuthenticatedTeam
@@ -109,6 +234,185 @@ class ChatService:
 
         return authorize
 
+    async def _evaluate_streaming(
+        self,
+        request: ChatCompletionRequest,
+        team: AuthenticatedTeam,
+    ) -> object | None:
+        integration = self._guardrail_integration
+        if integration is None:
+            return None
+        try:
+            decision = await evaluate_streaming_compatibility(
+                team=team,
+                request=request,
+                resolver=integration.streaming_resolver,
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raise GuardrailPolicyFailureError from None
+        if decision.status == "incompatible":
+            raise StreamingProtectionUnsupportedError
+        if decision.status == "required_failure":
+            raise GuardrailPolicyFailureError
+        if decision.status != "compatible":
+            raise GuardrailPolicyFailureError
+        return decision
+
+    async def _cache_context(
+        self,
+        effective: ChatCompletionRequest,
+        team: AuthenticatedTeam,
+    ) -> tuple[object | None, object | None]:
+        integration = self._guardrail_integration
+        if integration is None or not integration.cache_enabled:
+            return None, None
+        try:
+            reuse = await integration.cache_reuse_resolver.resolve(team.team_id, effective)
+            prompt = await integration.prompt_identity_resolver.resolve(team.team_id, effective)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            return None, None
+        return reuse, prompt
+
+    async def _cache_eligibility(
+        self,
+        *,
+        team: AuthenticatedTeam,
+        target: ResolvedTarget,
+        plan: RankedPlan,
+        effective: ChatCompletionRequest,
+        guardrail_decision: object,
+        pii_result: object,
+        output_policy: object,
+        guardrail_policy: object,
+        reuse: object,
+        prompt: object,
+    ) -> object | None:
+        integration = self._guardrail_integration
+        if integration is None or not integration.cache_enabled:
+            return None
+        if pii_result.status != "clean":
+            return None
+        try:
+            return await evaluate_cache_request(
+                team=team,
+                target=target,
+                routing_policy=plan.discovery_plan.policy,
+                prompt_identity=prompt,
+                input_guardrail_policy=guardrail_policy,
+                input_guardrail_decision=guardrail_decision,
+                input_pii_result=pii_result,
+                output_pii_policy=output_policy,
+                reuse=reuse,
+                resolver=integration.cache_permission_resolver,
+            )
+        except asyncio.CancelledError:
+            raise
+        except (CacheEligibilityError, AttributeError, TypeError, ValueError, RecursionError):
+            return None
+
+    async def _try_cache_hit(
+        self,
+        *,
+        team: AuthenticatedTeam,
+        eligibility: object,
+        reuse: object,
+    ) -> ChatCompletionResponse | None:
+        integration = self._guardrail_integration
+        if integration is None or not integration.cache_enabled or eligibility is None:
+            return None
+        try:
+            read = await integration.cache.get(
+                team=team,
+                identity=eligibility.identity,
+                target=eligibility.target,
+                output_policy=eligibility.output_policy,
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            return None
+        if type(read) is not CacheReadOutcome or read.status != "hit" or read.entry is None:
+            return None
+        try:
+            protected = await reprotect_cache_candidate(
+                team=team,
+                eligibility=eligibility,
+                reuse=reuse,
+                candidate=read.entry,
+                resolver=integration.cache_permission_resolver,
+            )
+        except asyncio.CancelledError:
+            raise
+        except CacheEligibilityError as exc:
+            if exc.reason == "candidate_protection_failed":
+                raise GuardrailPolicyFailureError from None
+            return None
+        except BaseException:
+            return None
+        if protected.status == "rejected":
+            raise OutputPIIRejectedError
+        if protected.status == "required_failure":
+            raise GuardrailPolicyFailureError
+        if protected.status not in {"clean", "masked"}:
+            raise GuardrailPolicyFailureError
+        return protected.protected_response
+
+    async def _populate_cache(
+        self,
+        *,
+        team: AuthenticatedTeam,
+        result: object,
+        target: ResolvedTarget,
+        plan: RankedPlan,
+        effective: ChatCompletionRequest,
+        guardrail_decision: object,
+        pii_result: object,
+        output_policy: object,
+        guardrail_policy: object,
+        reuse: object,
+        prompt: object,
+    ) -> None:
+        integration = self._guardrail_integration
+        if integration is None or not integration.cache_enabled or pii_result.status != "clean":
+            return
+        eligibility = await self._cache_eligibility(
+            team=team,
+            target=target,
+            plan=plan,
+            effective=effective,
+            guardrail_decision=guardrail_decision,
+            pii_result=pii_result,
+            output_policy=output_policy,
+            guardrail_policy=guardrail_policy,
+            reuse=reuse,
+            prompt=prompt,
+        )
+        if eligibility is None:
+            return
+        try:
+            population = await evaluate_cache_response(
+                team=team,
+                eligibility=eligibility,
+                reuse=reuse,
+                execution=result,
+                resolver=integration.cache_permission_resolver,
+            )
+            await store_cache_population(
+                cache=integration.cache,
+                team=team,
+                population=population,
+                reuse=reuse,
+                resolver=integration.cache_permission_resolver,
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            _logger.error("Cache population failed; cache bypass")
+
     async def complete(
         self,
         request: ChatCompletionRequest,
@@ -123,7 +427,45 @@ class ChatService:
     ) -> ChatCompletionResponse:
         if request.stream:
             raise ChatRequestError
-        prepared = await self._plan(request, team)
+
+        (
+            effective,
+            guardrail_decision,
+            pii_result,
+            output_policy,
+            guardrail_policy,
+        ) = await self._prepare_effective_request(request, team)
+        await self._evaluate_streaming(effective, team)
+        prepared = await self._plan(effective, team)
+
+        reuse = prompt = None
+        eligibility = None
+        if prepared is not None and pii_result is not None:
+            reuse, prompt = await self._cache_context(effective, team)
+            if reuse is not None and prompt is not None:
+                _, plan = prepared
+                if plan.candidates:
+                    eligibility = await self._cache_eligibility(
+                        team=team,
+                        target=plan.candidates[0].target,
+                        plan=plan,
+                        effective=effective,
+                        guardrail_decision=guardrail_decision,
+                        pii_result=pii_result,
+                        output_policy=output_policy,
+                        guardrail_policy=guardrail_policy,
+                        reuse=reuse,
+                        prompt=prompt,
+                    )
+                    if eligibility is not None:
+                        cached = await self._try_cache_hit(
+                            team=team,
+                            eligibility=eligibility,
+                            reuse=reuse,
+                        )
+                        if cached is not None:
+                            return cached
+
         if prepared is not None:
             execution_request, plan = prepared
             result = await self._executor.complete(
@@ -139,16 +481,77 @@ class ChatService:
             )
             if on_execution is not None:
                 on_execution(result.attempts, result.synthetic_failures)
-            return result.response
+            try:
+                protected = (
+                    await protect_response(
+                        team=team,
+                        request=effective,
+                        response=result.response,
+                        resolver=StaticPIIProtectionPolicyResolver({team.team_id: output_policy}),
+                    )
+                    if output_policy is not None
+                    else None
+                )
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                raise GuardrailPolicyFailureError from None
+            if protected is not None:
+                if protected.status == "rejected":
+                    raise OutputPIIRejectedError
+                if protected.status == "required_failure":
+                    raise GuardrailPolicyFailureError
+                if protected.status not in {"clean", "masked"}:
+                    raise GuardrailPolicyFailureError
+                response = protected.protected_response
+                if protected.status == "clean":
+                    last = result.attempts[-1]
+                    actual_target = ResolvedTarget(last.provider, last.model)
+                    await self._populate_cache(
+                        team=team,
+                        result=result,
+                        target=actual_target,
+                        plan=plan,
+                        effective=effective,
+                        guardrail_decision=guardrail_decision,
+                        pii_result=pii_result,
+                        output_policy=output_policy,
+                        guardrail_policy=guardrail_policy,
+                        reuse=reuse,
+                        prompt=prompt,
+                    )
+            else:
+                response = result.response
+            return response
         if chaos is not None:
             raise ChatConfigurationError
-        target = self._resolver.resolve(request, team=team)
+        target = self._resolver.resolve(effective, team=team)
         try:
             adapter = self._registry.get(target.provider)
         except LookupError:
             raise ChatConfigurationError from None
-        adapter.validate_capabilities(request, model=target.model)
-        return await adapter.complete(request, model=target.model)
+        adapter.validate_capabilities(effective, model=target.model)
+        response = await adapter.complete(effective, model=target.model)
+        if output_policy is not None:
+            try:
+                protected = await protect_response(
+                    team=team,
+                    request=effective,
+                    response=response,
+                    resolver=StaticPIIProtectionPolicyResolver({team.team_id: output_policy}),
+                )
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                raise GuardrailPolicyFailureError from None
+            if protected.status == "rejected":
+                raise OutputPIIRejectedError
+            if protected.status == "required_failure":
+                raise GuardrailPolicyFailureError
+            if protected.status not in {"clean", "masked"}:
+                raise GuardrailPolicyFailureError
+            return protected.protected_response
+        return response
 
     async def stream(
         self,
@@ -162,7 +565,15 @@ class ChatService:
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
     ) -> AsyncIterator[ChatCompletionChunk]:
         """Yield through the existing owned HTTP response and close upstream."""
-        prepared = await self._plan(request, team)
+        (
+            effective,
+            _guardrail_decision,
+            _pii_result,
+            _output_policy,
+            _guardrail_policy,
+        ) = await self._prepare_effective_request(request, team)
+        await self._evaluate_streaming(effective, team)
+        prepared = await self._plan(effective, team)
         if prepared is not None:
             execution_request, plan = prepared
             upstream = self._executor.stream(
@@ -178,13 +589,13 @@ class ChatService:
         else:
             if chaos is not None:
                 raise ChatConfigurationError
-            target = self._resolver.resolve(request, team=team)
+            target = self._resolver.resolve(effective, team=team)
             try:
                 adapter = self._registry.get(target.provider)
             except LookupError:
                 raise ChatConfigurationError from None
-            adapter.validate_capabilities(request, model=target.model)
-            upstream = adapter.stream(request, model=target.model)
+            adapter.validate_capabilities(effective, model=target.model)
+            upstream = adapter.stream(effective, model=target.model)
         try:
             async for chunk in upstream:
                 yield chunk

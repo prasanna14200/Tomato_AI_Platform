@@ -43,7 +43,8 @@ MAX_OUTPUT_TEXT_BYTES = 64 * 1024
 MAX_OUTPUT_TOOL_TEXT_BYTES = 32 * 1024
 MAX_OUTPUT_SERIALIZED_BYTES = 128 * 1024
 _OUTPUT_SEMANTICS_VERSION = (
-    "output-v2+strict-json-v2+choices64+calls256+text64k+tool32k+serialized128k"
+    "output-v3+strict-json-v3+placeholder-prefix-v1"
+    "+choices64+calls256+text64k+tool32k+serialized128k"
 )
 _MASKABLE_CONTENT = re.compile(r"choices\[(\d+)\]\.message\.content\Z")
 _OUTPUT_FINDING_LOCATION = re.compile(
@@ -266,6 +267,16 @@ def _json_content_kind(
     request_context: _OutputRequestContext,
 ) -> bool:
     requires_json = request_context.response_format_type in {"json_object", "json_schema"}
+    if not requires_json:
+        remaining = text
+        contained_placeholder = False
+        for placeholder in _PLACEHOLDERS.values():
+            if placeholder in remaining:
+                contained_placeholder = True
+                remaining = remaining.replace(placeholder, "")
+        if contained_placeholder:
+            if not any(char in remaining for char in '{}[],:"'):
+                return False
     try:
         parsed = _strict_json_loads(text)
     except OutputProtectionError:

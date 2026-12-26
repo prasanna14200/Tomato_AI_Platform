@@ -8,6 +8,31 @@ Stage 5.2 and later standalone stages add immutable policy snapshots, input and
 output PII protection, cache identity/storage, eligibility and invalidation
 contracts. They do not activate public enforcement or cache lifecycle.
 
+## Stage 5.10 opt-in gateway integration
+
+Targeted actual-Redis tests verify cache miss/hit RPM and no-new-expenditure behavior, output-rejection liability, Groq-only fallback population, evaluation and streaming accounting, tenant isolation and sanitized cache-write failure. The output identity includes `output-v3+strict-json-v3+placeholder-prefix-v1`.
+
+An injected `GuardrailGatewayIntegration` now composes the accepted standalone
+contracts inside `ChatService.complete()` and `ChatService.stream()`. Normal
+bootstrap remains disabled. Enabled composition requires trusted guardrail,
+input-Pii, output-Pii and streaming resolvers; cache participation additionally
+requires cache permission, request-specific reuse classification, prompt
+identity and a `RedisCompletionCache`.
+
+The effective request is the validated PII-protected copy used for routing,
+provider serialization and financial estimation. Original blocked-topic
+evaluation occurs before masking. PII-masked and streaming requests bypass
+cache population. Cache hits re-protect candidates before delivery and do not
+invoke or reserve a provider attempt. Cache misses execute the existing
+executor lifecycle and population is bound to the actual successful target.
+Cache write failures do not replay providers.
+
+Public mappings and opt-in configuration are source behavior, not production
+authorization. Missing prompt, reuse or evaluation authorities must deny cache
+participation. Redis/policy operations are not atomic with delivery, and output
+rejection does not reverse provider expenditure already reconciled by the
+executor.
+
 ## Purpose and scope
 
 Stage 5 should add a bounded, auditable policy boundary around provider I/O and

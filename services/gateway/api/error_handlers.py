@@ -13,7 +13,15 @@ from services.gateway.accounting.rate_limit import (
 )
 from services.gateway.api.chaos import ChaosAuthorizationError
 from services.gateway.api.schemas import ErrorDetail, ErrorResponse
-from services.gateway.chat.errors import ChatConfigurationError, ChatRequestError
+from services.gateway.chat.errors import (
+    ChatConfigurationError,
+    ChatRequestError,
+    GuardrailBlockedInputError,
+    GuardrailPolicyFailureError,
+    InputPIIRejectedError,
+    OutputPIIRejectedError,
+    StreamingProtectionUnsupportedError,
+)
 from services.gateway.providers.errors import (
     ProviderAuthenticationError,
     ProviderCapabilityError,
@@ -53,6 +61,61 @@ async def chat_request_error_handler(_request: Request, _exc: ChatRequestError) 
         message="Streaming is not implemented at this endpoint yet.",
         type_="invalid_request_error",
         code="streaming_not_implemented",
+    )
+
+
+async def guardrail_blocked_input_handler(
+    _request: Request, _exc: GuardrailBlockedInputError
+) -> JSONResponse:
+    return _error(
+        400,
+        message="The request was blocked by trusted guardrail policy.",
+        type_="invalid_request_error",
+        code="blocked_topic",
+    )
+
+
+async def guardrail_policy_failure_handler(
+    _request: Request, _exc: GuardrailPolicyFailureError
+) -> JSONResponse:
+    return _error(
+        503,
+        message="Required guardrail policy is unavailable.",
+        type_="service_unavailable",
+        code="guardrail_unavailable",
+    )
+
+
+async def input_pii_rejected_handler(
+    _request: Request, _exc: InputPIIRejectedError
+) -> JSONResponse:
+    return _error(
+        400,
+        message="The request was rejected because it contains protected input.",
+        type_="invalid_request_error",
+        code="pii_rejected",
+    )
+
+
+async def output_pii_rejected_handler(
+    _request: Request, _exc: OutputPIIRejectedError
+) -> JSONResponse:
+    return _error(
+        502,
+        message="The provider response was rejected by trusted output protection.",
+        type_="provider_error",
+        code="output_rejected",
+    )
+
+
+async def streaming_protection_unsupported_handler(
+    _request: Request, _exc: StreamingProtectionUnsupportedError
+) -> JSONResponse:
+    return _error(
+        400,
+        message="Streaming is incompatible with required output protection.",
+        type_="invalid_request_error",
+        code="streaming_protection_unsupported",
     )
 
 
@@ -211,6 +274,20 @@ async def execution_error_handler(_request: Request, exc: Exception) -> JSONResp
 
 def install_chat_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ChatRequestError, chat_request_error_handler)
+    app.add_exception_handler(
+        GuardrailBlockedInputError,
+        guardrail_blocked_input_handler,
+    )
+    app.add_exception_handler(
+        GuardrailPolicyFailureError,
+        guardrail_policy_failure_handler,
+    )
+    app.add_exception_handler(InputPIIRejectedError, input_pii_rejected_handler)
+    app.add_exception_handler(OutputPIIRejectedError, output_pii_rejected_handler)
+    app.add_exception_handler(
+        StreamingProtectionUnsupportedError,
+        streaming_protection_unsupported_handler,
+    )
     app.add_exception_handler(ChatConfigurationError, chat_configuration_error_handler)
     app.add_exception_handler(ProviderError, provider_error_handler)
     app.add_exception_handler(ChaosDirectiveError, chaos_directive_error_handler)

@@ -1,5 +1,17 @@
 # Architecture decisions
 
+## Stage 5.10 opt-in gateway guardrail and cache integration
+
+- Targeted verification preserves one RPM slot for each HTTP request, independent cache-hit no-expenditure behavior, successful miss settlement, output-rejection expenditure retention, Groq-only fallback population, evaluation and streaming accounting, cross-team cache isolation, and cache-write-failure no-replay behavior.
+
+- Stage 5.10 is implemented as one injected `GuardrailGatewayIntegration`; the default application has `guardrail_integration=None` and activates no public enforcement.
+- The integration freezes the same guardrail, input-Pii, output-Pii and streaming policy snapshots for one effective request. Custom `ChatService` instances cannot be composed with enabled integration unless they carry the exact integration object.
+- HTTP mappings are: `400/blocked_topic`, `400/pii_rejected`, `503/guardrail_unavailable`, `502/output_rejected`, and `400/streaming_protection_unsupported`.
+- Cache lookup is performed only for clean input PII and exact strict-routing candidates. PII-masked requests are cache-ineligible. Cache hits perform no provider call or attempt accounting and are re-protected before delivery.
+- Cache misses use the existing resilience executor and financial lifecycle. Population rebinds to the actual successful fallback target and uses `evaluate_cache_response()` plus `store_cache_population()` only. Cache write failure never retries the provider.
+- Output PII rejection is independent of financial reconciliation: incurred provider expenditure remains settled or uncertain as established by the executor.
+- No public bypass field, evaluation inference, production prompt registry, production cache/reuse authority, or streaming chunk PII engine was added.
+
 | Decision | Reason and trade-off |
 | --- | --- |
 | Monorepo with independently runnable logical services | Shared contracts and simple solo development; service boundaries must remain explicit. |

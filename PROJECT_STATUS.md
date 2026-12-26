@@ -1,5 +1,16 @@
 # Project status
 
+## Stage 5.10 opt-in complete gateway guardrail and cache integration (current; normal bootstrap inactive)
+
+- Targeted actual-Redis verification now covers cache miss/hit RPM and settlement, output-rejection liability, fallback Groq population with Gemini uncertainty, evaluation bypass accounting, compatible streaming accounting, cross-team cache identity isolation, and cache-write timeout without provider replay or settlement loss.
+
+- Added `GuardrailGatewayIntegration` and static test/composition reuse/prompt resolvers. `create_app(..., guardrail_integration=...)` enables complete input, PII, streaming, cache, and output composition; omitting it preserves the existing disabled bootstrap.
+- `ChatService.complete()` and `ChatService.stream()` now require an effective protected request snapshot for enabled composition. The original HTTP request remains unmodified. Original blocked-topic evaluation occurs before PII masking; input PII is resolved and masked/rejected before routing, provider payload serialization, and financial estimation.
+- Enabled non-streaming responses use the existing complete-response `protect_response()` contract. Rejected output prevents cache population and delivery, while masked output is delivered as a protected response; provider expenditure remains under the existing executor accounting lifecycle.
+- Cache lookup is conservative and exact-target: it uses the first ranked/routed candidate for a strict-routed request, while fallback population binds to the actual successful `ExecutionResult` target. Cache hits use `reprotect_cache_candidate()` and create no provider attempt or financial reservation. Streaming and evaluation/non-reusable workloads bypass cache lookup/population.
+- The implementation adds approved sanitized HTTP mappings for blocked-topic input, input PII rejection, required policy failure, output PII rejection, and incompatible protected streaming. Normal bootstrap behavior and public accounting activation remain unchanged.
+- Production prompt identity, cache-permission, cache-reuse, evaluation-execution and streaming-protection authorities remain unresolved. Static resolvers are test/composition seams, not production provisioning. Cache/Redis policy rechecks are not atomic with Redis writes or delivery.
+
 ## Stage 5.9 standalone streaming compatibility and cache bypass (current; lifecycle inactive)
 
 - Added `StreamingProtectionRequirement`, `StreamingProtectionRequirementResolver`, `StaticStreamingProtectionRequirementResolver`, `StreamingCompatibilityDecision`, `StreamingCompatibilityError` and `evaluate_streaming_compatibility(...)` in `services.gateway.guardrails.streaming_compatibility`.

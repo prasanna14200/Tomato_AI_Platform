@@ -485,6 +485,49 @@ async def test_malformed_structured_looking_text_fails_closed_without_json_mode(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[EMAIL_REDACTED]",
+        "Before [EMAIL_REDACTED] after",
+        "[EMAIL_REDACTED] [PHONE_REDACTED]",
+    ],
+)
+async def test_supported_placeholders_remain_free_text(text):
+    result = await protect_response(
+        team=TEAM,
+        request=request(),
+        response=response(text),
+        resolver=resolver(),
+    )
+
+    assert result.status == "clean"
+    assert result.protected_response.choices[0].message.content == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[EMAIL_REDACTED]junk[1,2]",
+        '[EMAIL_REDACTED],{"broken":',
+        "[PHONE_REDACTED][",
+    ],
+)
+async def test_placeholder_prefix_does_not_exempt_malformed_structured_text(text):
+    result = await protect_response(
+        team=TEAM,
+        request=request(),
+        response=response(text),
+        resolver=resolver(),
+    )
+
+    assert result.status == "required_failure"
+    assert result.reason == "unsupported_content"
+    assert result.protected_response is None
+
+
+@pytest.mark.asyncio
 async def test_malformed_required_json_fails_without_deliverable_response():
     original = response('{"email":')
     result = await protect_response(

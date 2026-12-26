@@ -250,6 +250,16 @@ The default app invents no provider capability declarations, team defaults or nu
 
 `/health/ready` reports **bootstrap readiness only**. It does not test authentication storage, databases, Redis, or providers.
 
+## Stage 5.10 opt-in gateway integration
+
+The repository now has an opt-in `GuardrailGatewayIntegration` composition seam for complete gateway request lifecycle integration. It is not active in normal bootstrap: `create_app()` omits it unless an operator or test explicitly injects it, and no public request field enables enforcement.
+
+Enabled composition authenticates and admits RPM first, evaluates original blocked topics before masking, protects input PII, resolves the effective protected request, evaluates streaming compatibility, and optionally performs exact-target cache lookup. Cache hits are re-protected and create no provider reservation or settlement. Cache misses execute the existing resilience and financial lifecycle; successful clean responses may be re-protected and populated under the accepted population gate.
+
+Fallback cache population binds to the actual successful provider/model attempt, not the originally requested model or provider-reported metadata. Cache lookup is conservative and target-specific for ranked strict routing. Streaming bypasses cache and remains unsupported when mandatory complete-response output protection is required.
+
+The accepted public mappings are `blocked_topic`, `pii_rejected`, `guardrail_unavailable`, `output_rejected`, and `streaming_protection_unsupported`. These are source mappings only and do not represent production operational acceptance. Prompt identity, cache permission, reuse classification and evaluation execution remain unresolved production authorities.
+
 ## Tests and lint
 
 ```powershell

@@ -208,6 +208,18 @@ Stage 4.10 source integration accepts trusted injected RPM and accounting depend
 
 Stage 4.9 validates the existing RPM/INR request policy and creates a new Redis budget state before key issuance, using exact integer conversion from paise. Initialization collisions or unavailable/ambiguous Redis outcomes prevent credential delivery. Compensation disables the new team and removes only local policy/routing state; it never deletes possibly initialized financial state. The restricted deployment ingress is the approved external provisioning trust boundary, but the application does not authenticate the provisioner or verify that ingress restriction. Authentication and evaluation policy remain process-local by default. The chat route does not consume the provisioned RPM policy or check its INR budget; provisioning is not request-time enforcement. No token limit or automatic budget period is provisioned because the existing request contract defines neither.
 
+## Stage 5.10 opt-in complete gateway integration
+
+Verified actual-Redis integration evidence now covers miss/hit RPM and settlement, output-rejection settlement, fallback target identity, evaluation bypass accounting, compatible streaming accounting, cross-team cache isolation and cache-write uncertainty. Output protection semantics are versioned as `output-v3+strict-json-v3+placeholder-prefix-v1`.
+
+`GuardrailGatewayIntegration` is an application-factory composition object; normal `create_app()` bootstrap leaves it absent. When injected, `ChatService` snapshots the original request, resolves same-team guardrail and input PII policy, evaluates blocked topics before masking, creates the effective protected request, resolves output PII policy and evaluates streaming compatibility. Custom `ChatService` instances must carry the exact integration object or application composition rejects them.
+
+The request lifecycle remains authentication, request/RPM admission, original guardrails, input PII, routing, effective-request cache eligibility and lookup, executor/provider work, complete-response output protection, and gated population. Cache hits use exact tenant, provider, model, prompt, policy and payload identity and re-protect every candidate. Cache misses do not reserve money for lookup. PII-masked and streaming requests are cache-ineligible; evaluation and non-reusable workload classifications bypass cache lookup/population.
+
+Fallback population records the actual successful executor target. Provider accounting, retry, settlement, uncertain liability, circuit cleanup and deadline behavior remain owned by `ResilienceExecutor` and `ProviderAttemptAccounting`. Output rejection never reverses or replays incurred provider expenditure. Cache storage failure does not replay provider work.
+
+The implementation does not provide production prompt, reuse, cache-permission or evaluation-execution authorities. Policy/Redis rechecks are not atomic with Redis writes or client delivery. The public mappings are source implementation decisions, not evidence of external organizer approval.
+
 ## Team authentication foundation (Stage 2.5)
 
 The gateway has an internal authentication service, an async repository contract, and a reusable FastAPI dependency. A generated team credential uses 32 cryptographically random bytes and a `tomato_` prefix. Only an HMAC-SHA256 digest is stored with key and team metadata; hashing is not encryption. `API_KEY_PEPPER` is required for auth service construction and must contain at least 32 bytes of protected material generated with a cryptographically secure source. Bootstrap health routes do not require it. No default pepper, development key, or auth cache exists. The only public issuance route is the gated Stage 2.9 evaluation hook.
