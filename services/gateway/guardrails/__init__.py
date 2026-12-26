@@ -1,5 +1,6 @@
 """Trusted guardrail policy contracts."""
 
+from .cache_identity import CacheIdentity, CacheIdentityError, PromptIdentity
 from .input import (
     GuardrailInputDecision,
     GuardrailInputError,
@@ -41,6 +42,9 @@ from .policy import (
 )
 
 __all__ = [
+    "CacheIdentity",
+    "CacheIdentityError",
+    "PromptIdentity",
     "GuardrailPolicyError",
     "GuardrailPolicyResolver",
     "GuardrailPolicySnapshot",

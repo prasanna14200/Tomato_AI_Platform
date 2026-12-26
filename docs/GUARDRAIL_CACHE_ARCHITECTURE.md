@@ -634,3 +634,82 @@ PII-finding responses under the conservative proposal, and run output
 protection on cache hits. The output protection identity must participate in
 future cache identity. No cache eligibility enforcement or cache mutation is
 implemented in Stage 5.5.
+
+## Stage 5.6 standalone exact-match cache identity
+
+Stage 5.6 implements identity generation only. It adds `PromptIdentity`,
+`CacheIdentity`, `CacheIdentityError`, and `CacheIdentity.derive()` as
+standalone contracts. No prompt registry or version source exists, so the
+caller must provide a trusted prompt ID and version explicitly; there is no
+default or production prompt-version claim.
+
+The identity binds the authenticated team ID, explicit prompt ID/version,
+the current routing policy's strategy and allowed-provider set, requested
+routing model, exact trusted resolved provider/model, the canonical effective
+provider payload from `services.gateway.providers.transport.build_payload()`,
+the allowed input `GuardrailPolicySnapshot` version, the clean input
+`PIIProtectionPolicy` identity and Stage 5.5's `OutputProtectionIdentity`.
+The shared `RoutingPolicy` currently has no separate version field, so its
+effective fields are included directly. A future versioned routing source
+must bind that version too. The provider payload semantic marker must change
+if `build_payload()` serialization semantics change. API-key identifiers,
+credentials, response bodies and raw prompt text are not included.
+
+`CacheIdentity.derive()` requires same-team authenticated, guardrail, input
+PII and output PII context, an allowed input decision matching the supplied
+guardrail version, a clean PII result with no findings, and a resolved target
+allowed by the routing policy. It fails closed for absent/invalid/mismatched
+context, blocked input, masked/rejected or PII-bearing input, streaming,
+nonempty tool definitions/call history, any tool choice, tool-result messages,
+and unsupported or oversized canonical input. Explicit empty tool arrays
+remain in the payload and therefore affect identity. The request snapshot is
+revalidated by Stage 5.4's provider-bound extractor. Gemini and Groq both use
+the same shared `ProviderTransport`/`build_payload()` path; no adapter-specific
+payload transformation was found. The builder overrides `model` with the
+trusted concrete target and forces non-streaming for the effective payload.
+A non-`auto` request model must exactly match that target. The schema's
+supported fields are `model`, ordered `messages`, `temperature`, `top_p`,
+`max_tokens`, `max_completion_tokens`, `stream`, `stream_options`, `tools`,
+`tool_choice` and `response_format`; unknown fields such as `n`, `stop`,
+`seed` and penalties are rejected by the strict schema.
+
+The supplied `GuardrailInputDecision` contains no request fingerprint.
+Derivation therefore re-extracts and re-evaluates the exact clean effective
+request against the supplied snapshot using Stage 5.3's existing extraction,
+normalization and literal matching primitives. This prevents an allowed
+decision for request A from being paired with blocked request B, and proves
+that the current content satisfies that policy snapshot. It does not prove
+which request was evaluated historically or that a historical evaluator ran.
+
+Canonical JSON uses UTF-8, sorted object keys, ordered arrays, exact strings
+without normalization, finite numbers and compact separators. Integer and
+floating-point representations remain distinct (`1` vs `1.0`); `-0.0` and
+`0.0` remain distinct. The shared transport's `exclude_none` behavior makes
+omitted and explicit-null optional fields equivalent, while explicit empty
+arrays remain serialized. It rejects malformed Unicode, unsupported values,
+cycles, depth above 128, more than 131,072 nodes, or canonical output above
+512 KiB. Canonical strings are UTF-8 counted incrementally before bounded
+encoding. Stage 5.4 separately revalidates 256 messages, 64 KiB aggregate
+supported text and 64 KiB tool text. No truncation occurs. Initial HTTP body
+parsing remains outside the standalone evaluator's bounds.
+
+`CacheIdentity.value` is `cache:v1:<sha256>`. The proposed logical
+namespace-bound key string is
+`<validated-namespace>:cache:{team:<team_id>}:completion:<sha256>`. The
+namespace is checked with the existing Redis namespace validator, and the
+resource segment is distinct from RPM and financial keys. The current
+`RedisKey` allowlist does not admit this cache resource; Stage 5.6 does not
+construct a `RedisKey`, perform Redis I/O, store cache entries, enforce
+ownership, set a TTL or perform lookup/population. The key shape remains a
+proposal, not organizer approval. SHA-256 is not encryption or authorization.
+
+Identity generation does not establish cache eligibility. It cannot prove
+that a caller-supplied `ResolvedTarget` was the actual provider execution
+target, or infer personalized/evaluation workloads. A future lookup must use a pinned eligible target, and population
+after fallback must use the successful target from the execution attempt
+records, never the primary target by assumption. Output PII findings and
+final output protection, response completeness/failure, cache-hit output
+protection, ownership and cache-entry validation remain future lifecycle
+gates. No gateway activation, provider call, Redis mutation, RPM/financial
+side effect, or change to normal bootstrap is part of this stage. Public
+accounting remains disabled.
