@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from services.gateway.api.schemas import TokenUsage
 from services.gateway.chat.resolver import ResolvedTarget
 
 from .attempts import ActualAttemptEvidence
@@ -20,6 +21,9 @@ if TYPE_CHECKING:
 
 MAX_COUNTER = 9_223_372_036_854_775_807
 MAX_DURATION_NS = 86_400_000 * 1_000_000  # Same provisional 24-hour event bound.
+MAX_TELEMETRY_EXPENDITURE_UNITS = 10**60 - 1
+MAX_TELEMETRY_OWNERS = 1024
+_USAGE_NOT_SUPPLIED = object()
 _PROVIDER = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 _FAILURE_OUTCOMES = frozenset(
@@ -116,6 +120,37 @@ class ProviderMetricSnapshot:
     rejected_measurement: int
     trace_submission_failures: int
     scope: str = "process_lifetime_counters_count_window_latency"
+    usage_expenditure: UsageExpenditureSnapshot | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UsageExpenditureSeries:
+    provider: str
+    model: str
+    usage_observations: int
+    known_usage: int
+    unknown_usage: int
+    invalid_usage: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    expenditure_observations: int
+    estimated_expenditure_units: int
+    validated_expenditure_units: int
+    reserved_expenditure_units: int
+    settled_expenditure_units: int
+    uncertain_expenditure_units: int
+    unavailable_expenditure_units: int
+    unknown_expenditure: int
+
+
+@dataclass(frozen=True, slots=True)
+class UsageExpenditureSnapshot:
+    series: tuple[UsageExpenditureSeries, ...]
+    retained_usage_owners: int
+    retained_expenditure_owners: int
+    rejected_usage: int
+    rejected_expenditure: int
 
 
 @dataclass(slots=True)
@@ -139,6 +174,25 @@ class _Active:
     evidence: ActualAttemptEvidence
     start_ns: int
     first_chunk_seen: bool = False
+
+
+@dataclass(slots=True)
+class _UsageExpenditureSeries:
+    usage_observations: int = 0
+    known_usage: int = 0
+    unknown_usage: int = 0
+    invalid_usage: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    expenditure_observations: int = 0
+    estimated_expenditure_units: int = 0
+    validated_expenditure_units: int = 0
+    reserved_expenditure_units: int = 0
+    settled_expenditure_units: int = 0
+    uncertain_expenditure_units: int = 0
+    unavailable_expenditure_units: int = 0
+    unknown_expenditure: int = 0
 
 
 def _percentile(samples: deque[int], percent: int) -> float | None:
@@ -194,6 +248,16 @@ class ProviderMetrics:
         }
         self._active: dict[object, _Active] = {}
         self._dropped: dict[object, ActualAttemptEvidence] = {}
+        self._usage_expenditure_series = {
+            (target.provider, target.model): _UsageExpenditureSeries() for target in config.targets
+        }
+        self._usage_owners: OrderedDict[str, ActualAttemptEvidence] = OrderedDict()
+        self._expenditure_owners: OrderedDict[str, ActualAttemptEvidence] = OrderedDict()
+        self._usage_seen: OrderedDict[str, None] = OrderedDict()
+        self._expenditure_seen: OrderedDict[str, None] = OrderedDict()
+        self._completed_attempts: OrderedDict[str, ActualAttemptEvidence] = OrderedDict()
+        self._usage_expenditure_rejected_usage = 0
+        self._usage_expenditure_rejected_expenditure = 0
         self._diagnostics = {
             "dropped_capacity": 0,
             "rejected_dimension": 0,
@@ -234,7 +298,14 @@ class ProviderMetrics:
         if evidence.fallback:
             series.fallbacks = min(MAX_COUNTER, series.fallbacks + 1)
 
-    def _emit(self, evidence: ActualAttemptEvidence, outcome: str, elapsed_ns: int | None) -> None:
+    def _emit(
+        self,
+        evidence: ActualAttemptEvidence,
+        outcome: str,
+        elapsed_ns: int | None,
+        usage_status: str = "unknown",
+        usage: TokenUsage | None = None,
+    ) -> None:
         if self.trace_queue is None:
             return
         try:
@@ -244,12 +315,23 @@ class ProviderMetrics:
             if correlation is None or correlation.team_id is None:
                 return
             elapsed_ms = None if elapsed_ns is None else elapsed_ns // 1_000_000
+            usage_snapshot = None
+            if usage_status == "known" and type(usage) is TokenUsage:
+                from .events import UsageSnapshot
+
+                usage_snapshot = UsageSnapshot(
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens,
+                )
             event = ActualAttemptEvent.from_evidence(
                 correlation,
                 evidence,
                 timestamp_utc=datetime.now(UTC),
                 outcome=outcome,
                 elapsed_ms=elapsed_ms,
+                usage_status=usage_status,
+                usage=usage_snapshot,
             )
             if self.trace_queue.submit(event).outcome != "accepted":
                 self._count("trace_submission_failures")
@@ -258,6 +340,9 @@ class ProviderMetrics:
 
     def begin(self, evidence: ActualAttemptEvidence) -> object | None:
         if type(evidence) is not ActualAttemptEvidence:
+            self._count("rejected_measurement")
+            return None
+        if evidence.attempt_id.value in self._completed_attempts:
             self._count("rejected_measurement")
             return None
         if any(
@@ -311,18 +396,335 @@ class ProviderMetrics:
         )
         return True
 
-    def finish(self, token: object | None, evidence: ActualAttemptEvidence, outcome: str) -> bool:
+    def _retained_owner(
+        self,
+        owners: OrderedDict[str, ActualAttemptEvidence],
+        evidence: ActualAttemptEvidence,
+    ) -> bool:
+        attempt_id = evidence.attempt_id.value
+        existing = owners.get(attempt_id)
+        if existing is not None:
+            return False
+        if len(owners) >= MAX_TELEMETRY_OWNERS:
+            owners.popitem(last=False)
+        owners[attempt_id] = evidence
+        return True
+
+    def _record_usage(
+        self,
+        evidence: ActualAttemptEvidence,
+        usage: TokenUsage | None,
+    ) -> bool:
+        if type(evidence) is not ActualAttemptEvidence:
+            self._usage_expenditure_rejected_usage = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_usage + 1
+            )
+            return False
+        active_or_dropped = any(
+            active.evidence is evidence or active.evidence.attempt_id == evidence.attempt_id
+            for active in self._active.values()
+        ) or any(
+            dropped is evidence or dropped.attempt_id == evidence.attempt_id
+            for dropped in self._dropped.values()
+        )
+        if not active_or_dropped:
+            self._usage_expenditure_rejected_usage = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_usage + 1
+            )
+            return False
+        active_or_dropped = any(
+            active.evidence is evidence or active.evidence.attempt_id == evidence.attempt_id
+            for active in self._active.values()
+        ) or any(
+            dropped is evidence or dropped.attempt_id == evidence.attempt_id
+            for dropped in self._dropped.values()
+        )
+        if not active_or_dropped:
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER,
+                getattr(self, "_usage_expenditure_rejected_expenditure", 0) + 1,
+            )
+            return False
+        key = (evidence.target.provider, evidence.target.model)
+        if key not in self._usage_expenditure_series:
+            self._usage_expenditure_rejected_usage = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_usage + 1
+            )
+            return False
+        if evidence.attempt_id.value in self._usage_seen:
+            self._usage_expenditure_rejected_usage = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_usage + 1
+            )
+            return False
+        if not self._retained_owner(self._usage_owners, evidence):
+            self._usage_expenditure_rejected_usage = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_usage + 1
+            )
+            return False
+        if len(self._usage_seen) >= MAX_TELEMETRY_OWNERS:
+            self._usage_seen.popitem(last=False)
+        self._usage_seen[evidence.attempt_id.value] = None
+        row = self._usage_expenditure_series[key]
+        row.usage_observations = min(MAX_COUNTER, row.usage_observations + 1)
+        if usage is None:
+            row.unknown_usage = min(MAX_COUNTER, row.unknown_usage + 1)
+            return True
+        if type(usage) is not TokenUsage:
+            row.invalid_usage = min(MAX_COUNTER, row.invalid_usage + 1)
+            return True
+        if (
+            type(usage.prompt_tokens) is not int
+            or type(usage.completion_tokens) is not int
+            or type(usage.total_tokens) is not int
+            or not 0 <= usage.prompt_tokens <= 10_000_000_000
+            or not 0 <= usage.completion_tokens <= 10_000_000_000
+            or not 0 <= usage.total_tokens <= 20_000_000_000
+            or usage.total_tokens != usage.prompt_tokens + usage.completion_tokens
+        ):
+            row.invalid_usage = min(MAX_COUNTER, row.invalid_usage + 1)
+            return True
+        row.known_usage = min(MAX_COUNTER, row.known_usage + 1)
+        row.prompt_tokens = min(MAX_COUNTER, row.prompt_tokens + usage.prompt_tokens)
+        row.completion_tokens = min(MAX_COUNTER, row.completion_tokens + usage.completion_tokens)
+        row.total_tokens = min(MAX_COUNTER, row.total_tokens + usage.total_tokens)
+        return True
+
+    def observe_usage(
+        self,
+        evidence: ActualAttemptEvidence,
+        usage: TokenUsage | None,
+    ) -> bool:
+        if type(evidence) is not ActualAttemptEvidence:
+            self._usage_expenditure_rejected_usage = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_usage + 1
+            )
+            return False
+        active_or_dropped = any(
+            active.evidence is evidence or active.evidence.attempt_id == evidence.attempt_id
+            for active in self._active.values()
+        ) or any(
+            dropped is evidence or dropped.attempt_id == evidence.attempt_id
+            for dropped in self._dropped.values()
+        )
+        if not active_or_dropped:
+            self._usage_expenditure_rejected_usage = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_usage + 1
+            )
+            return False
+        return self._record_usage(evidence, usage)
+
+    def _record_expenditure(
+        self,
+        evidence: ActualAttemptEvidence,
+        status: str,
+        cost: object | None = None,
+    ) -> bool:
+        if type(evidence) is not ActualAttemptEvidence or status not in {
+            "estimated",
+            "validated",
+            "reserved",
+            "settled",
+            "uncertain",
+            "unavailable",
+        }:
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER,
+                getattr(
+                    self,
+                    "_usage_expenditure_rejected_expenditure",
+                    0,
+                )
+                + 1,
+            )
+            return False
+        key = (evidence.target.provider, evidence.target.model)
+        if key not in self._usage_expenditure_series:
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER,
+                getattr(self, "_usage_expenditure_rejected_expenditure", 0) + 1,
+            )
+            return False
+        active_or_dropped = any(
+            active.evidence is evidence or active.evidence.attempt_id == evidence.attempt_id
+            for active in self._active.values()
+        ) or any(
+            dropped is evidence or dropped.attempt_id == evidence.attempt_id
+            for dropped in self._dropped.values()
+        )
+        if not active_or_dropped:
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER,
+                getattr(self, "_usage_expenditure_rejected_expenditure", 0) + 1,
+            )
+            return False
+        if evidence.attempt_id.value in self._expenditure_seen:
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER,
+                getattr(self, "_usage_expenditure_rejected_expenditure", 0) + 1,
+            )
+            return False
+        if status == "unavailable":
+            if cost is not None:
+                self._usage_expenditure_rejected_expenditure = min(
+                    MAX_COUNTER, self._usage_expenditure_rejected_expenditure + 1
+                )
+                return False
+        elif cost is None:
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_expenditure + 1
+            )
+            return False
+        elif cost is not None:
+            try:
+                from services.gateway.accounting.money import AttemptCost
+
+                valid_cost = type(cost) is AttemptCost
+            except Exception:
+                valid_cost = False
+            if not valid_cost:
+                self._usage_expenditure_rejected_expenditure = min(
+                    MAX_COUNTER,
+                    getattr(self, "_usage_expenditure_rejected_expenditure", 0) + 1,
+                )
+                return False
+        if not self._retained_owner(self._expenditure_owners, evidence):
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER,
+                getattr(self, "_usage_expenditure_rejected_expenditure", 0) + 1,
+            )
+            return False
+        if len(self._expenditure_seen) >= MAX_TELEMETRY_OWNERS:
+            self._expenditure_seen.popitem(last=False)
+        self._expenditure_seen[evidence.attempt_id.value] = None
+        row = self._usage_expenditure_series[key]
+        row.expenditure_observations = min(MAX_COUNTER, row.expenditure_observations + 1)
+        if status == "unavailable":
+            row.unknown_expenditure = min(MAX_COUNTER, row.unknown_expenditure + 1)
+            return True
+        units = 0
+        if cost is not None:
+            units = cost.units
+        field = {
+            "estimated": "estimated_expenditure_units",
+            "validated": "validated_expenditure_units",
+            "reserved": "reserved_expenditure_units",
+            "settled": "settled_expenditure_units",
+            "uncertain": "uncertain_expenditure_units",
+        }[status]
+        setattr(
+            row,
+            field,
+            min(MAX_TELEMETRY_EXPENDITURE_UNITS, getattr(row, field) + units),
+        )
+        return True
+
+    def observe_expenditure(
+        self,
+        evidence: ActualAttemptEvidence,
+        status: str,
+        cost: object | None = None,
+    ) -> bool:
+        if type(evidence) is not ActualAttemptEvidence:
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER, self._usage_expenditure_rejected_expenditure + 1
+            )
+            return False
+        active_or_dropped = any(
+            active.evidence is evidence or active.evidence.attempt_id == evidence.attempt_id
+            for active in self._active.values()
+        ) or any(
+            dropped is evidence or dropped.attempt_id == evidence.attempt_id
+            for dropped in self._dropped.values()
+        )
+        if not active_or_dropped:
+            self._usage_expenditure_rejected_expenditure = min(
+                MAX_COUNTER,
+                getattr(self, "_usage_expenditure_rejected_expenditure", 0) + 1,
+            )
+            return False
+        return self._record_expenditure(evidence, status, cost)
+
+    def usage_expenditure_snapshot(self) -> UsageExpenditureSnapshot:
+        rows = [
+            UsageExpenditureSeries(
+                provider,
+                model,
+                row.usage_observations,
+                row.known_usage,
+                row.unknown_usage,
+                row.invalid_usage,
+                row.prompt_tokens,
+                row.completion_tokens,
+                row.total_tokens,
+                row.expenditure_observations,
+                row.estimated_expenditure_units,
+                row.validated_expenditure_units,
+                row.reserved_expenditure_units,
+                row.settled_expenditure_units,
+                row.uncertain_expenditure_units,
+                row.unavailable_expenditure_units,
+                row.unknown_expenditure,
+            )
+            for (provider, model), row in sorted(self._usage_expenditure_series.items())
+        ]
+        return UsageExpenditureSnapshot(
+            tuple(rows),
+            len(self._usage_owners),
+            len(self._expenditure_owners),
+            getattr(self, "_usage_expenditure_rejected_usage", 0),
+            getattr(self, "_usage_expenditure_rejected_expenditure", 0),
+        )
+
+    def observe_usage_evidence(
+        self,
+        evidence: ActualAttemptEvidence,
+        usage: TokenUsage | None,
+    ) -> bool:
+        return self.observe_usage(evidence, usage)
+
+    def observe_expenditure_evidence(
+        self,
+        evidence: ActualAttemptEvidence,
+        status: str,
+        cost: object | None = None,
+    ) -> bool:
+        return self.observe_expenditure(evidence, status, cost)
+
+    def finish(
+        self,
+        token: object | None,
+        evidence: ActualAttemptEvidence,
+        outcome: str,
+        *,
+        usage: object = _USAGE_NOT_SUPPLIED,
+        expenditure_status: str | None = None,
+        expenditure_cost: object | None = None,
+    ) -> bool:
         if (
             type(token) is not object
             or type(evidence) is not ActualAttemptEvidence
             or type(outcome) is not str
         ):
             return False
+        usage_status = (
+            "known"
+            if type(usage) is TokenUsage
+            else "invalid"
+            if usage is not _USAGE_NOT_SUPPLIED and usage is not None
+            else "unknown"
+        )
         dropped_evidence = self._dropped.get(token)
         if dropped_evidence is not None:
             if dropped_evidence is not evidence or outcome not in _OUTCOMES:
                 return False
+            if usage is not _USAGE_NOT_SUPPLIED:
+                self._record_usage(evidence, usage)
+            if expenditure_status is not None:
+                self._record_expenditure(evidence, expenditure_status, expenditure_cost)
             del self._dropped[token]
+            if len(self._completed_attempts) >= MAX_TELEMETRY_OWNERS:
+                self._completed_attempts.popitem(last=False)
+            self._completed_attempts[evidence.attempt_id.value] = evidence
             series = self._series[(evidence.target.provider, evidence.target.model)]
             field = (
                 "failures"
@@ -344,12 +746,19 @@ class ProviderMetrics:
                 if outcome == "failure"
                 else "abandoned"
             )
-            self._emit(evidence, event_outcome, None)
+            self._emit(evidence, event_outcome, None, usage_status, usage)
             return True
         active = self._active.get(token)
         if active is None or active.evidence is not evidence or outcome not in _OUTCOMES:
             return False
+        if usage is not _USAGE_NOT_SUPPLIED:
+            self._record_usage(evidence, usage)
+        if expenditure_status is not None:
+            self._record_expenditure(evidence, expenditure_status, expenditure_cost)
         del self._active[token]
+        if len(self._completed_attempts) >= MAX_TELEMETRY_OWNERS:
+            self._completed_attempts.popitem(last=False)
+        self._completed_attempts[evidence.attempt_id.value] = evidence
         series = self._series[(evidence.target.provider, evidence.target.model)]
         series.active -= 1
         field = (
@@ -377,7 +786,7 @@ class ProviderMetrics:
             if outcome == "failure"
             else "abandoned"
         )
-        self._emit(evidence, event_outcome, duration)
+        self._emit(evidence, event_outcome, duration, usage_status, usage)
         return True
 
     def snapshot(self) -> ProviderMetricSnapshot:
@@ -410,4 +819,9 @@ class ProviderMetrics:
                     _rate(series.fallbacks, series.attempts),
                 )
             )
-        return ProviderMetricSnapshot(tuple(rows), len(self._active), **self._diagnostics)
+        return ProviderMetricSnapshot(
+            tuple(rows),
+            len(self._active),
+            **self._diagnostics,
+            usage_expenditure=self.usage_expenditure_snapshot(),
+        )

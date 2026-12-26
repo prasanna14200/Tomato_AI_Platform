@@ -1,5 +1,32 @@
 # Architecture decisions
 
+## Stage 6.7 token and expenditure telemetry
+
+- Provider usage is accepted only as exact validated prompt, completion and
+  matching total token counts. Missing usage is unknown and inconsistent or
+  malformed usage is invalid. Response text is never used to infer usage.
+- Modeled expenditure uses `PricingSnapshot` and `actual_cost()` with exact
+  integer `10^-24` INR units. It is observational and never changes
+  reservation, settlement or uncertain liability state in Redis.
+- Usage and expenditure have separate 1024-entry historical ownership bounds.
+  Duplicate and foreign actual-attempt evidence is rejected. Counter and
+  monetary aggregate saturation is explicit and snapshots remain immutable.
+
+## Stage 6.7 token and expenditure telemetry
+
+- Usage is provider-reported `prompt_tokens`, `completion_tokens`, and
+  `total_tokens`; no response text or estimate is substituted for missing usage.
+  Known zero differs from unknown and malformed usage.
+- Actual-cost telemetry uses the existing exact `10^-24` INR representation and
+  the immutable pricing snapshot from the attempt. It is modeled observational
+  evidence, not provider billing, and does not change Redis state or settlement.
+- Usage and expenditure have separate bounded historical ownership sets capped
+  at 1024 entries. Duplicate or foreign observations are rejected. Counters
+  saturate and monetary aggregates stop at `10^60-1` units.
+- Estimated, validated, reserved, settled, uncertain and unavailable expenditure
+  remain distinct categories. Reservations are not settled spending, and
+  uncertain liability is not confirmed billing.
+
 ## Stage 6.6 provider measurement ownership
 
 - Count provider attempts only after executor-issued `ActualAttemptEvidence` at

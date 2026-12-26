@@ -21,6 +21,7 @@ from services.gateway.api.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     StreamOptions,
+    TokenUsage,
 )
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
@@ -50,6 +51,7 @@ from .retry import RetryClassification, classify_failure, evaluate_retry
 
 _logger = logging.getLogger("tomato.gateway")
 _T = TypeVar("_T")
+_USAGE_NOT_SUPPLIED = object()
 _CLEANUP_SECONDS = 5.0
 _MAX_EXECUTION_EVIDENCE_BYTES = 512 * 1024
 _MAX_EXECUTION_EVIDENCE_NODES = 131_072
@@ -554,14 +556,49 @@ class ResilienceExecutor:
             return None
 
     def _metric_finish(
-        self, token: object | None, evidence: ActualAttemptEvidence | None, outcome: str
+        self,
+        token: object | None,
+        evidence: ActualAttemptEvidence | None,
+        outcome: str,
+        *,
+        usage: object = _USAGE_NOT_SUPPLIED,
+        expenditure_status: str | None = None,
+        expenditure_cost: object | None = None,
     ) -> None:
         if self._provider_metrics is None or token is None or evidence is None:
             return
         try:
-            self._provider_metrics.finish(token, evidence, outcome)
+            kwargs = {}
+            if usage is not _USAGE_NOT_SUPPLIED:
+                kwargs["usage"] = usage
+            if expenditure_status is not None:
+                kwargs["expenditure_status"] = expenditure_status
+                kwargs["expenditure_cost"] = expenditure_cost
+            self._provider_metrics.finish(token, evidence, outcome, **kwargs)
         except Exception:
             _logger.error("Provider metrics failed; internal_error")
+
+    def _observe_usage_expenditure(
+        self,
+        evidence: ActualAttemptEvidence | None,
+        usage: object | None,
+        plan: RankedPlan,
+        target: ResolvedTarget,
+    ) -> tuple[str, object | None]:
+        if self._provider_metrics is None or evidence is None:
+            return "unavailable", None
+        if type(usage) is not TokenUsage:
+            return "unavailable", None
+        pricing = self._pricing_for(plan, target)
+        if pricing is None:
+            return "unavailable", None
+        try:
+            from services.gateway.accounting.pricing import actual_cost
+
+            cost = actual_cost(usage, pricing)
+            return "validated", cost
+        except Exception:
+            return "unavailable", None
 
     def _metric_first_chunk(
         self, token: object | None, evidence: ActualAttemptEvidence | None
@@ -1141,16 +1178,31 @@ class ResilienceExecutor:
                             raise ProviderProtocolError("gateway")
                     except ProviderError as error:
                         self._metric_finish(
-                            metric_token, actual_attempt, classify_failure(error).category
+                            metric_token,
+                            actual_attempt,
+                            classify_failure(error).category,
+                            usage=None,
+                            expenditure_status="unavailable",
                         )
                         raise
                     except asyncio.CancelledError:
-                        self._metric_finish(metric_token, actual_attempt, "cancelled")
+                        self._metric_finish(
+                            metric_token,
+                            actual_attempt,
+                            "cancelled",
+                            usage=None,
+                            expenditure_status="unavailable",
+                        )
                         raise
                     except BaseException:
-                        self._metric_finish(metric_token, actual_attempt, "unknown")
+                        self._metric_finish(
+                            metric_token,
+                            actual_attempt,
+                            "unknown",
+                            usage=None,
+                            expenditure_status="unavailable",
+                        )
                         raise
-                    self._metric_finish(metric_token, actual_attempt, "success")
                     return result
 
                 try:
@@ -1254,6 +1306,21 @@ class ResilienceExecutor:
                         if cleanup_cancelled:
                             raise asyncio.CancelledError from None
                         raise ExecutionAccountingError from None
+                    expenditure_status, expenditure_cost = self._observe_usage_expenditure(
+                        actual_attempt,
+                        response.usage,
+                        plan,
+                        target,
+                    )
+                    self._metric_finish(
+                        metric_token,
+                        actual_attempt,
+                        "success",
+                        usage=response.usage,
+                        expenditure_status=expenditure_status,
+                        expenditure_cost=expenditure_cost,
+                    )
+                    metric_token = None
                     await self._settle(permit, "success")
                     record(
                         AttemptRecord(
@@ -1468,7 +1535,20 @@ class ResilienceExecutor:
                         raise ProviderProtocolError("gateway")
                     close_attempted = True
                     await self._close_stream(chunks)
-                    self._metric_finish(metric_token, actual_attempt, "success")
+                    expenditure_status, expenditure_cost = self._observe_usage_expenditure(
+                        actual_attempt,
+                        object() if invalid_usage else usage,
+                        plan,
+                        target,
+                    )
+                    self._metric_finish(
+                        metric_token,
+                        actual_attempt,
+                        "success",
+                        usage=object() if invalid_usage else usage,
+                        expenditure_status=expenditure_status,
+                        expenditure_cost=expenditure_cost,
+                    )
                     metric_token = None
                     await self._reconcile_success(
                         accounting_authorization,
@@ -1493,7 +1573,13 @@ class ResilienceExecutor:
                     if chunks is not None and not close_attempted:
                         cleanup_cancelled = await self._close_stream(chunks, primary=error)
                     classification = classify_failure(error)
-                    self._metric_finish(metric_token, actual_attempt, classification.category)
+                    self._metric_finish(
+                        metric_token,
+                        actual_attempt,
+                        classification.category,
+                        usage=None,
+                        expenditure_status="unavailable",
+                    )
                     metric_token = None
                     reason = (
                         "provider_timeout"
@@ -1550,7 +1636,13 @@ class ResilienceExecutor:
                     cleanup_cancelled = False
                     if chunks is not None and not close_attempted:
                         cleanup_cancelled = await self._close_stream(chunks, primary=error)
-                    self._metric_finish(metric_token, actual_attempt, metric_outcome)
+                    self._metric_finish(
+                        metric_token,
+                        actual_attempt,
+                        metric_outcome,
+                        usage=None,
+                        expenditure_status="unavailable",
+                    )
                     metric_token = None
                     reason = (
                         "cancellation"
@@ -1580,7 +1672,13 @@ class ResilienceExecutor:
                         raise asyncio.CancelledError from None
                     raise
                 finally:
-                    self._metric_finish(metric_token, actual_attempt, metric_outcome)
+                    self._metric_finish(
+                        metric_token,
+                        actual_attempt,
+                        metric_outcome,
+                        usage=None,
+                        expenditure_status="unavailable",
+                    )
         if last_error is not None:
             raise last_error
         raise ExecutionUnavailableError(tuple(synthetic))

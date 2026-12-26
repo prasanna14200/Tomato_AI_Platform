@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import FrozenInstanceError
+from datetime import UTC, datetime
 
 import pytest
 from pydantic import SecretStr
@@ -15,7 +16,8 @@ from test_routing_executor import (
     stream,
 )
 
-from services.gateway.api.schemas import ChatCompletionChunk
+from services.gateway.accounting.money import AttemptCost
+from services.gateway.api.schemas import ChatCompletionChunk, TokenUsage
 from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.main import create_app
 from services.gateway.observability.attempts import ActualAttemptEvidence, ActualAttemptId
@@ -25,9 +27,10 @@ from services.gateway.observability.correlation import (
     enter_correlation,
     exit_correlation,
 )
-from services.gateway.observability.events import parse_event
+from services.gateway.observability.events import ActualAttemptEvent, UsageSnapshot, parse_event
 from services.gateway.observability.metrics import (
     MAX_COUNTER,
+    MAX_TELEMETRY_EXPENDITURE_UNITS,
     ProviderMetricConfig,
     ProviderMetricError,
     ProviderMetrics,
@@ -160,6 +163,372 @@ def test_invalid_duration_terminal_event_validates_and_serializes():
         exit_correlation(scope, lease)
 
 
+def test_uninvoked_usage_and_expenditure_are_rejected():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    item = evidence()
+    assert not metrics.observe_usage(
+        item,
+        TokenUsage(prompt_tokens=1, completion_tokens=0, total_tokens=1),
+    )
+    assert not metrics.observe_expenditure(item, "validated", AttemptCost(123))
+    assert metrics.usage_expenditure_snapshot().retained_usage_owners == 0
+    assert metrics.usage_expenditure_snapshot().retained_expenditure_owners == 0
+
+
+def test_usage_and_expenditure_ownership_and_duplicate_observation():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    item = evidence()
+    usage = TokenUsage(prompt_tokens=2, completion_tokens=3, total_tokens=5)
+    item_token = metrics.begin(item)
+    assert item_token is not None
+    assert metrics.observe_usage(item, usage)
+    assert not metrics.observe_usage(item, usage)
+    assert not metrics.observe_usage_evidence(item, usage)
+    zero = TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    zero_item = evidence(sequence=2)
+    zero_token = metrics.begin(zero_item)
+    assert zero_token is not None
+    assert metrics.observe_usage(zero_item, zero)
+    unknown_item = evidence(sequence=3)
+    unknown_token = metrics.begin(unknown_item)
+    assert unknown_token is not None
+    assert metrics.observe_usage(unknown_item, None)
+    malformed_item = evidence(sequence=4)
+    malformed_token = metrics.begin(malformed_item)
+    assert malformed_token is not None
+    assert metrics.observe_usage(malformed_item, "malformed")
+
+    cost = AttemptCost(123)
+    assert metrics.observe_expenditure(item, "validated", cost)
+    assert not metrics.observe_expenditure(item, "settled", cost)
+    snapshot = metrics.usage_expenditure_snapshot()
+    row = snapshot.series[0]
+    assert (row.usage_observations, row.known_usage, row.unknown_usage, row.invalid_usage) == (
+        4,
+        2,
+        1,
+        1,
+    )
+    assert (row.prompt_tokens, row.completion_tokens, row.total_tokens) == (2, 3, 5)
+    assert row.validated_expenditure_units == 123
+    assert snapshot.retained_usage_owners == 4
+    assert snapshot.retained_expenditure_owners == 1
+
+
+def test_uninvoked_evidence_rejects_usage_and_expenditure():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    item = evidence(sequence=1)
+    assert not metrics.observe_usage(
+        item,
+        TokenUsage(prompt_tokens=1, completion_tokens=0, total_tokens=1),
+    )
+    assert not metrics.observe_expenditure(item, "validated", AttemptCost(123))
+
+
+def test_expenditure_missing_cost_and_unavailable_cost_are_rejected():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    item = evidence()
+    item_token = metrics.begin(item)
+    assert item_token is not None
+    assert not metrics.observe_expenditure(item, "settled", None)
+    assert not metrics.observe_expenditure(item, "unavailable", AttemptCost(1))
+    assert metrics.observe_expenditure(item, "unavailable", None)
+
+
+@pytest.mark.asyncio
+async def test_json_success_observes_usage_in_executor():
+    executor, _, _, _, first, _, candidates = setup()
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    executor._provider_metrics = metrics
+    usage = TokenUsage(prompt_tokens=2, completion_tokens=3, total_tokens=5)
+    first.actions = [response("model-a").model_copy(update={"usage": usage})]
+    await complete(executor, candidates, ordered=("gemini",))
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert (row.known_usage, row.prompt_tokens, row.completion_tokens, row.total_tokens) == (
+        1,
+        2,
+        3,
+        5,
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_success_observes_usage_once():
+    executor, _, _, _, first, _, candidates = setup()
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    executor._provider_metrics = metrics
+    usage_chunk = ChatCompletionChunk.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "model-a",
+            "choices": [],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
+        }
+    )
+
+    async def provider_stream(_request, *, model):
+        yield chunk(model, finish="stop")
+        yield usage_chunk
+
+    first.stream = provider_stream
+    output = stream(executor, candidates, ordered=("gemini",))
+    received = [item async for item in output]
+    assert len(received) == 2
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert (row.known_usage, row.prompt_tokens, row.completion_tokens, row.total_tokens) == (
+        1,
+        4,
+        6,
+        10,
+    )
+
+
+def test_terminal_finish_observes_usage_and_validated_expenditure():
+    clock = Tick()
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)), clock_ns=clock)
+    item = evidence()
+    token = metrics.begin(item)
+    usage = TokenUsage(prompt_tokens=2, completion_tokens=3, total_tokens=5)
+    assert metrics.finish(
+        token,
+        item,
+        "success",
+        usage=usage,
+        expenditure_status="validated",
+        expenditure_cost=AttemptCost(123),
+    )
+    snapshot = metrics.usage_expenditure_snapshot()
+    row = snapshot.series[0]
+    assert row.known_usage == 1
+    assert (row.prompt_tokens, row.completion_tokens, row.total_tokens) == (2, 3, 5)
+    assert row.validated_expenditure_units == 123
+
+
+def test_genuine_usage_eviction_replay_requires_lifecycle_ownership():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,), max_series=1))
+    first = evidence(sequence=1)
+    first_token = metrics.begin(first)
+    assert first_token is not None
+    assert metrics.observe_usage(
+        first, TokenUsage(prompt_tokens=1, completion_tokens=0, total_tokens=1)
+    )
+    assert metrics.finish(first_token, first, "success")
+    for number in range(1024):
+        extra = evidence(sequence=(number % 32) + 1)
+        extra_token = metrics.begin(extra)
+        assert extra_token is not None
+        assert metrics.observe_usage(
+            extra,
+            TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+        )
+        assert metrics.finish(extra_token, extra, "success")
+    assert not metrics.observe_usage(
+        first, TokenUsage(prompt_tokens=1, completion_tokens=0, total_tokens=1)
+    )
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert row.prompt_tokens == 1
+
+
+def test_genuine_expenditure_eviction_replay_requires_lifecycle_ownership():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,), max_series=1))
+    first = evidence(sequence=1)
+    first_token = metrics.begin(first)
+    assert first_token is not None
+    assert metrics.observe_expenditure(first, "validated", AttemptCost(123))
+    assert metrics.finish(first_token, first, "success")
+    for number in range(1024):
+        extra = evidence(sequence=(number % 32) + 1)
+        extra_token = metrics.begin(extra)
+        assert extra_token is not None
+        assert metrics.observe_expenditure(extra, "unavailable", None)
+        assert metrics.finish(extra_token, extra, "success")
+    assert not metrics.observe_expenditure(first, "validated", AttemptCost(123))
+
+
+def test_runtime_terminal_finish_prevents_replay_after_window_eviction():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,), max_series=1))
+    item = evidence(sequence=1)
+    token = metrics.begin(item)
+    usage = TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    assert metrics.finish(
+        token,
+        item,
+        "success",
+        usage=usage,
+        expenditure_status="validated",
+        expenditure_cost=AttemptCost(123),
+    )
+    for number in range(1024):
+        extra = evidence(sequence=(number % 32) + 1)
+        extra_token = metrics.begin(extra)
+        assert extra_token is not None
+        assert metrics.finish(extra_token, extra, "unknown")
+    assert not metrics.finish(
+        token,
+        item,
+        "success",
+        usage=usage,
+        expenditure_status="validated",
+        expenditure_cost=AttemptCost(123),
+    )
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert row.known_usage == 1
+    assert row.validated_expenditure_units == 123
+
+
+def test_expenditure_category_transition_is_not_supported():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,), max_series=1))
+    item = evidence(sequence=1)
+    token = metrics.begin(item)
+    assert metrics.finish(
+        token,
+        item,
+        "success",
+        expenditure_status="validated",
+        expenditure_cost=AttemptCost(123),
+    )
+    assert not metrics.observe_expenditure(item, "settled", AttemptCost(123))
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert row.validated_expenditure_units == 123
+    assert row.settled_expenditure_units == 0
+    for number in range(1024):
+        extra = evidence(sequence=(number % 32) + 1)
+        extra_token = metrics.begin(extra)
+        assert extra_token is not None
+        assert metrics.observe_expenditure(extra, "unavailable", None)
+        assert metrics.finish(extra_token, extra, "unknown")
+    replay_token = metrics.begin(item)
+    assert replay_token is not None
+    assert metrics.observe_expenditure(item, "validated", AttemptCost(123))
+    assert metrics.finish(replay_token, item, "success")
+
+
+def test_terminal_replay_after_window_eviction_requires_lifecycle_ownership():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,), max_series=1))
+    item = evidence()
+    token = metrics.begin(item)
+    usage = TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    assert metrics.finish(
+        token,
+        item,
+        "success",
+        usage=usage,
+        expenditure_status="validated",
+        expenditure_cost=AttemptCost(123),
+    )
+    for number in range(1024):
+        metrics.observe_usage(
+            evidence(sequence=(number % 32) + 1),
+            TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+        )
+        metrics.observe_expenditure(
+            evidence(sequence=(number % 32) + 1),
+            "unavailable",
+            None,
+        )
+    assert not metrics.finish(
+        token,
+        item,
+        "success",
+        usage=usage,
+        expenditure_status="validated",
+        expenditure_cost=AttemptCost(123),
+    )
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert row.known_usage == 1
+    assert row.validated_expenditure_units == 123
+
+
+def test_failed_and_cancelled_terminal_usage_is_unknown_and_expenditure_unavailable():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,), max_series=1))
+
+    failed = evidence(sequence=1)
+    failed_token = metrics.begin(failed)
+    assert metrics.finish(
+        failed_token,
+        failed,
+        "provider_timeout",
+        usage=None,
+        expenditure_status="unavailable",
+    )
+
+    cancelled = evidence(sequence=2)
+    cancelled_token = metrics.begin(cancelled)
+    assert metrics.finish(
+        cancelled_token,
+        cancelled,
+        "cancelled",
+        usage=None,
+        expenditure_status="unavailable",
+    )
+
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert row.unknown_usage == 2
+    assert row.unknown_expenditure == 2
+    assert row.known_usage == 0
+
+
+def test_double_terminal_usage_and_expenditure_is_not_double_counted():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    item = evidence()
+    token = metrics.begin(item)
+    usage = TokenUsage(prompt_tokens=2, completion_tokens=3, total_tokens=5)
+    assert metrics.finish(
+        token,
+        item,
+        "success",
+        usage=usage,
+        expenditure_status="validated",
+        expenditure_cost=AttemptCost(123),
+    )
+    assert not metrics.finish(
+        token,
+        item,
+        "success",
+        usage=usage,
+        expenditure_status="validated",
+        expenditure_cost=AttemptCost(123),
+    )
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert (row.known_usage, row.prompt_tokens, row.completion_tokens, row.total_tokens) == (
+        1,
+        2,
+        3,
+        5,
+    )
+    assert row.validated_expenditure_units == 123
+
+
+def test_usage_expenditure_capacity_and_monetary_saturation():
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,), max_series=1))
+    for number in range(1025):
+        item = evidence(sequence=(number % 32) + 1)
+        token = metrics.begin(item)
+        assert token is not None
+        assert metrics.observe_usage(item, None)
+        assert metrics.finish(token, item, "success")
+    snapshot = metrics.usage_expenditure_snapshot()
+    assert snapshot.retained_usage_owners == 1024
+
+    item = evidence(sequence=1)
+    cost = AttemptCost(123)
+    item_token = metrics.begin(item)
+    assert item_token is not None
+    assert metrics.observe_expenditure(item, "settled", cost)
+    assert metrics.finish(item_token, item, "success")
+    internal = metrics._usage_expenditure_series[(TARGET.provider, TARGET.model)]
+    internal.settled_expenditure_units = MAX_TELEMETRY_EXPENDITURE_UNITS
+    second = evidence(sequence=2)
+    second_token = metrics.begin(second)
+    assert second_token is not None
+    assert metrics.observe_expenditure(second, "settled", cost)
+    assert metrics.finish(second_token, second, "success")
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert row.settled_expenditure_units == MAX_TELEMETRY_EXPENDITURE_UNITS
+
+
 def test_capacity_unknown_durations_and_counter_saturation():
     clock = Tick()
     metrics = ProviderMetrics(ProviderMetricConfig((TARGET,), max_active=1), clock_ns=clock)
@@ -198,6 +567,27 @@ def test_capacity_unknown_durations_and_counter_saturation():
     assert second_token is not None
     assert metrics.snapshot().series[0].attempts == MAX_COUNTER
     assert metrics.finish(second_token, second, "success")
+
+
+@pytest.mark.asyncio
+async def test_json_success_observes_validated_usage_without_financial_settlement():
+    executor, _, _, _, first, _, candidates = setup()
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    executor._provider_metrics = metrics
+    usage = TokenUsage(prompt_tokens=2, completion_tokens=3, total_tokens=5)
+    result = response("model-a").model_copy(update={"usage": usage})
+    first.actions = [result]
+    await complete(executor, candidates, ordered=("gemini",))
+    snapshot = metrics.usage_expenditure_snapshot()
+    row = snapshot.series[0]
+    assert (row.known_usage, row.prompt_tokens, row.completion_tokens, row.total_tokens) == (
+        1,
+        2,
+        3,
+        5,
+    )
+    assert row.validated_expenditure_units == 0
+    assert row.unknown_expenditure == 1
 
 
 @pytest.mark.asyncio
@@ -264,6 +654,41 @@ async def test_unknown_programming_failure_is_not_provider_failure():
         await complete(executor, candidates, ordered=("gemini",))
     row = metrics.snapshot().series[0]
     assert (row.attempts, row.unknown, row.failures, row.active) == (1, 1, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_stream_terminal_usage_observes_once():
+    executor, _, _, _, first, _, candidates = setup()
+    metrics = ProviderMetrics(ProviderMetricConfig((TARGET,)))
+    executor._provider_metrics = metrics
+    usage_chunk = ChatCompletionChunk.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "model-a",
+            "choices": [],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
+        }
+    )
+    finish_chunk = chunk("model-a", finish="stop")
+
+    async def provider_stream(_request, *, model):
+        first.stream_calls += 1
+        yield finish_chunk
+        yield usage_chunk
+
+    first.stream = provider_stream
+    output = stream(executor, candidates, ordered=("gemini",))
+    received = [item async for item in output]
+    assert len(received) == 2
+    row = metrics.usage_expenditure_snapshot().series[0]
+    assert (row.known_usage, row.prompt_tokens, row.completion_tokens, row.total_tokens) == (
+        1,
+        4,
+        6,
+        10,
+    )
 
 
 @pytest.mark.asyncio
@@ -548,6 +973,39 @@ async def test_trace_events_use_trusted_identity_and_queue_drop_is_independent()
         assert metrics.snapshot().trace_submission_failures == 1
         assert metrics.snapshot().series[0].successes == 1
         assert queue.complete(lease)
+    finally:
+        exit_correlation(scope, token)
+
+
+@pytest.mark.asyncio
+async def test_terminal_attempt_event_carries_known_usage_without_expenditure():
+    scope = {"type": "http", "state": {}}
+    token = enter_correlation(scope)
+    try:
+        correlation = bind_authenticated_team(scope, TEST_TEAM)
+        item = ActualAttemptEvidence.new(
+            target=TARGET,
+            sequence=1,
+            retry=False,
+            fallback=False,
+            correlation=current_correlation(),
+            team=TEST_TEAM,
+        )
+        terminal = ActualAttemptEvent.from_evidence(
+            correlation,
+            item,
+            timestamp_utc=datetime.now(UTC),
+            outcome="success",
+            elapsed_ms=1,
+            usage_status="known",
+            usage=UsageSnapshot(prompt_tokens=2, completion_tokens=3, total_tokens=5),
+        )
+        payload = terminal.to_bytes()
+        parsed = parse_event(payload)
+        assert parsed.usage_status == "known"
+        assert parsed.usage.prompt_tokens == 2
+        assert parsed.usage.completion_tokens == 3
+        assert parsed.usage.total_tokens == 5
     finally:
         exit_correlation(scope, token)
 

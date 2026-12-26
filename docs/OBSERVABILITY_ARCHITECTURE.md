@@ -3,6 +3,7 @@
 **Status:** Stages 6.1–6.4 provide architecture, correlation, event contracts
 and a bounded queue. Stage 6.5 adds opt-in SQLite persistence and a worker;
 Stage 6.6 adds opt-in provider metrics and minimal provider event production.
+Stage 6.7 adds bounded provider token and modeled-expenditure telemetry.
 No default runtime producer, public metrics endpoint or retrieval API exists.
 Stages 1–5 are accepted source-development checkpoints, not production evidence.
 The original hackathon problem statement and an authoritative Stage 6 substage
@@ -163,8 +164,10 @@ observer submits version 1 `ActualAttemptEvent` start and terminal events
 without waiting for SQLite. Event IDs are stable per submitted event and both
 events carry the same trusted actual-attempt ID and team/request/trace binding.
 The current event schema encodes cancelled and unknown terminals as
-`abandoned`; metric snapshots keep them separate. Token usage remains unknown
-in these events pending Stage 6.7. Queue overflow or event serialization failure
+`abandoned`; metric snapshots keep them separate. Stage 6.7 telemetry can attach
+validated usage to terminal metric snapshots and may emit usage through existing
+attempt event fields. Modeled expenditure remains separate and is not Redis
+settlement. Queue overflow or event serialization failure
 increments a local diagnostic and cannot modify independent attempt counts,
 provider calls, retries, circuit permits, streaming commitment or Redis
 financial liability. Persisted events may be incomplete; they are not a
@@ -174,6 +177,47 @@ survives sudden power loss. The main database page cap, advisory journal limit,
 WAL checkpoint setting and sidecar size checks do not impose one hard aggregate
 disk quota. A process ending before a deferred loop callback runs may leave
 bounded leases unresolved until exit.
+
+## Stage 6.7 token and expenditure telemetry
+
+Stage 6.7 adds bounded, application-owned usage and modeled-expenditure
+observation. It does not create a ledger or change Redis accounting state.
+`TokenUsage` is accepted only as complete, consistent provider-reported usage.
+Missing usage is `unknown`, malformed or inconsistent usage is `invalid`, and
+known zero remains a known observation. No usage estimate is fabricated from
+response text.
+
+Expenditure telemetry separates `estimated`, `validated`, `reserved`, `settled`,
+`uncertain`, and `unavailable` categories. Validated usage uses the existing
+exact 10^-24 INR arithmetic and original attempt pricing snapshot. Reserved,
+settled and uncertain values describe separate accounting evidence and are never
+deduplicated into one Redis-style ledger. Telemetry snapshots expose only
+observed modeled values, not provider invoices or production billing.
+
+Usage and expenditure ownership are retained separately by actual-attempt ID,
+bounded to 1024 entries each. Duplicate or foreign observations are rejected.
+Each replay window is bounded at 1024 attempt IDs and can evict older replay
+evidence. Runtime terminal completion is owned by the active/dropped measurement
+lease and a 1024-entry completed-attempt set; a repeated terminal call for the
+same actual attempt is rejected even after replay-window eviction.
+Counters saturate; token totals use signed 64-bit saturation and monetary
+aggregates stop at `10^60-1` units. Unknown expenditure carries no modeled cost.
+JSON and streaming success paths observe terminal usage. Streaming uses only one
+terminal usage-only chunk after the finish marker; metadata-only and malformed
+usage do not create known usage.
+Expenditure category transitions are not lifecycle-fenced in Stage 6.7. The
+implementation rejects repeated observations within the replay window and does
+not add estimated, reserved, settled and uncertain categories into a provider
+billing total. Cross-category transitions require trusted lifecycle integration
+and remain deferred.
+Expenditure category transitions are not lifecycle-fenced in Stage 6.7. A
+second category for the same attempt is rejected as duplicate; estimated,
+validated, reserved, settled and uncertain transitions remain deferred to a
+future lifecycle integration. Telemetry category totals are not provider billing.
+
+No public metrics endpoint or trace retrieval is enabled. Trace queue or
+serialization failure cannot change provider execution or Redis accounting.
+The standalone Stage 6.7 telemetry remains opt-in and application-owned.
 
 ## Stage 6.3 source checkpoint: event schemas and actual-attempt identity
 

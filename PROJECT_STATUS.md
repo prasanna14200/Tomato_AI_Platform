@@ -1,5 +1,58 @@
 # Project status
 
+## Stage 6.7 token and expenditure telemetry
+- Added opt-in process-local usage and modeled-expenditure telemetry to
+  `ProviderMetrics`. Valid `TokenUsage` adds prompt/completion/total observations;
+  missing usage is unknown and malformed/inconsistent usage is invalid.
+- Added separate `UsageExpenditureSnapshot` data with 1024 retained usage and
+  expenditure ownership entries, exact modeled `AttemptCost` observations,
+  category counters and immutable snapshots.
+- JSON and streaming success paths now observe terminal usage. Missing and
+  malformed usage remain unknown or invalid; cache hits and pre-invocation
+  denials create no usage observation.
+- Redis accounting, settlement and uncertain liability are unchanged. Telemetry
+  treats validated usage-derived cost as modeled evidence, never provider billing
+  or confirmed settlement. Queue and serialization failures remain isolated.
+- Focused telemetry/accounting/routing verification passed 255 tests. Redis
+  selector groups passed 31 established, 9 cache and 8 guardrail tests. The
+  complete Redis-enabled suite passed 1545 tests with one existing
+  Starlette warning. Pip check, Ruff format and Ruff lint passed.
+
+## Stage 6.7 token and expenditure telemetry
+- Added opt-in process-local usage and modeled-expenditure observation for
+  executor-owned actual attempts. Valid `TokenUsage` is aggregated as prompt,
+  completion and total tokens; missing usage is unknown and malformed usage is
+  invalid. Known zero differs from missing usage.
+- Expenditure telemetry distinguishes estimated, validated, reserved, settled,
+  uncertain and unavailable evidence. It reuses exact `AttemptCost` arithmetic
+  and the original immutable pricing snapshot for validated usage-derived
+  modeled cost. It never reserves, settles or reconciles Redis financial state.
+- Usage and expenditure ownership have separate 1024-entry retained sets.
+  Duplicate and foreign attempt evidence is rejected. Monetary aggregates stop
+  at `10^60-1` units and token counters saturate at the signed 64-bit limit.
+- JSON and streaming success paths observe validated terminal usage. Streaming
+  usage remains one terminal usage-only chunk after the finish marker; malformed,
+  repeated, metadata-only and missing usage remain non-known. Cache hits,
+  synthetic skips and pre-invocation denials do not create usage observations.
+
+## Stage 6.7 token and expenditure telemetry (implementation)
+- Added opt-in process-local usage and expenditure observation for executor-owned
+  actual provider attempts. Provider usage is accepted only when it is a validated
+  `TokenUsage` value; missing usage is unknown and malformed/inconsistent usage is
+  invalid. Known zero usage remains distinct from missing usage.
+- Usage observations remain separate from Redis settlement. Validated usage can
+  derive modeled expenditure through the original reservation pricing snapshot,
+  while reservations, settled liability and uncertain liability are never
+  reclassified or multiplied by telemetry. Expenditure categories distinguish
+  estimated, validated, reserved, settled, uncertain and unavailable evidence.
+- Telemetry ownership is bounded to 1024 retained attempt identities for usage
+  and 1024 for expenditure. Duplicate and foreign observations are rejected.
+  Counters saturate and monetary aggregates stop at `10^60-1` units.
+- JSON and streaming success paths observe terminal usage. Streaming usage is
+  taken only from one valid terminal usage-only chunk after the finish marker;
+  metadata-only, malformed, duplicate and missing usage remain unknown or invalid.
+  Cache hits, chaos skips and circuit/financial denials remain usage-excluded.
+
 ## Stage 6.6 provider latency and reliability metrics (implementation under review)
 - Added opt-in process-local `ProviderMetrics` with fixed trusted provider/model
   targets, bounded active leases, explicit initial/retry/fallback and outcome

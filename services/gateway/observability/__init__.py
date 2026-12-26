@@ -48,6 +48,10 @@ __all__ = [
     "ProviderMetricSeries",
     "ProviderMetricSnapshot",
     "ProviderMetrics",
+    "UsageExpenditureSeries",
+    "UsageExpenditureSnapshot",
+    "UsageExpenditureSeries",
+    "UsageExpenditureSnapshot",
 ]
 
 
