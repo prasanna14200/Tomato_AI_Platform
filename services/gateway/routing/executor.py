@@ -24,6 +24,8 @@ from services.gateway.api.schemas import (
 )
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
+from services.gateway.observability.attempts import ActualAttemptEvidence
+from services.gateway.observability.correlation import current_correlation
 from services.gateway.providers.base import ProviderAdapter
 from services.gateway.providers.errors import (
     ProviderCapabilityError,
@@ -138,6 +140,7 @@ class AttemptRecord:
     outcome: str
     retry: bool
     fallback: bool
+    actual_attempt: ActualAttemptEvidence | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
@@ -152,6 +155,16 @@ class AttemptRecord:
             or type(self.retry) is not bool
             or type(self.fallback) is not bool
             or (self.sequence == 1 and (self.retry or self.fallback))
+            or (
+                self.actual_attempt is not None
+                and (
+                    type(self.actual_attempt) is not ActualAttemptEvidence
+                    or self.actual_attempt.target != ResolvedTarget(self.provider, self.model)
+                    or self.actual_attempt.sequence != self.sequence
+                    or self.actual_attempt.retry != self.retry
+                    or self.actual_attempt.fallback != self.fallback
+                )
+            )
         ):
             raise ValueError("invalid execution attempt record")
 
@@ -1049,14 +1062,18 @@ class ResilienceExecutor:
                     accounting_authorization=accounting_authorization,
                 )
                 initiated = False
+                actual_attempt: ActualAttemptEvidence | None = None
 
                 attempt_request_fingerprint: str | None = None
 
                 async def invoke(
-                    adapter: ProviderAdapter = adapter, target: ResolvedTarget = target
+                    adapter: ProviderAdapter = adapter,
+                    target: ResolvedTarget = target,
+                    attempt_sequence: int = sequence,
+                    retry_attempt: bool = local > 1,
+                    fallback_attempt: bool = bool(records) and local == 1,
                 ) -> ChatCompletionResponse:
-                    nonlocal attempt_request_fingerprint, initiated
-                    initiated = True
+                    nonlocal attempt_request_fingerprint, actual_attempt, initiated
                     provider_request = request
                     try:
                         if type(team) is AuthenticatedTeam:
@@ -1073,6 +1090,15 @@ class ResilienceExecutor:
                                 )
                     except (AttributeError, RecursionError, TypeError, UnicodeError, ValueError):
                         attempt_request_fingerprint = None
+                    actual_attempt = ActualAttemptEvidence.new(
+                        target=target,
+                        sequence=attempt_sequence,
+                        retry=retry_attempt,
+                        fallback=fallback_attempt,
+                        correlation=current_correlation(),
+                        team=team,
+                    )
+                    initiated = True
                     return await adapter.complete(provider_request, model=target.model)
 
                 try:
@@ -1105,6 +1131,7 @@ class ResilienceExecutor:
                             classification.category,
                             local > 1,
                             bool(records) and local == 1,
+                            actual_attempt,
                         )
                     )
                     last_error = error
@@ -1150,6 +1177,7 @@ class ResilienceExecutor:
                                 else "abandoned",
                                 local > 1,
                                 bool(records) and local == 1,
+                                actual_attempt,
                             )
                         )
                     raise
@@ -1183,6 +1211,7 @@ class ResilienceExecutor:
                             "success",
                             local > 1,
                             bool(records) and local == 1,
+                            actual_attempt,
                         )
                     )
                     self._remaining(deadline)
@@ -1324,10 +1353,30 @@ class ResilienceExecutor:
                 usage_count = 0
                 invalid_usage = False
                 close_attempted = False
+                actual_attempt: ActualAttemptEvidence | None = None
                 try:
                     chunks = adapter.stream(provider_request, model=target.model)
+
+                    async def first_chunk(
+                        chunks: AsyncIterator[ChatCompletionChunk] = chunks,
+                        target: ResolvedTarget = target,
+                        attempt_sequence: int = sequence,
+                        retry_attempt: bool = local > 1,
+                        fallback_attempt: bool = bool(records) and local == 1,
+                    ) -> ChatCompletionChunk:
+                        nonlocal actual_attempt
+                        actual_attempt = ActualAttemptEvidence.new(
+                            target=target,
+                            sequence=attempt_sequence,
+                            retry=retry_attempt,
+                            fallback=fallback_attempt,
+                            correlation=current_correlation(),
+                            team=team,
+                        )
+                        return await anext(chunks)
+
                     try:
-                        first = await self._timed(deadline, lambda chunks=chunks: anext(chunks))
+                        first = await self._timed(deadline, first_chunk)
                     except StopAsyncIteration:
                         raise ProviderProtocolError("gateway") from None
                     if type(first) is not ChatCompletionChunk:
@@ -1368,6 +1417,7 @@ class ResilienceExecutor:
                             "success",
                             local > 1,
                             bool(records) and local == 1,
+                            actual_attempt,
                         )
                     )
                     return
@@ -1395,6 +1445,7 @@ class ResilienceExecutor:
                             classification.category,
                             local > 1,
                             bool(records) and local == 1,
+                            actual_attempt,
                         )
                     )
                     last_error = error
@@ -1446,6 +1497,7 @@ class ResilienceExecutor:
                             else "abandoned",
                             local > 1,
                             bool(records) and local == 1,
+                            actual_attempt,
                         )
                     )
                     if cleanup_cancelled or reconciliation_cancelled:

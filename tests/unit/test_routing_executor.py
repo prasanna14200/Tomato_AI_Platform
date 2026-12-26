@@ -31,6 +31,12 @@ from services.gateway.api.schemas import (
 )
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.resolver import ResolvedTarget
+from services.gateway.observability.attempts import ActualAttemptEvidence, AttemptIdentityError
+from services.gateway.observability.correlation import (
+    bind_authenticated_team,
+    enter_correlation,
+    exit_correlation,
+)
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.errors import (
     ProviderAuthenticationError,
@@ -591,7 +597,85 @@ async def test_transient_retry_uses_backoff_and_reacquires_circuit_permit():
     assert first.calls == 2 and waits == [0.5]
     assert [item.retry for item in result.attempts] == [False, True]
     assert [item.outcome for item in result.attempts] == ["provider_timeout", "success"]
+    assert all(item.actual_attempt is not None for item in result.attempts)
+    assert len({item.actual_attempt.attempt_id for item in result.attempts}) == 2
+    assert [item.actual_attempt.retry for item in result.attempts] == [False, True]
+    assert all(item.actual_attempt.request_id is None for item in result.attempts)
     assert (await breaker.snapshot("gemini")).consecutive_failures == 0
+    assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_actual_attempt_binds_gateway_correlation_without_changing_observer_contract():
+    executor, _, _, _, first, _, candidates = setup()
+    first.actions = [response("model-a")]
+    scope = {"state": {}}
+    token = enter_correlation(scope)
+    try:
+        correlation = bind_authenticated_team(scope, TEST_TEAM)
+        observed = []
+        result = await complete(
+            executor,
+            candidates,
+            ordered=("gemini",),
+            team=TEST_TEAM,
+            on_attempt=observed.append,
+        )
+        evidence = result.attempts[0].actual_attempt
+        assert evidence.request_id == correlation.request_id
+        assert evidence.trace_id == correlation.trace_id
+        assert evidence.team_id == TEST_TEAM.team_id
+        assert evidence.target == ResolvedTarget("gemini", "model-a")
+        assert observed == list(result.attempts)
+    finally:
+        exit_correlation(scope, token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_attempt_identity_failure_prevents_invocation_and_retains_liability(
+    monkeypatch, streaming
+):
+    class TrackedAccounting(Accounting):
+        def __init__(self):
+            super().__init__()
+            self.uncertain_reasons = []
+
+        async def uncertain(self, authorization, reason):
+            self.uncertain_reasons.append(reason)
+            return await super().uncertain(authorization, reason)
+
+    def unavailable(_cls, **_kwargs):
+        raise AttemptIdentityError
+
+    monkeypatch.setattr(ActualAttemptEvidence, "new", classmethod(unavailable))
+    accounting = TrackedAccounting()
+    executor, breaker, _, _, first, _, candidates = setup(accounting=accounting)
+    if streaming:
+        output = stream(
+            executor,
+            candidates,
+            ordered=("gemini",),
+            team=TEST_TEAM,
+            with_pricing=True,
+        )
+        with pytest.raises(AttemptIdentityError):
+            await anext(output)
+        assert first.stream_calls == 0
+        assert all(item.actual_attempt is None for item in output.attempts)
+    else:
+        with pytest.raises(AttemptIdentityError):
+            await executor.complete(
+                request(),
+                priced_plan(candidates, "gemini"),
+                authorize=allow,
+                committed=uncommitted,
+                replay_permitted=True,
+                team=TEST_TEAM,
+            )
+        assert first.calls == 0
+    assert len(accounting.calls) == 1
+    assert accounting.uncertain_reasons == ["accounting_failure"]
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
 
@@ -606,6 +690,12 @@ async def test_retry_exhaustion_falls_back_to_next_provider_only():
     assert result.response.model == "model-b"
     assert (first.calls, second.calls) == (2, 1)
     assert [item.fallback for item in result.attempts] == [False, False, True]
+    assert len({item.actual_attempt.attempt_id for item in result.attempts}) == 3
+    assert [item.actual_attempt.target.provider for item in result.attempts] == [
+        "gemini",
+        "gemini",
+        "groq",
+    ]
     assert result._is_bound_success_for(
         TEST_TEAM,
         original,
@@ -1113,11 +1203,14 @@ async def test_stream_repeated_close_is_safe_before_and_after_first_iteration():
     await unopened.aclose()
     await unopened.aclose()
     assert first.stream_calls == 0
+    assert unopened.attempts == ()
     first.stream_actions = [[chunk("model-a")]]
     active = stream(executor, candidates)
     await anext(active)
     await active.aclose()
     await active.aclose()
+    assert len(active.attempts) == 1
+    assert active.attempts[0].actual_attempt is not None
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
 
@@ -1400,6 +1493,7 @@ async def test_stream_prefetch_failure_retries_without_mixing_providers():
     received = [item async for item in output]
     assert [item.model for item in received] == ["model-a"]
     assert [item.outcome for item in output.attempts] == ["provider_timeout", "success"]
+    assert len({item.actual_attempt.attempt_id for item in output.attempts}) == 2
     assert waits == [0.5] and second.stream_calls == 0
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
@@ -1415,6 +1509,7 @@ async def test_stream_prefetch_retry_exhaustion_falls_back_before_first_chunk():
     received = [item async for item in output]
     assert [item.model for item in received] == ["model-b"]
     assert [item.fallback for item in output.attempts] == [False, True]
+    assert len({item.actual_attempt.attempt_id for item in output.attempts}) == 2
 
 
 @pytest.mark.asyncio
@@ -1487,6 +1582,8 @@ async def test_stream_iteration_cancellation_closes_iterator_and_permit():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert first.closes == 1
+    assert len(output.attempts) == 1
+    assert output.attempts[0].actual_attempt is not None
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
 
@@ -3195,6 +3292,8 @@ async def test_configured_accounting_authorizes_each_real_attempt():
     assert result.response.model == "model-a"
     assert len(accounting.calls) == 2
     assert first.calls == 2
+    assert all(item.actual_attempt.team_id == team.team_id for item in result.attempts)
+    assert len({item.actual_attempt.attempt_id for item in result.attempts}) == 2
     assert (await breaker.snapshot("gemini")).in_flight == 0
 
 

@@ -1,5 +1,6 @@
-"""Request-local correlation contracts; trace events are a later stage."""
+"""Request correlation and actual provider-attempt identity contracts."""
 
+from .attempts import ActualAttemptEvidence, ActualAttemptId, AttemptIdentityError
 from .correlation import (
     CORRELATION_STATE_KEY,
     CorrelationError,
@@ -14,6 +15,9 @@ from .correlation import (
 
 __all__ = [
     "CORRELATION_STATE_KEY",
+    "ActualAttemptEvidence",
+    "ActualAttemptId",
+    "AttemptIdentityError",
     "CorrelationError",
     "RequestCorrelation",
     "RequestId",

@@ -1,5 +1,11 @@
 # Architecture decisions
 
+## Stage 6.3 trace-event and actual-attempt boundary
+
+- Mint one canonical UUID4 `ActualAttemptId` immediately before the executor calls `adapter.complete()` or first pulls the lazy `adapter.stream()` iterator, after circuit, deadline, replay and accounting gates. Preserve the ID in the terminal `AttemptRecord`. Standalone execution may have no request correlation; it must not fabricate one. Attempt identity is observation evidence, not a financial or provider-delivery permit. A failure to construct identity before invocation fails closed for availability and follows existing cleanup and financial uncertainty paths; it does not authorize replay.
+- `EventId` is independent of request, trace and attempt identity and remains stable across serialization. Version 1 immutable event types allow only bounded fixed fields and outcomes; the constructor and parser return fixed sanitized errors. Canonical JSON with exact field sets and a 2048-byte UTF-8 limit is the worker-facing representation. Parsing does not confer trusted provenance, and stable IDs alone do not imply durable or exactly-once delivery.
+- Request-scope cache, guardrail, circuit and accounting decisions cannot claim actual attempt identity except settled/uncertain accounting outcomes explicitly correlated to an actual attempt. Validated `UsageSnapshot` distinguishes known zero from unknown; confirmed settlement cost and uncertain held liability are separate. Trace values never mutate the Redis financial ledger. Current Stage 6.3 provides schemas and executor evidence only; owner-specific producers and optional failure isolation belong to later integration.
+
 ## Stage 6.2 independent ownership review
 
 - The reusable auth dependency binds correlation only when a gateway owner exists. The outer gateway marks correlation as required, so missing or contradictory scope/ContextVar state is an internal failure rather than a silent standalone-auth path.

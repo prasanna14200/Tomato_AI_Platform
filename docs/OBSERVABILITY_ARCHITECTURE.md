@@ -1,11 +1,75 @@
 # Observability architecture and contracts (Stage 6.1 proposal)
 
-**Status:** Architecture only. No trace identity, event producer, queue, worker,
-database, metrics endpoint, or retrieval API is implemented by this stage.
+**Status:** Stage 6.1 architecture proposal with Stage 6.2 correlation and Stage 6.3
+structural contracts implemented. No runtime event producer, queue, worker,
+database, metrics endpoint, or retrieval API is implemented.
 Stages 1–5 are accepted source-development checkpoints, not production evidence.
 The original hackathon problem statement and an authoritative Stage 6 substage
 roadmap were not found in this checkout. The sequence below is a project proposal,
 not an organizer requirement.
+
+## Stage 6.3 source checkpoint: event schemas and actual-attempt identity
+
+`services.gateway.observability.attempts` defines immutable canonical lowercase
+UUID4 hex `ActualAttemptId` and `ActualAttemptEvidence`. The executor creates a new
+ID immediately before calling `adapter.complete()` or first pulling a lazy
+`adapter.stream()` iterator. Iterator construction, cache hits, chaos skips,
+circuit denial, financial denial and expired pre-invocation deadlines create no
+actual-attempt ID. Each actual retry and fallback has its own ID; one invocation
+retains its ID through its terminal `AttemptRecord`. The evidence carries the
+trusted resolved provider/model, bounded sequence and retry/fallback flags, and
+request/trace/team only when supplied by the existing trusted context. Standalone
+execution is allowed to lack request correlation. An adapter invocation does not
+prove a remote provider received or processed the request. The optional
+`AttemptRecord.actual_attempt` preserves existing callback timing and return
+contracts; it is excluded from legacy record comparison and repr. Streaming
+attempt records remain terminal records, not a new start callback. Identity
+construction failure before invocation reduces availability, while existing
+permit and uncertain-financial cleanup must still run; it must never authorize
+another request or fabricate a successful attempt.
+
+`services.gateway.observability.events` defines immutable `TraceEventV1`
+subtypes: `request_ingress`, `authentication`, `rpm_admission`,
+`guardrail_decision`, `cache_decision`, `actual_attempt`, `synthetic_decision`,
+`circuit_decision`, `accounting_outcome`, `stream_lifecycle`, and
+`request_finished`. Their `outcome` values are fixed by each class. The attempt
+outcome allowlist includes `started`, `success`, `abandoned`,
+`deadline_exceeded` and the executor's normalized provider-error categories.
+Authentication success requires a team; ingress is anonymous; other decision
+events require a validated team; successful request completion requires a team.
+`ActualAttemptEvent.from_evidence()` rejects differing team, request or trace
+IDs and uses only the trusted target stored in evidence. Direct construction or
+deserialization establishes structural validity only, never trusted execution
+provenance. No producer for these events is currently connected.
+
+`EventId` is a separate immutable 32-character UUID4 hex value. Event IDs survive
+canonical serialization and parsing unchanged; they permit future deduplication
+but cannot guarantee exactly-once delivery. Timestamps are timezone-aware UTC
+`datetime` values serialized as `YYYY-MM-DDTHH:MM:SS.ffffffZ`; wall clocks do
+not determine elapsed time or a globally reliable order. Measured durations are
+integer monotonic milliseconds from 0 through 86,400,000 (a software bound, not
+an SLA). `UsageSnapshot` has the accepted actual-token bounds and sum invariant;
+`usage_status=unknown` keeps usage absent, while known zero is explicit.
+`AccountingOutcomeEvent` distinguishes confirmed `settled` expenditure from
+`uncertain` held liability; both use accepted exact `AttemptCost` storage units of
+`10^-24` INR. Authorized, settled and uncertain accounting outcomes require
+the matching actual attempt ID; denied, unavailable and released outcomes do not
+carry attempt or cost evidence. A cache hit has no attempt, usage or expenditure
+fields. Events
+cannot recompute or authorize financial mutations; Redis remains authoritative.
+
+The serializer emits sorted-key, compact UTF-8 JSON with exact class fields,
+`schema_version=1`, fixed event type and scope, and at most 2048 encoded bytes.
+Provider and model identifiers, team IDs, numeric values and nested usage are
+bounded. No arbitrary metadata, prompt, response, tool arguments, credential,
+PII value or exception text field is available. The parser checks bytes before
+decoding, rejects malformed Unicode, duplicate keys, nonfinite numbers, unknown
+fields/types/versions, contradictions and noncanonical encodings, and preserves
+the original event ID. Validation failures have a fixed sanitized diagnostic;
+raw rejected bytes are not logged. Allowlisted identifiers still require a
+trusted producer and tenant checks at retrieval. Stage 6.4 needs a bounded
+nonblocking queue for these immutable encoded bytes; later stages need owner
+hooks, worker persistence, retention, metrics and tenant-isolated retrieval.
 
 ## Stage 6.2 source checkpoint: request correlation identity
 
@@ -65,12 +129,11 @@ preserves security controls but should be reviewed against any later organizer
 availability requirement before production activation.
 
 Request and trace IDs persist across actual retries and fallback in one request.
-The executor does not yet issue a universal actual provider-attempt ID:
-`AttemptRecord.sequence` is bounded evidence after completion, while reservation
-IDs exist only in accounting-enabled paths. Stage 6.3 or a later instrumentation
-checkpoint needs a minimal executor-owned attempt-start seam, with distinct IDs
-only after a real invocation is authorized. Cache hits, chaos skips, circuit
-denials, guardrail rejections, and financial denials must not invent attempts.
+The executor now issues a separate actual provider-attempt ID at its invocation
+boundary. `AttemptRecord.sequence` and accounting reservation IDs remain distinct;
+the event producer still needs owner-specific observation hooks. Cache hits,
+chaos skips, circuit denials, guardrail rejections and financial denials must not
+invent attempts.
 Existing callbacks also do not cover every failure or downstream-delivery
 boundary. Correlation alone does not emit trace events, persist traces, or
 measure latency.

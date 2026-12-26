@@ -1,5 +1,12 @@
 # Project status
 
+## Stage 6.3 structured trace contracts and actual-attempt identity (implementation in review)
+
+- Added executor-owned `ActualAttemptId`/`ActualAttemptEvidence` for each actual JSON adapter call and each lazy streaming first pull. Retry and fallback invocations receive distinct IDs. Evidence binds the resolved target, sequence and flags, plus request/trace/team only where trusted context exists. The ID indicates adapter invocation, not provider receipt. No ID is minted for iterator construction or a pre-invocation skip.
+- Added immutable version 1 event-specific schemas, stable `EventId`, strict UTC timestamps, bounded monotonic millisecond durations, validated usage and exact `10^-24` INR cost values. Canonical UTF-8 JSON is limited to 2048 bytes; parsing rejects duplicates, malformed input, noncanonical encodings, unsupported versions and contradictory states. Parsed data is structural data, never trusted execution provenance.
+- The existing JSON completion observer retains its timing and signature; `AttemptRecord.actual_attempt` is optional and excluded from legacy equality/repr. No event producer, queue, worker, persistence, metrics or retrieval is activated. Redis accounting remains authoritative. Deterministic JSON and streaming tests show identity-construction failure stops invocation and retains uncertain financial liability.
+- Local verification: focused schema/executor/correlation selector 194 passed; later identity-failure selector 2 passed. Redis PING, `pip check`, Ruff format (242 files), Ruff lint and `git diff --check` passed. Established, cache and integrated guardrail actual-Redis selectors passed 31, 9 and 8 respectively. The final full Redis-enabled suite passed 1444 tests, no skips, with one existing `StarletteDeprecationWarning`. No live provider or deployed telemetry verification is implied.
+
 ## Stage 6.2 independent ownership review (verified source correction)
 
 - Failing-first deterministic tests reproduced five ownership defects: standalone-auth compatibility could hide a missing gateway context; a wrong cleanup token could consume another scope's token; failed ingress or team-binding ContextVar installation could publish partial scope snapshots; and response-send failure with damaged scope bookkeeping could retain task context.
