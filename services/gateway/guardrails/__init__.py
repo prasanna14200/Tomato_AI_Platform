@@ -1,5 +1,13 @@
 """Trusted guardrail policy contracts."""
 
+from .input import (
+    GuardrailInputDecision,
+    GuardrailInputError,
+    evaluate_input_guardrails,
+    extract_request_text,
+    literal_topic_matches,
+    normalize_input_text,
+)
 from .policy import (
     CrossTeamGuardrailPolicyError,
     EvaluationGuardrailPolicyResolver,
@@ -24,4 +32,10 @@ __all__ = [
     "MissingGuardrailPolicyError",
     "normalize_guardrail_topic",
     "StaticGuardrailPolicyResolver",
+    "GuardrailInputDecision",
+    "GuardrailInputError",
+    "extract_request_text",
+    "evaluate_input_guardrails",
+    "literal_topic_matches",
+    "normalize_input_text",
 ]

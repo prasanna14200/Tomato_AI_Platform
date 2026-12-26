@@ -112,6 +112,8 @@ Stage 5.1 is architecture-only. [The proposed guardrail and cache architecture](
 
 The proposed Stage 5.1 lifecycle performs RPM admission after authentication and request/chaos validation, before input guardrails. Cache lookup follows prompt/routing and guardrail policy resolution. A trusted evaluation cache bypass skips cache lookup and population only; it does not bypass authentication, RPM, guardrails or required financial authorization.
 
+Stage 5.3 adds a standalone text-only blocked-topic evaluator. It evaluates system/user/assistant/tool message content plus tool call names/arguments and tool declarations. It performs no provider, RPM or accounting side effects. Public enforcement remains Stage 5.10.
+
 Stage 5.2 now provides immutable team-bound guardrail snapshots, validated policy versions and resolver contracts. It does not activate enforcement or cache behavior. The existing evaluation policy store remains process-local and is not a durable policy identity authority.
 
 Stage 4.10 source integration accepts trusted injected RPM and accounting dependencies. Authentication precedes one RPM admission; provider retries and fallbacks use independent attempt accounting but no additional client RPM slot. Production bootstrap remains disabled. Missing policy, missing financial state or missing provider/model eligibility fails closed when enforcement is active, and static chat execution is rejected rather than silently bypassing accounting.

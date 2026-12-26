@@ -113,6 +113,46 @@ not consume the provider attempt or create an accounting hold.
 The exact public status and error code require organizer approval. Proposed local
 defaults are not adopted here.
 
+## Stage 5.3 standalone input enforcement
+
+Stage 5.3 implements a standalone deterministic evaluator only. It does not
+activate gateway enforcement, provider I/O, RPM, accounting or cache behavior.
+
+Evaluated provider-bound text fields are:
+
+- `system`, `user`, `assistant` and `tool` message `content`;
+- assistant `tool_calls[].function.name`;
+- assistant `tool_calls[].function.arguments`;
+- tool definition `function.name`;
+- tool definition `function.description`;
+- tool definition `function.parameters`, serialized deterministically as JSON.
+
+The request schema is text-only. It does not support content-part arrays or
+multimodal input. If provider serialization adds content parts or another
+provider-bound text field, it is unsupported until the schema and provider
+contract are amended. Message values remain separate; the evaluator does not join
+one message to another to manufacture a phrase.
+
+The standalone boundary processes at most 256 messages and 64 KiB of combined
+message/tool text. Tool text is also bounded separately at 64 KiB. This is a
+development contract, not an organizer-approved request limit. It rejects
+oversized input rather than truncating it.
+
+The standalone evaluator evaluates only text fields supported by the existing
+`ChatCompletionRequest` schema: message content, assistant tool-call names and
+arguments, tool names, tool descriptions, tool parameter JSON, and serialized
+response-format schema content. Tool choice, model and provider fields are
+separate routing metadata and are not treated as message text. Message
+boundaries remain separate and are never concatenated to manufacture a phrase.
+Unsupported content-part arrays and provider-only fields remain out of scope.
+
+Matching uses NFKC, casefold, whitespace collapse and trim, followed by escaped
+literal regex phrases with Unicode-aware word boundaries. It is not semantic
+moderation. Single words require adjacent identifier characters; underscores are
+treated as identifier characters, while punctuation boundaries are accepted.
+Topics beginning or ending in punctuation use punctuation-aware boundaries.
+Regex metacharacters are escaped.
+
 ## PII policy
 
 Proposed initial PII detection is deterministic and local:

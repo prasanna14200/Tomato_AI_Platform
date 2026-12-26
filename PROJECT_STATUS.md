@@ -1,5 +1,16 @@
 # Project status
 
+## Stage 5.3 standalone input guardrails
+
+- Added standalone deterministic blocked-topic evaluation for accepted text, tool names, tool descriptions, parameters and tool arguments.
+- Reuses immutable `GuardrailPolicySnapshot` and resolver contracts.
+- The evaluator is standalone: it does not call providers, RPM, Redis, financial accounting or public gateway routes.
+- Exact matching uses NFKC/casefold/whitespace normalization and escaped literal phrases.
+- The schema is text-only; content-part arrays and multimodal input remain unsupported.
+- Oversized input is rejected rather than truncated.
+- Escaped literal matching, UTF-8 byte bounds and provider-bound text extraction are source-implemented; public gateway enforcement is not active.
+- Public enforcement and exact literal-matching public contracts remain pending.
+
 ## Stage 5.2 trusted guardrail policy contracts (current implementation)
 
 - Stage 5.2 adds immutable guardrail policy snapshots and server-side resolver contracts only.
