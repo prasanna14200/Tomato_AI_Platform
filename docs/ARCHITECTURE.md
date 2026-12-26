@@ -179,6 +179,29 @@ or `accounting_enforcement_active=False`.
 
 The requested model, trusted resolved model and provider-reported `ChatCompletionResponse.model` are separate values. `build_payload()` sends the resolved target, while `normalize_completion()` preserves the provider-returned model string. The provider contract does not guarantee exact string equality; cache entries validate the resolved target separately and do not impose equality with the provider-reported model.
 
+Stage 5.9 adds standalone `StreamingProtectionRequirement` and
+`StreamingCompatibilityDecision` contracts. A trusted team-bound resolver must
+explicitly return `mandatory` output protection with a Stage 5.5 PII policy,
+or `not_required`; missing, invalid, unavailable and cross-team context fails
+closed. Complete non-streaming responses remain compatible with the existing
+protector. Streaming with mandatory output protection is incompatible because
+the current protector validates complete normalized responses, not partial
+chunks. The standalone check does not buffer, inspect or mask SSE chunks.
+
+`evaluate_cache_bypass(...)` produces a sealed decision with matching cache
+lookup and population bypass flags. Streaming, evaluation, non-reusable,
+unknown, missing, invalid and cross-team workload classifications bypass both.
+This result is not cache permission. `CacheReuseAssessment` remains the
+injected workload classifier; `EvaluationPolicy` and its synchronous store
+do not establish evaluation execution, and no production evaluation
+authority exists. The assessment is team-bound but not request-bound: trusted
+composition must derive it afresh from the exact current request. The
+request-bound bypass decision cannot prove that association. These contracts
+are not connected to `ChatService`, SSE,
+provider execution, cache storage, financial accounting or RPM. Existing
+canonical request snapshot limits (512 KiB, depth 128, 131,072 nodes) apply;
+initial HTTP parsing is outside the standalone check.
+
 Stage 5.2 now provides immutable team-bound guardrail snapshots, validated policy versions and resolver contracts. It does not activate enforcement or cache behavior. The existing evaluation policy store remains process-local and is not a durable policy identity authority.
 
 Stage 4.10 source integration accepts trusted injected RPM and accounting dependencies. Authentication precedes one RPM admission; provider retries and fallbacks use independent attempt accounting but no additional client RPM slot. Production bootstrap remains disabled. Missing policy, missing financial state or missing provider/model eligibility fails closed when enforcement is active, and static chat execution is rejected rather than silently bypassing accounting.

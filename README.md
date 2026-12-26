@@ -204,9 +204,43 @@ purged when permission changes.
 The resolver is asynchronous like the existing Stage 5.2/5.4 resolver
 boundaries. `EvaluationPolicy` remains synchronous and has no cache fields,
 so no compatibility adapter or production policy default is inferred.
-Nothing activates public lookup/population, evaluation bypass or Stage 5.9
-streaming behavior. No provider, accounting, RPM or financial behavior is
-changed; `accounting_enforcement_active` remains false.
+Nothing activates public lookup/population, evaluation cache bypass or
+guarded streaming enforcement. No provider, accounting, RPM or financial
+behavior is changed; `accounting_enforcement_active` remains false.
+
+## Stage 5.9 standalone streaming compatibility and evaluation cache bypass
+
+`services.gateway.guardrails.streaming_compatibility.evaluate_streaming_compatibility(...)`
+uses an injected team-bound `StreamingProtectionRequirementResolver`.
+Missing, invalid, unavailable or cross-team context fails closed. Only an
+explicit trusted `not_required` output-protection requirement is compatible
+with streaming; a mandatory Stage 5.5 PII policy is rejected for streams
+because the current protector operates on complete normalized responses.
+Non-streaming requests remain compatible with that complete-response contract.
+This does not scan or mask SSE chunks: PII and partial tool JSON can span
+chunks, so per-chunk inspection would not provide complete protection.
+
+`evaluate_cache_bypass(...)` produces a sealed `CacheBypassDecision` with
+matching lookup and population flags. It bypasses streaming, evaluation,
+unknown/non-reusable, missing, invalid or cross-team classifications, and
+incompatible supplied streaming decisions. A result that says no bypass is
+needed does not grant cache permission. `CacheReuseAssessment` is the trusted
+injected workload classification; the synchronous `EvaluationPolicy` and
+evaluation-team provisioning route do not establish that a request is running
+an evaluation. The assessment is team-bound but not request-bound: trusted
+composition must derive it afresh from the exact current request. The
+request-bound bypass decision cannot prove that association. No public
+field/header or `enable_eval_hooks` inference is used.
+
+These are standalone composition contracts only. Public SSE behavior,
+provider calls, Stage 4.8 accounting, output protection, Redis/cache identity,
+RPM, financial behavior and HTTP mappings are unchanged. No production
+streaming-protection or evaluation-execution authority exists, and cache
+lookup/population remain inactive. Compatibility snapshots reuse the existing
+512 KiB canonical JSON, depth-128 and 131,072-node bounds; initial HTTP parsing
+is outside that guarantee. See [Stage 5.9 decisions](DECISIONS.md) and
+[project status](PROJECT_STATUS.md) for limitations and future lifecycle
+requirements.
 
 ## Tool calling
 

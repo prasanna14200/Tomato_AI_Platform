@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from services.gateway.guardrails.pii import (
     StaticPIIProtectionPolicyResolver,
 )
 from services.gateway.guardrails.policy import GuardrailPolicySnapshot
+from services.gateway.guardrails.streaming_compatibility import StreamingCompatibilityDecision
 from services.gateway.routing.executor import ExecutionResult
 from services.gateway.routing.models import RoutingPolicy
 
@@ -58,6 +60,7 @@ class CacheEligibilityError(ValueError):
             "permission_disabled",
             "permission_changed",
             "not_reusable",
+            "streaming_bypass",
             "missing_prompt_identity",
             "ineligible_request",
             "execution_unverified",
@@ -168,6 +171,197 @@ class CacheReuseAssessment:
             or not _VERSION.fullmatch(self.version)
         ):
             raise CacheEligibilityError("invalid_context")
+
+
+_CACHE_BYPASS_SEAL = object()
+_CACHE_BYPASS_REASONS = {
+    "no_bypass_required": False,
+    "streaming_request": True,
+    "evaluation_workload": True,
+    "non_reusable_workload": True,
+    "missing_reuse_classification": True,
+    "invalid_reuse_classification": True,
+    "cross_team_reuse_classification": True,
+    "streaming_incompatible": True,
+    "invalid_request": True,
+}
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class CacheBypassDecision:
+    """Request-bound lookup/population bypass result; never a cache-use grant."""
+
+    team_id: str | None
+    request_fingerprint: str | None
+    reuse: CacheReuseAssessment | None
+    reason: str
+    bypass_lookup: bool
+    bypass_population: bool
+    _seal: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("CacheBypassDecision must be evaluator-issued.")
+
+    @classmethod
+    def _issue(
+        cls,
+        *,
+        team_id: str | None,
+        request_fingerprint: str | None,
+        reuse: CacheReuseAssessment | None,
+        reason: str,
+    ) -> CacheBypassDecision:
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "team_id", team_id)
+        object.__setattr__(instance, "request_fingerprint", request_fingerprint)
+        object.__setattr__(instance, "reuse", reuse)
+        object.__setattr__(instance, "reason", reason)
+        bypass = _CACHE_BYPASS_REASONS.get(reason, True)
+        object.__setattr__(instance, "bypass_lookup", bypass)
+        object.__setattr__(instance, "bypass_population", bypass)
+        object.__setattr__(instance, "_seal", _CACHE_BYPASS_SEAL)
+        instance.__post_init__()
+        return instance
+
+    def __post_init__(self) -> None:
+        if (
+            self._seal is not _CACHE_BYPASS_SEAL
+            or type(self.reason) is not str
+            or self.reason not in _CACHE_BYPASS_REASONS
+        ):
+            raise CacheEligibilityError("invalid_context")
+        if (
+            type(self.bypass_lookup) is not bool
+            or type(self.bypass_population) is not bool
+            or self.bypass_lookup != _CACHE_BYPASS_REASONS[self.reason]
+            or self.bypass_population != _CACHE_BYPASS_REASONS[self.reason]
+        ):
+            raise CacheEligibilityError("invalid_context")
+        if self.team_id is not None:
+            try:
+                validate_identifier(self.team_id)
+            except (TypeError, ValueError):
+                raise CacheEligibilityError("invalid_context") from None
+        if self.request_fingerprint is not None and (
+            type(self.request_fingerprint) is not str
+            or not re.fullmatch(r"[a-f0-9]{64}", self.request_fingerprint)
+        ):
+            raise CacheEligibilityError("invalid_context")
+        if self.reuse is not None:
+            try:
+                self.reuse.__post_init__()
+            except (AttributeError, TypeError, ValueError):
+                raise CacheEligibilityError("invalid_context") from None
+
+    def matches(
+        self,
+        team: AuthenticatedTeam,
+        request: ChatCompletionRequest,
+        reuse: CacheReuseAssessment | None,
+    ) -> bool:
+        self.__post_init__()
+        if (
+            type(team) is not AuthenticatedTeam
+            or type(request) is not ChatCompletionRequest
+            or team.team_id != self.team_id
+            or reuse != self.reuse
+        ):
+            return False
+        try:
+            request_json, _ = _snapshot_request(request)
+            fingerprint = hashlib.sha256(request_json).hexdigest()
+        except CacheEligibilityError:
+            return False
+        return fingerprint == self.request_fingerprint
+
+    def __repr__(self) -> str:
+        return f"CacheBypassDecision(bypass={self.bypass_lookup!r}, reason={self.reason!r})"
+
+
+def evaluate_cache_bypass(
+    *,
+    team: AuthenticatedTeam,
+    request: ChatCompletionRequest,
+    reuse: CacheReuseAssessment | None,
+    streaming_compatibility: StreamingCompatibilityDecision | None = None,
+) -> CacheBypassDecision:
+    """Decide whether standalone lookup/population must be bypassed."""
+    if type(team) is not AuthenticatedTeam or type(request) is not ChatCompletionRequest:
+        return CacheBypassDecision._issue(
+            team_id=None,
+            request_fingerprint=None,
+            reuse=None,
+            reason="invalid_request",
+        )
+    try:
+        validate_identifier(team.team_id)
+    except (TypeError, ValueError):
+        return CacheBypassDecision._issue(
+            team_id=None,
+            request_fingerprint=None,
+            reuse=None,
+            reason="invalid_request",
+        )
+    try:
+        request_bytes, request_stream = _snapshot_request(request)
+    except CacheEligibilityError:
+        return CacheBypassDecision._issue(
+            team_id=team.team_id,
+            request_fingerprint=None,
+            reuse=None,
+            reason="invalid_request",
+        )
+    fingerprint = hashlib.sha256(request_bytes).hexdigest()
+    if reuse is None:
+        return CacheBypassDecision._issue(
+            team_id=team.team_id,
+            request_fingerprint=fingerprint,
+            reuse=None,
+            reason="missing_reuse_classification",
+        )
+    if type(reuse) is not CacheReuseAssessment:
+        return CacheBypassDecision._issue(
+            team_id=team.team_id,
+            request_fingerprint=fingerprint,
+            reuse=None,
+            reason="invalid_reuse_classification",
+        )
+    try:
+        reuse.__post_init__()
+    except CacheEligibilityError:
+        return CacheBypassDecision._issue(
+            team_id=team.team_id,
+            request_fingerprint=fingerprint,
+            reuse=None,
+            reason="invalid_reuse_classification",
+        )
+    if reuse.team_id != team.team_id:
+        return CacheBypassDecision._issue(
+            team_id=team.team_id,
+            request_fingerprint=fingerprint,
+            reuse=reuse,
+            reason="cross_team_reuse_classification",
+        )
+    if reuse.classification == "evaluation":
+        reason = "evaluation_workload"
+    elif reuse.classification != "reusable":
+        reason = "non_reusable_workload"
+    elif request_stream:
+        reason = "streaming_request"
+    else:
+        reason = "no_bypass_required"
+        if streaming_compatibility is not None:
+            if (
+                type(streaming_compatibility) is not StreamingCompatibilityDecision
+                or not streaming_compatibility.is_compatible_for(team, request)
+            ):
+                reason = "streaming_incompatible"
+    return CacheBypassDecision._issue(
+        team_id=team.team_id,
+        request_fingerprint=fingerprint,
+        reuse=reuse,
+        reason=reason,
+    )
 
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
@@ -330,10 +524,11 @@ async def _current_permission(
     return policy
 
 
-def _snapshot_request(request: ChatCompletionRequest) -> bytes:
+def _snapshot_request(request: ChatCompletionRequest) -> tuple[bytes, bool]:
     try:
         payload = request.model_dump(mode="json", by_alias=True)
         encoded = _canonical_json_bytes(payload)
+        validated = ChatCompletionRequest.model_validate_json(encoded)
     except (
         AttributeError,
         CacheIdentityError,
@@ -345,7 +540,7 @@ def _snapshot_request(request: ChatCompletionRequest) -> bytes:
         raise CacheEligibilityError("ineligible_request") from None
     if len(encoded) > _MAX_CONTEXT_BYTES:
         raise CacheEligibilityError("ineligible_request")
-    return encoded
+    return encoded, validated.stream
 
 
 async def evaluate_cache_request(
@@ -376,10 +571,19 @@ async def evaluate_cache_request(
         raise CacheEligibilityError("cross_team_context")
     if reuse.classification != "reusable":
         raise CacheEligibilityError("not_reusable")
+    protected_request = input_pii_result.protected_request
+    bypass = evaluate_cache_bypass(team=team, request=protected_request, reuse=reuse)
+    if bypass.bypass_lookup:
+        raise CacheEligibilityError(
+            "streaming_bypass"
+            if bypass.reason == "streaming_request"
+            else "ineligible_request"
+            if bypass.reason == "invalid_request"
+            else "not_reusable"
+        )
     permission = await _current_permission(team=team, resolver=resolver)
     if permission.team_id != team.team_id:
         raise CacheEligibilityError("cross_team_context")
-    protected_request = input_pii_result.protected_request
     try:
         identity = CacheIdentity.derive(
             team=team,
@@ -391,7 +595,7 @@ async def evaluate_cache_request(
             input_pii_result=input_pii_result,
             output_pii_policy=output_pii_policy,
         )
-        request_json = _snapshot_request(protected_request)
+        request_json, _ = _snapshot_request(protected_request)
     except CacheIdentityError as exc:
         reason = (
             "missing_prompt_identity"

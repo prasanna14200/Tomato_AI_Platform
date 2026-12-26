@@ -1,6 +1,7 @@
 """Trusted guardrail policy contracts."""
 
 from .cache_eligibility import (
+    CacheBypassDecision,
     CacheEligibilityError,
     CachePermissionPolicy,
     CachePermissionResolver,
@@ -8,6 +9,7 @@ from .cache_eligibility import (
     CacheRequestEligibility,
     CacheReuseAssessment,
     StaticCachePermissionResolver,
+    evaluate_cache_bypass,
     evaluate_cache_request,
     evaluate_cache_response,
     reprotect_cache_candidate,
@@ -61,6 +63,14 @@ from .policy import (
     StaticGuardrailPolicyResolver,
     normalize_guardrail_topic,
 )
+from .streaming_compatibility import (
+    StaticStreamingProtectionRequirementResolver,
+    StreamingCompatibilityDecision,
+    StreamingCompatibilityError,
+    StreamingProtectionRequirement,
+    StreamingProtectionRequirementResolver,
+    evaluate_streaming_compatibility,
+)
 
 __all__ = [
     "CacheIdentity",
@@ -73,12 +83,14 @@ __all__ = [
     "CacheWriteOutcome",
     "RedisCompletionCache",
     "CacheEligibilityError",
+    "CacheBypassDecision",
     "CachePermissionPolicy",
     "CachePermissionResolver",
     "CachePopulationEligibility",
     "CacheRequestEligibility",
     "CacheReuseAssessment",
     "StaticCachePermissionResolver",
+    "evaluate_cache_bypass",
     "evaluate_cache_request",
     "evaluate_cache_response",
     "reprotect_cache_candidate",
@@ -93,6 +105,12 @@ __all__ = [
     "MissingGuardrailPolicyError",
     "normalize_guardrail_topic",
     "StaticGuardrailPolicyResolver",
+    "StreamingCompatibilityDecision",
+    "StreamingCompatibilityError",
+    "StreamingProtectionRequirement",
+    "StreamingProtectionRequirementResolver",
+    "StaticStreamingProtectionRequirementResolver",
+    "evaluate_streaming_compatibility",
     "PIICategory",
     "PIIFinding",
     "PIIProtectionError",

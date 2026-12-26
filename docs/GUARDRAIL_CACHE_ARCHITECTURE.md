@@ -38,8 +38,9 @@ The proposed decomposition is:
 6. **5.6 Cache identity and tenant isolation**: canonical exact-match keying.
 7. **5.7 Redis cache storage and TTL**: bounded storage and failure behavior.
 8. **5.8 Cache eligibility and invalidation**: conservative cacheability rules.
-9. **5.9 Streaming compatibility and evaluation bypass**: separate streaming
-   policy and explicit evaluation bypass.
+9. **5.9 Streaming compatibility and evaluation bypass**: standalone trusted
+   streaming-compatibility and explicit cache-bypass decisions. Production
+   policy authority and gateway activation remain unresolved.
 10. **5.10 Gateway integration**: ordered request lifecycle and operational gates.
 
 This is a dependency-ordered proposal, not an organizer-approved plan. PII and
@@ -900,3 +901,86 @@ bypass, streaming policy, provider call, financial/RPM mutation or output
 protection lifecycle is activated. SHA-256 identities and the in-process seal
 are neither encryption nor authorization against arbitrary code running in
 the process.
+
+## Stage 5.9 standalone streaming compatibility and evaluation cache bypass
+
+`services.gateway.guardrails.streaming_compatibility` provides
+`StreamingProtectionRequirement`, the async
+`StreamingProtectionRequirementResolver` protocol,
+`StaticStreamingProtectionRequirementResolver`,
+`StreamingCompatibilityDecision`, `StreamingCompatibilityError` and
+`evaluate_streaming_compatibility(*, team, request, resolver)`.
+
+The resolver must be injected by a trusted server-side composition layer and
+resolve against the authenticated team's ID. Its explicit version-1
+requirement is either `mandatory` output protection with a same-team
+`PIIProtectionPolicy`, or `not_required` with no PII policy. Missing,
+invalid, unavailable, unsupported-version and cross-team context cannot
+default to disabled. The static resolver copies and freezes its input
+mapping, but is test/composition infrastructure, not production provisioning.
+No public request field, bypass header, team default or `enable_eval_hooks`
+value supplies the requirement.
+
+Non-streaming requests remain compatible with the complete normalized
+response contract in Stage 5.5. Streaming is incompatible if output
+protection is mandatory. An explicit trusted `not_required` policy can be
+compatible; the decision does not itself protect or authorize output. Current
+output PII protection accepts a complete normalized response, not incremental
+chunks. A sensitive value can be split across chunks (for example
+`alice@` / `example.test`, `+1-202` / `5550123`, or `4111 1111` /
+`1111 1111`); chunk-local matching would miss such a value, and partial tool
+arguments may not be valid JSON. Stage 5.9 does not buffer, inspect, mask,
+truncate or reject chunks and claims no complete streaming PII detection.
+Any future mandatory streaming protection requires an approved complete
+response or incremental protocol, bounded buffering/delivery rules and
+post-commit failure semantics before provider invocation can be enabled.
+
+`StreamingCompatibilityDecision` is evaluator-issued, immutable, bound to
+the exact team and canonical request snapshot, and contains only fixed status
+and reason metadata. It reuses canonical request limits of 512 KiB, depth 128
+and 131,072 nodes; initial HTTP parsing is outside this standalone boundary.
+Resolver cancellation propagates; unexpected resolver details are replaced
+with fixed sanitized reasons. This in-process contract is not an
+authorization token or cryptographic proof.
+
+`services.gateway.guardrails.cache_eligibility` provides
+`CacheBypassDecision` and
+`evaluate_cache_bypass(*, team, request, reuse, streaming_compatibility=None)`.
+The result has equal `bypass_lookup` and `bypass_population` flags. Streaming,
+evaluation, personalized, time-sensitive, external-state, unknown,
+unclassified, invalid, cross-team and invalid-request cases fail closed.
+When supplied, a missing, mismatched or incompatible streaming decision also
+bypasses both. A `no_bypass_required` result is not cache permission:
+existing team permission, request identity, output protection, execution
+provenance and candidate re-protection gates still apply. The protected
+`evaluate_cache_request(...)` path rejects streaming before resolving cache
+permission.
+
+Evaluation exclusion uses the existing injected `CacheReuseAssessment`.
+There is no authoritative evaluation execution context or production
+classifier. `EvaluationPolicy` and `EvaluationPolicyStore` are synchronous;
+their input blocked-topic policy and evaluation-team provisioning do not
+establish that a current chat request is an evaluation. No adapter, policy
+field, async evaluation resolver, public endpoint or cache integration is
+created. `CacheReuseAssessment` is team-bound but is not bound to a request
+fingerprint. The trusted caller must derive a fresh classification from the
+exact current request; the bypass decision binds itself to the request but
+cannot prove the classification was derived from it. This seam must not
+authorize production cache participation until that composition boundary is
+explicitly enforced. Low-level `RedisCompletionCache.get()` and `put()` remain
+storage primitives, not lifecycle authorization.
+
+These contracts do not change `ChatService.stream()`, SSE framing or cleanup,
+provider calls, Stage 4.8 stream accounting, cache identity, Redis, RPM,
+financial reservation/settlement, routing, HTTP mappings or
+`accounting_enforcement_active=False`. The actual public gateway remains
+unchanged and no Stage 5.10 enforcement is activated.
+
+Future composition must evaluate original-input blocked topics before
+masking, protect later prompt-introduced content, and use the final protected
+request for provider serialization and financial estimation. Rejected input
+must not reach provider invocation or financial reservation. Under the
+proposed baseline, PII-bearing requests are cache-ineligible. Evaluation
+bypass may skip only cache lookup/population; it cannot bypass authentication,
+RPM, guardrails, provider authorization or accounting. Output PII protection
+remains Stage 5.5; no Stage 5.10 or later integration is active.

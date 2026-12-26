@@ -1,3 +1,4 @@
+import asyncio
 import json
 from decimal import Decimal
 
@@ -218,6 +219,40 @@ async def test_unavailable_and_cross_team_permissions_fail_closed():
 
 
 @pytest.mark.asyncio
+async def test_cache_request_rejects_streaming_before_permission_resolution():
+    class ResolverMustNotRun:
+        called = False
+
+        async def resolve(self, team_id):
+            assert team_id == TEAM.team_id
+            self.called = True
+            raise AssertionError("streaming must bypass cache eligibility first")
+
+    streamed_request = ChatCompletionRequest.model_validate(
+        {
+            "model": REQUEST.model,
+            "messages": [{"role": "user", "content": "synthetic input"}],
+            "stream": True,
+        }
+    )
+    resolver = ResolverMustNotRun()
+    with pytest.raises(CacheEligibilityError) as error:
+        await request_eligibility(
+            permission=resolver,
+            input_result=PIIProtectionResult(
+                "clean",
+                "clean",
+                (),
+                streamed_request,
+                PII_POLICY,
+            ),
+        )
+
+    assert error.value.reason == "streaming_bypass"
+    assert not resolver.called
+
+
+@pytest.mark.asyncio
 async def test_cache_request_rejects_personalized_or_evaluation_context():
     for classification in ("personalized", "evaluation"):
         with pytest.raises(CacheEligibilityError) as error:
@@ -360,6 +395,104 @@ async def test_population_revalidates_current_permission_version():
             resolver=changed,
         )
     assert error.value.reason == "permission_changed"
+
+
+@pytest.mark.asyncio
+async def test_population_rejects_permission_revoked_during_output_protection(monkeypatch):
+    from services.gateway.guardrails.output import protect_response as original_protect_response
+
+    eligibility = await request_eligibility()
+    executed = await executed_result()
+
+    class RevokingResolver:
+        def __init__(self):
+            self.calls = 0
+
+        async def resolve(self, team_id):
+            assert team_id == TEAM.team_id
+            self.calls += 1
+            enabled = self.calls == 1
+            return CachePermissionPolicy(team_id, enabled, "v1")
+
+    async def yield_then_protect(**kwargs):
+        await asyncio.sleep(0)
+        return await original_protect_response(**kwargs)
+
+    monkeypatch.setattr(
+        "services.gateway.guardrails.cache_eligibility.protect_response",
+        yield_then_protect,
+    )
+    resolver = RevokingResolver()
+    with pytest.raises(CacheEligibilityError) as error:
+        await evaluate_cache_response(
+            team=TEAM,
+            eligibility=eligibility,
+            reuse=REUSE,
+            execution=executed,
+            resolver=resolver,
+        )
+
+    assert error.value.reason == "permission_disabled"
+    assert resolver.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_evaluation_reclassification_blocks_population_storage_and_candidate_use(monkeypatch):
+    eligibility = await request_eligibility()
+    execution = await executed_result()
+    population = await evaluate_cache_response(
+        team=TEAM,
+        eligibility=eligibility,
+        reuse=REUSE,
+        execution=execution,
+        resolver=permission_resolver(),
+    )
+    evaluation = CacheReuseAssessment(
+        TEAM.team_id,
+        "evaluation",
+        "server-context",
+        "v1",
+    )
+
+    with pytest.raises(CacheEligibilityError) as population_error:
+        await evaluate_cache_response(
+            team=TEAM,
+            eligibility=eligibility,
+            reuse=evaluation,
+            execution=execution,
+            resolver=permission_resolver(),
+        )
+    assert population_error.value.reason == "not_reusable"
+
+    write_calls = []
+
+    async def forbidden_put(self, **kwargs):
+        assert type(self) is RedisCompletionCache
+        write_calls.append(kwargs)
+        raise AssertionError("evaluation workload must bypass population")
+
+    monkeypatch.setattr(RedisCompletionCache, "put", forbidden_put)
+    cache = object.__new__(RedisCompletionCache)
+    with pytest.raises(CacheEligibilityError) as storage_error:
+        await store_cache_population(
+            cache=cache,
+            team=TEAM,
+            population=population,
+            reuse=evaluation,
+            resolver=permission_resolver(),
+        )
+    assert storage_error.value.reason == "not_reusable"
+    assert write_calls == []
+
+    with pytest.raises(CacheEligibilityError) as candidate_error:
+        await reprotect_cache_candidate(
+            team=TEAM,
+            eligibility=eligibility,
+            reuse=evaluation,
+            candidate=population.entry,
+            resolver=permission_resolver(),
+        )
+    assert candidate_error.value.reason == "not_reusable"
 
 
 @pytest.mark.asyncio
