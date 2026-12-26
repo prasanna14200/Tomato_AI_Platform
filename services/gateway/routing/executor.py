@@ -1,6 +1,10 @@
 """Standalone sequential resilience executor over a trusted ranked plan."""
 
+from __future__ import annotations
+
 import asyncio
+import hashlib
+import json
 import logging
 import math
 import random
@@ -10,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
 import anyio
+from pydantic import BaseModel
 
 from services.gateway.api.schemas import (
     ChatCompletionChunk,
@@ -28,6 +33,7 @@ from services.gateway.providers.errors import (
     ProviderTimeoutError,
 )
 from services.gateway.providers.registry import ProviderRegistry
+from services.gateway.providers.transport import build_payload
 
 if TYPE_CHECKING:
     from services.gateway.accounting.budget import ProviderAttemptAccounting
@@ -42,6 +48,12 @@ from .retry import RetryClassification, classify_failure, evaluate_retry
 _logger = logging.getLogger("tomato.gateway")
 _T = TypeVar("_T")
 _CLEANUP_SECONDS = 5.0
+_MAX_EXECUTION_EVIDENCE_BYTES = 512 * 1024
+_MAX_EXECUTION_EVIDENCE_NODES = 131_072
+_MAX_EXECUTION_EVIDENCE_DEPTH = 128
+_EXECUTION_RESULT_SEAL = object()
+_REQUEST_EVIDENCE_DOMAIN = b"tomato:execution-request:v1\x00"
+_RESPONSE_EVIDENCE_DOMAIN = b"tomato:execution-response:v1\x00"
 MAX_CANDIDATES = 256
 _OUTCOMES = frozenset(
     {
@@ -149,6 +161,15 @@ class ExecutionResult:
     response: ChatCompletionResponse = field(repr=False)
     attempts: tuple[AttemptRecord, ...]
     synthetic_failures: tuple[ChaosEvidence, ...] = ()
+    _successful_execution_seal: object | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _successful_execution_owner: int | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _successful_team_id: str | None = field(default=None, init=False, repr=False, compare=False)
+    _request_fingerprint: str | None = field(default=None, init=False, repr=False, compare=False)
+    _response_fingerprint: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
@@ -169,6 +190,242 @@ class ExecutionResult:
             or (self.attempts[-1].outcome != "success")
         ):
             raise ValueError("invalid execution result sequence")
+
+    @classmethod
+    def _from_executor_success(
+        cls,
+        *,
+        team: AuthenticatedTeam | None,
+        request_fingerprint: str | None,
+        target: ResolvedTarget,
+        response: ChatCompletionResponse,
+        attempts: tuple[AttemptRecord, ...],
+        synthetic_failures: tuple[ChaosEvidence, ...],
+    ) -> ExecutionResult:
+        result = cls(response, attempts, synthetic_failures)
+        if (
+            type(team) is not AuthenticatedTeam
+            or type(request_fingerprint) is not str
+            or len(request_fingerprint) != 64
+            or any(character not in "0123456789abcdef" for character in request_fingerprint)
+        ):
+            return result
+        try:
+            team.__post_init__()
+            target.__post_init__()
+            response_fingerprint = _response_evidence_fingerprint(response)
+        except (AttributeError, RecursionError, TypeError, UnicodeError, ValueError):
+            return result
+        if response_fingerprint is None:
+            return result
+        object.__setattr__(result, "_successful_execution_seal", _EXECUTION_RESULT_SEAL)
+        object.__setattr__(result, "_successful_execution_owner", id(result))
+        object.__setattr__(result, "_successful_team_id", team.team_id)
+        object.__setattr__(result, "_request_fingerprint", request_fingerprint)
+        object.__setattr__(result, "_response_fingerprint", response_fingerprint)
+        return result
+
+    def _is_bound_success_for(
+        self,
+        team: AuthenticatedTeam,
+        request: ChatCompletionRequest,
+        target: ResolvedTarget,
+    ) -> bool:
+        if (
+            self._successful_execution_seal is not _EXECUTION_RESULT_SEAL
+            or self._successful_execution_owner != id(self)
+            or type(team) is not AuthenticatedTeam
+        ):
+            return False
+        try:
+            team.__post_init__()
+            self.__post_init__()
+            target.__post_init__()
+            if (
+                team.team_id != self._successful_team_id
+                or self.attempts[-1].provider != target.provider
+                or self.attempts[-1].model != target.model
+            ):
+                return False
+            if not _execution_evidence_within_bounds(request):
+                return False
+            request_fingerprint = _evidence_fingerprint(
+                build_payload(request, model=target.model, streaming=False),
+                _REQUEST_EVIDENCE_DOMAIN,
+            )
+        except (AttributeError, RecursionError, TypeError, UnicodeError, ValueError):
+            return False
+        response_fingerprint = _response_evidence_fingerprint(self.response)
+        if response_fingerprint is None:
+            return False
+        return (
+            request_fingerprint == self._request_fingerprint
+            and response_fingerprint == self._response_fingerprint
+        )
+
+    def _bound_response_snapshot_for(
+        self,
+        team: AuthenticatedTeam,
+        request: ChatCompletionRequest,
+        target: ResolvedTarget,
+    ) -> ChatCompletionResponse | None:
+        if not self._is_bound_success_for(team, request, target):
+            return None
+        try:
+            snapshot = self.response.model_copy(deep=True)
+        except (AttributeError, RecursionError, TypeError, ValueError):
+            return None
+        if _response_evidence_fingerprint(snapshot) != self._response_fingerprint:
+            return None
+        return snapshot
+
+
+def _evidence_fingerprint(value: object, domain: bytes) -> str:
+    pending: list[tuple[object, int, bool]] = [(value, 0, False)]
+    active_containers: set[int] = set()
+    node_count = 0
+    pending_node_count = 1
+    raw_string_bytes = 0
+    while pending:
+        item, depth, exiting = pending.pop()
+        if exiting:
+            active_containers.remove(id(item))
+            continue
+        pending_node_count -= 1
+        node_count += 1
+        if node_count > _MAX_EXECUTION_EVIDENCE_NODES or depth > _MAX_EXECUTION_EVIDENCE_DEPTH:
+            raise ValueError("execution evidence exceeded bounds")
+        if type(item) is str:
+            for offset in range(0, len(item), 4096):
+                raw_string_bytes += len(
+                    item[offset : offset + 4096].encode("utf-8", errors="strict")
+                )
+                if raw_string_bytes > _MAX_EXECUTION_EVIDENCE_BYTES:
+                    raise ValueError("execution evidence exceeded bounds")
+        elif type(item) is dict or type(item) is list:
+            container_id = id(item)
+            if container_id in active_containers:
+                raise ValueError("cyclic execution evidence")
+            active_containers.add(container_id)
+            pending.append((item, depth, True))
+            if len(item) > _MAX_EXECUTION_EVIDENCE_NODES:
+                raise ValueError("execution evidence exceeded bounds")
+            if type(item) is dict:
+                required = len(item) * 2
+                if node_count + pending_node_count + required > _MAX_EXECUTION_EVIDENCE_NODES:
+                    raise ValueError("execution evidence exceeded bounds")
+                for key, nested in item.items():
+                    if type(key) is not str:
+                        raise ValueError("invalid execution evidence")
+                    pending.append((nested, depth + 1, False))
+                    pending.append((key, depth + 1, False))
+                    pending_node_count += 2
+            else:
+                if node_count + pending_node_count + len(item) > _MAX_EXECUTION_EVIDENCE_NODES:
+                    raise ValueError("execution evidence exceeded bounds")
+                pending.extend((nested, depth + 1, False) for nested in item)
+                pending_node_count += len(item)
+        elif type(item) is int:
+            if item.bit_length() > _MAX_EXECUTION_EVIDENCE_BYTES * 4:
+                raise ValueError("execution evidence exceeded bounds")
+        elif type(item) is float:
+            if not math.isfinite(item):
+                raise ValueError("invalid execution evidence")
+        elif item is not None and type(item) is not bool:
+            raise ValueError("invalid execution evidence")
+    encoder = json.JSONEncoder(
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    encoded = bytearray()
+    encoded_size = 0
+    for chunk in encoder.iterencode(value):
+        encoded_chunk = chunk.encode("utf-8", errors="strict")
+        encoded_size += len(encoded_chunk)
+        if encoded_size > _MAX_EXECUTION_EVIDENCE_BYTES:
+            raise ValueError("execution evidence exceeded bounds")
+        encoded.extend(encoded_chunk)
+    return hashlib.sha256(domain + encoded, usedforsecurity=False).hexdigest()
+
+
+def _execution_evidence_within_bounds(value: object) -> bool:
+    pending: list[tuple[object, int, bool]] = [(value, 0, False)]
+    active_containers: set[int] = set()
+    node_count = 0
+    pending_node_count = 1
+    string_bytes = 0
+    while pending:
+        item, depth, exiting = pending.pop()
+        if exiting:
+            active_containers.remove(id(item))
+            continue
+        pending_node_count -= 1
+        node_count += 1
+        if node_count > _MAX_EXECUTION_EVIDENCE_NODES or depth > _MAX_EXECUTION_EVIDENCE_DEPTH:
+            return False
+        if type(item) is str:
+            try:
+                for offset in range(0, len(item), 4096):
+                    string_bytes += len(
+                        item[offset : offset + 4096].encode("utf-8", errors="strict")
+                    )
+                    if string_bytes > _MAX_EXECUTION_EVIDENCE_BYTES:
+                        return False
+            except UnicodeError:
+                return False
+        elif type(item) in (dict, list, tuple) or isinstance(item, BaseModel):
+            container_id = id(item)
+            if container_id in active_containers:
+                return False
+            active_containers.add(container_id)
+            pending.append((item, depth, True))
+            children = item.__dict__ if isinstance(item, BaseModel) else item
+            if (
+                type(children) not in (dict, list, tuple)
+                or len(children) > _MAX_EXECUTION_EVIDENCE_NODES
+            ):
+                return False
+            if type(children) is dict:
+                required = len(children) * 2
+                if node_count + pending_node_count + required > _MAX_EXECUTION_EVIDENCE_NODES:
+                    return False
+                for key, nested in children.items():
+                    if type(key) is not str:
+                        return False
+                    pending.append((nested, depth + 1, False))
+                    pending.append((key, depth + 1, False))
+                    pending_node_count += 2
+            else:
+                if node_count + pending_node_count + len(children) > _MAX_EXECUTION_EVIDENCE_NODES:
+                    return False
+                pending.extend((nested, depth + 1, False) for nested in children)
+                pending_node_count += len(children)
+        elif type(item) is int:
+            if item.bit_length() > _MAX_EXECUTION_EVIDENCE_BYTES * 4:
+                return False
+        elif type(item) is float:
+            if not math.isfinite(item):
+                return False
+        elif item is not None and type(item) is not bool:
+            return False
+    return True
+
+
+def _response_evidence_fingerprint(response: ChatCompletionResponse) -> str | None:
+    if type(response) is not ChatCompletionResponse or not _execution_evidence_within_bounds(
+        response
+    ):
+        return None
+    try:
+        normalized = ChatCompletionResponse.model_validate(response.__dict__)
+        return _evidence_fingerprint(
+            normalized.model_dump(mode="json", by_alias=True),
+            _RESPONSE_EVIDENCE_DOMAIN,
+        )
+    except (AttributeError, RecursionError, TypeError, UnicodeError, ValueError):
+        return None
 
 
 async def _default_timeout(operation: Callable[[], Awaitable[_T]], remaining: float) -> _T:
@@ -210,7 +467,7 @@ class ExecutionStream:
             raise ValueError("invalid synthetic failure evidence")
         return evidence
 
-    def __aiter__(self) -> "ExecutionStream":
+    def __aiter__(self) -> ExecutionStream:
         return self
 
     async def __anext__(self) -> ChatCompletionChunk:
@@ -235,7 +492,7 @@ class ResilienceExecutor:
         timeout_runner: Callable[
             [Callable[[], Awaitable[_T]], float], Awaitable[_T]
         ] = _default_timeout,
-        accounting: "ProviderAttemptAccounting | None" = None,
+        accounting: ProviderAttemptAccounting | None = None,
         accounting_enforcement_active: bool = False,
         accounting_eligibility: Callable[[ResolvedTarget], bool] | None = None,
     ) -> None:
@@ -467,7 +724,7 @@ class ResilienceExecutor:
     def _pricing_for(
         plan: RankedPlan,
         target: ResolvedTarget,
-    ) -> "PricingSnapshot | None":
+    ) -> PricingSnapshot | None:
         from services.gateway.accounting.pricing import PricingSnapshot
 
         for ranked in plan.candidates:
@@ -793,12 +1050,30 @@ class ResilienceExecutor:
                 )
                 initiated = False
 
+                attempt_request_fingerprint: str | None = None
+
                 async def invoke(
                     adapter: ProviderAdapter = adapter, target: ResolvedTarget = target
                 ) -> ChatCompletionResponse:
-                    nonlocal initiated
+                    nonlocal attempt_request_fingerprint, initiated
                     initiated = True
-                    return await adapter.complete(request, model=target.model)
+                    provider_request = request
+                    try:
+                        if type(team) is AuthenticatedTeam:
+                            team.__post_init__()
+                            if _execution_evidence_within_bounds(request):
+                                provider_request = request.model_copy(deep=True)
+                                attempt_request_fingerprint = _evidence_fingerprint(
+                                    build_payload(
+                                        provider_request,
+                                        model=target.model,
+                                        streaming=False,
+                                    ),
+                                    _REQUEST_EVIDENCE_DOMAIN,
+                                )
+                    except (AttributeError, RecursionError, TypeError, UnicodeError, ValueError):
+                        attempt_request_fingerprint = None
+                    return await adapter.complete(provider_request, model=target.model)
 
                 try:
                     response = await self._timed(deadline, invoke)
@@ -911,7 +1186,14 @@ class ResilienceExecutor:
                         )
                     )
                     self._remaining(deadline)
-                    return ExecutionResult(response, tuple(records), tuple(synthetic))
+                    return ExecutionResult._from_executor_success(
+                        team=team,
+                        request_fingerprint=attempt_request_fingerprint,
+                        target=target,
+                        response=response,
+                        attempts=tuple(records),
+                        synthetic_failures=tuple(synthetic),
+                    )
         if last_error is not None:
             raise last_error
         raise ExecutionUnavailableError(tuple(synthetic))

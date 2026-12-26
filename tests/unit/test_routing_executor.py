@@ -57,6 +57,9 @@ from services.gateway.routing import (
     parse_chaos_header,
 )
 from services.gateway.routing.executor import (
+    _MAX_EXECUTION_EVIDENCE_BYTES,
+    _MAX_EXECUTION_EVIDENCE_DEPTH,
+    _MAX_EXECUTION_EVIDENCE_NODES,
     AttemptRecord,
     ExecutionAccountingError,
     ExecutionAuthorizationError,
@@ -67,9 +70,11 @@ from services.gateway.routing.executor import (
     ExecutionStream,
     ExecutionUnavailableError,
     ResilienceExecutor,
+    _evidence_fingerprint,
 )
 
 CAPS = ModelCapabilities(*(True for _ in range(8)))
+TEST_TEAM = AuthenticatedTeam("team_test", "Synthetic test team", "key_test")
 
 
 class Clock:
@@ -90,6 +95,7 @@ class Adapter(ProviderAdapter):
         self.stream_actions = []
         self.calls = 0
         self.stream_calls = 0
+        self.complete_requests = []
         self.stream_requests = []
         self.closes = 0
 
@@ -103,6 +109,7 @@ class Adapter(ProviderAdapter):
 
     async def complete(self, request, *, model):
         self.calls += 1
+        self.complete_requests.append(request)
         action = self.actions.pop(0)
         if isinstance(action, BaseException):
             raise action
@@ -298,6 +305,7 @@ async def complete(
     authorize=allow,
     replay_permitted=True,
     req=None,
+    team=None,
     chaos=None,
     on_synthetic=None,
     on_attempt=None,
@@ -308,6 +316,7 @@ async def complete(
         authorize=authorize,
         committed=uncommitted,
         replay_permitted=replay_permitted,
+        team=team,
         chaos=chaos,
         on_synthetic=on_synthetic,
         on_attempt=on_attempt,
@@ -363,6 +372,40 @@ def test_policy_and_metadata_contracts_are_bounded_and_safe():
     assert "synthetic-sensitive-marker" not in str(error.value)
 
 
+def test_execution_evidence_fingerprint_is_deterministic_and_bounded(monkeypatch):
+    domain = b"synthetic-domain"
+    assert _evidence_fingerprint({"b": 2, "a": 1}, domain) == _evidence_fingerprint(
+        {"a": 1, "b": 2},
+        domain,
+    )
+    assert len(_evidence_fingerprint("x" * (_MAX_EXECUTION_EVIDENCE_BYTES - 2), domain)) == 64
+    with pytest.raises(ValueError):
+        _evidence_fingerprint("x" * (_MAX_EXECUTION_EVIDENCE_BYTES - 1), domain)
+
+    nested = None
+    for _ in range(_MAX_EXECUTION_EVIDENCE_DEPTH):
+        nested = [nested]
+    _evidence_fingerprint(nested, domain)
+    with pytest.raises(ValueError):
+        _evidence_fingerprint([nested], domain)
+
+    monkeypatch.setattr(
+        "services.gateway.routing.executor._MAX_EXECUTION_EVIDENCE_BYTES",
+        1_000_000,
+    )
+    exact_nodes = [None] * (_MAX_EXECUTION_EVIDENCE_NODES - 1)
+    _evidence_fingerprint(exact_nodes, domain)
+    with pytest.raises(ValueError):
+        _evidence_fingerprint([*exact_nodes, None], domain)
+
+    cyclic = []
+    cyclic.append(cyclic)
+    with pytest.raises(ValueError):
+        _evidence_fingerprint(cyclic, domain)
+    with pytest.raises(UnicodeEncodeError):
+        _evidence_fingerprint("\ud800", domain)
+
+
 @pytest.mark.asyncio
 async def test_first_candidate_success_preserves_response_and_request():
     executor, breaker, _, _, first, second, candidates = setup()
@@ -370,14 +413,96 @@ async def test_first_candidate_success_preserves_response_and_request():
     payload = original.model_dump(mode="json", by_alias=True)
     answer = response("model-a")
     first.actions = [answer]
-    result = await complete(executor, candidates, req=original)
+    result = await complete(executor, candidates, req=original, team=TEST_TEAM)
     assert result.response is answer
     assert result.response.usage.total_tokens == 3
     assert [item.outcome for item in result.attempts] == ["success"]
+    assert result._is_bound_success_for(
+        TEST_TEAM,
+        original,
+        ResolvedTarget("gemini", "model-a"),
+    )
+    different_request = request().model_copy(deep=True)
+    different_request.messages[0].content = "different synthetic input"
+    assert not result._is_bound_success_for(
+        TEST_TEAM,
+        different_request,
+        ResolvedTarget("gemini", "model-a"),
+    )
+    for copied in (copy.copy(result), copy.deepcopy(result), replace(result)):
+        assert not copied._is_bound_success_for(
+            TEST_TEAM,
+            original,
+            ResolvedTarget("gemini", "model-a"),
+        )
     assert "synthetic-sensitive-marker" not in repr(result)
     assert original.model_dump(mode="json", by_alias=True) == payload
     assert second.calls == 0
     assert (await breaker.snapshot("gemini")).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_caller_mutation_during_provider_call_cannot_change_attempt_request():
+    executor, _, _, _, first, _, candidates = setup()
+    original = request()
+    expected_provider_request = original.model_copy(deep=True)
+    team = AuthenticatedTeam("team_evidence", "Synthetic team", "key_evidence")
+    entered_provider = asyncio.Event()
+    continue_provider = asyncio.Event()
+
+    async def delayed_success():
+        entered_provider.set()
+        await continue_provider.wait()
+        return response("model-a")
+
+    first.actions = [delayed_success]
+    completion = asyncio.create_task(complete(executor, candidates, req=original, team=team))
+    await entered_provider.wait()
+    original.messages[0].content = "mutated while provider awaited"
+    continue_provider.set()
+    result = await completion
+
+    assert first.complete_requests[0].messages[0].content == "synthetic-sensitive-marker"
+    assert result._is_bound_success_for(
+        team,
+        expected_provider_request,
+        ResolvedTarget("gemini", "model-a"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_success_without_authenticated_team_remains_successful_but_unbound():
+    executor, _, _, _, first, _, candidates = setup()
+    original = request()
+    first.actions = [response("model-a")]
+
+    result = await complete(executor, candidates, req=original)
+
+    assert first.calls == 1
+    assert result.response.model == "model-a"
+    assert not result._is_bound_success_for(
+        TEST_TEAM,
+        original,
+        ResolvedTarget("gemini", "model-a"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_oversized_request_completes_without_issuing_cache_evidence():
+    executor, _, _, _, first, _, candidates = setup()
+    oversized = request()
+    oversized.messages[0].content = "x" * (_MAX_EXECUTION_EVIDENCE_BYTES + 1)
+    first.actions = [response("model-a")]
+
+    result = await complete(executor, candidates, req=oversized, team=TEST_TEAM)
+
+    assert first.calls == 1
+    assert result.response.model == "model-a"
+    assert not result._is_bound_success_for(
+        TEST_TEAM,
+        oversized,
+        ResolvedTarget("gemini", "model-a"),
+    )
 
 
 @pytest.mark.asyncio
@@ -476,10 +601,21 @@ async def test_retry_exhaustion_falls_back_to_next_provider_only():
     executor, _, _, _, first, second, candidates = setup(policy=policy)
     first.actions = [ProviderTimeoutError("gemini"), ProviderTimeoutError("gemini")]
     second.actions = [response("model-b")]
-    result = await complete(executor, candidates)
+    original = request()
+    result = await complete(executor, candidates, req=original, team=TEST_TEAM)
     assert result.response.model == "model-b"
     assert (first.calls, second.calls) == (2, 1)
     assert [item.fallback for item in result.attempts] == [False, False, True]
+    assert result._is_bound_success_for(
+        TEST_TEAM,
+        original,
+        ResolvedTarget("groq", "model-b"),
+    )
+    assert not result._is_bound_success_for(
+        TEST_TEAM,
+        original,
+        ResolvedTarget("gemini", "model-a"),
+    )
 
 
 @pytest.mark.asyncio

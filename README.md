@@ -127,9 +127,9 @@ The existing `EvaluationPolicy.blocked_topics` contract is input-only; there is 
 
 `services.gateway.guardrails.cache_identity.CacheIdentity.derive()` creates a standalone, tenant-bound SHA-256 identity from explicit trusted context. A required `PromptIdentity` prevents an implicit prompt-version default. The current unversioned `RoutingPolicy` fields are included directly, together with the trusted resolved provider/model, the canonical effective request payload from the shared provider transport, the allowed input guardrail version, clean input PII transformation identity and Stage 5.5 output-protection identity. Both Gemini and Groq use the same shared `build_payload()` path. A non-`auto` request model must match the resolved target. Credentials, API-key IDs and raw prompt text are not retained in the identity object or logical key.
 
-The identity builder fails closed for missing/mismatched policy context, blocked input, detected input PII, streaming, nonempty tool definitions/call history, any tool choice, tool-result messages or unsupported/oversized canonical content. Explicit empty tool arrays remain in the provider payload and affect identity. It re-evaluates the exact effective request against the supplied blocked-topic policy using Stage 5.3's existing extraction, normalization and literal-match primitives. This prevents pairing an allowed decision with different blocked content, but `GuardrailInputDecision` has no request fingerprint; the recheck cannot prove which request was evaluated historically. It sorts JSON object keys but preserves message/array order and exact text. Integer and floating-point values remain distinct (`1` vs `1.0`); omitted and explicit-null optional fields collapse under the shared transport's `exclude_none`, while explicit empty arrays remain. Resource limits include 512 KiB canonical JSON, depth 128 and 131,072 nodes, in addition to the Stage 5.4 256-message and 64 KiB aggregate/tool-text bounds. Identity creation does not grant cache eligibility: successful target provenance, personalized/evaluation workload exclusions, output-PII findings, response acceptance, cache ownership, and cache-hit output protection need later lifecycle enforcement.
+The identity builder fails closed for missing/mismatched policy context, blocked input, detected input PII, streaming, nonempty tool definitions/call history, any tool choice, tool-result messages or unsupported/oversized canonical content. Explicit empty tool arrays remain in the provider payload and affect identity. It re-evaluates the exact effective request against the supplied blocked-topic policy using Stage 5.3's existing extraction, normalization and literal-match primitives. This prevents pairing an allowed decision with different blocked content, but `GuardrailInputDecision` has no request fingerprint; the recheck cannot prove which request was evaluated historically. It sorts JSON object keys but preserves message/array order and exact text. Integer and floating-point values remain distinct (`1` vs `1.0`); omitted and explicit-null optional fields collapse under the shared transport's `exclude_none`, while explicit empty arrays remain. Resource limits include 512 KiB canonical JSON, depth 128 and 131,072 nodes, in addition to the Stage 5.4 256-message and 64 KiB aggregate/tool-text bounds. Stage 5.8 adds standalone permission, workload eligibility and output-protection gates; this identity still does not grant cache access.
 
-Stage 5.6 defined the logical cache-key string using a validated namespace and separate `cache:{team:<team_id>}:completion` resource path, but did not perform Redis operations. Stage 5.7 adds that exact resource to the Redis allowlist and implements standalone bounded storage; neither stage activates cache lookup/population in the gateway or changes provider, financial/RPM behavior. SHA-256 is not encryption or authorization, and production activation remains unapproved.
+Stage 5.6 defined the logical cache-key string using a validated namespace and separate `cache:{team:<team_id>}:completion` resource path, but did not perform Redis operations. Stage 5.7 adds that exact resource to the Redis allowlist and implements standalone bounded storage. Stage 5.8 adds standalone cache permission, response-eligibility, candidate re-protection and exact-observation invalidation contracts; none activates cache lookup/population in the gateway or changes provider, financial/RPM behavior. SHA-256 is not encryption or authorization, and production activation remains unapproved.
 
 ## Stage 5.7 standalone Redis cache storage
 
@@ -144,6 +144,69 @@ Cache lookup returns only a validated candidate, not permission to deliver it. `
 The proposed Stage 5.1 lifecycle performs RPM admission after authentication/request/chaos validation and before input guardrails. Evaluation cache bypass, if enabled later, skips cache lookup/population only; it never bypasses authentication, RPM, guardrails or required accounting. Cache hits create no provider attempt or expenditure evidence.
 
 `GET /api/eval/providers` returns HTTP 200 `{"providers":["gemini","groq"]}` when those names are registered, sorted lexically; an empty registry returns `{"providers":[]}`. This envelope is a proposed assumption. Discovery reports configuration, not live availability, and does not contact providers. The authenticated public chat route accepts `X-Tomato-Chaos: fail-provider=<name>` only with evaluation hooks enabled and trusted evaluation policy membership. It skips that provider in the current request without changing shared circuit health; malformed directives return 400 and unauthorized or disabled use returns 403. The evaluation provisioning route must be restricted at deployment ingress.
+
+## Stage 5.8 standalone cache eligibility and invalidation
+
+`services.gateway.guardrails.cache_eligibility` adds
+`CachePermissionPolicy`, `CachePermissionResolver`,
+`StaticCachePermissionResolver`, `CacheReuseAssessment`,
+`CacheRequestEligibility` and `CachePopulationEligibility`. Its entry points
+are `evaluate_cache_request(...)`, `evaluate_cache_response(...)`,
+`reprotect_cache_candidate(...)` and `store_cache_population(...)`.
+Permission is an explicit trusted injection; absence, invalidity, cross-team
+ownership, resolver failure or disabled permission fails closed. The static
+resolver is a development/test implementation, not production provisioning.
+No HTTP policy field, client-controlled bypass or normal-team grant exists.
+
+Only an explicitly classified `reusable` workload passes. Personalized,
+time-sensitive, external-state, evaluation and unknown classifications fail.
+The code does not infer general-purpose or time-independent prompts. The
+injected authority must classify reuse and supply its version; no prompt
+registry or production cache-permission/reuse authority exists.
+
+Population requires a sealed `ExecutionResult` from the real
+`ResilienceExecutor` success path with trusted `AuthenticatedTeam` context.
+Before awaiting the adapter, the executor bounds, deep-copies and fingerprints
+the request snapshot it supplies to that adapter using shared
+`build_payload()` semantics. The evidence binds team ID, request, final
+successful provider/model attempt and normalized response. Missing team
+context or out-of-bound evidence leaves completion successful but
+cache-ineligible. Directly constructed, copied or replaced results and
+standalone attempt records are insufficient. `ResilienceExecutor.complete()`
+retains its public return type and accounting lifecycle; `ChatService` and the
+public gateway remain unchanged. Evidence is bounded to 512 KiB, depth 128
+and 131,072 nodes before deep-copy/model-dump work. Provider adapters are
+trusted to honor the existing non-mutation contract. This is in-process
+provenance, not cryptographic authentication or protection against arbitrary
+code executing in-process.
+
+`evaluate_cache_response()` rechecks permission, verifies execution binding
+and re-runs output PII protection. It rechecks both execution evidence and
+permission after asynchronous protection before issuing a candidate. Only
+clean, finding-free responses may produce a sealed population candidate.
+`store_cache_population()` rechecks permission before storage. The lower-level
+Stage 5.7 `RedisCompletionCache.put()`
+remains a storage primitive and does not itself enforce cache permission;
+future lifecycle writers must use the eligibility-gated helper.
+`reprotect_cache_candidate()` validates current
+tenant, identity, target, reuse and permission context, then re-runs output
+protection; it returns only a validated clean or newly masked response.
+Masked candidates are not population-eligible. These standalone results do
+not authorize public delivery.
+
+`RedisCompletionCache.invalidate(*, team, identity, target, observed)` uses
+one atomic compare-delete against the exact canonical bytes in a validated
+hit observation. A concurrent replacement is preserved; stale/missing values
+return `not_current`, ambiguous acknowledgements return `uncertain`, and no
+scan or broad deletion occurs. Existing entries are not automatically
+purged when permission changes.
+
+The resolver is asynchronous like the existing Stage 5.2/5.4 resolver
+boundaries. `EvaluationPolicy` remains synchronous and has no cache fields,
+so no compatibility adapter or production policy default is inferred.
+Nothing activates public lookup/population, evaluation bypass or Stage 5.9
+streaming behavior. No provider, accounting, RPM or financial behavior is
+changed; `accounting_enforcement_active` remains false.
 
 ## Tool calling
 

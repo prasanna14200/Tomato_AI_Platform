@@ -410,6 +410,33 @@ class CacheReadOutcome:
         return f"CacheReadOutcome(status={self.status!r}, reason={self.reason!r})"
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class CacheInvalidationOutcome:
+    status: Literal["invalidated", "not_current", "uncertain"]
+    reason: Literal[
+        "deleted",
+        "not_current",
+        "redis_unavailable",
+        "redis_timeout",
+        "invalid_response",
+    ]
+
+    def __post_init__(self) -> None:
+        if type(self.status) is not str or type(self.reason) is not str:
+            raise CacheStorageError("invalid_entry")
+        if (self.status, self.reason) not in {
+            ("invalidated", "deleted"),
+            ("not_current", "not_current"),
+            ("uncertain", "redis_unavailable"),
+            ("uncertain", "redis_timeout"),
+            ("uncertain", "invalid_response"),
+        }:
+            raise CacheStorageError("invalid_entry")
+
+    def __repr__(self) -> str:
+        return f"CacheInvalidationOutcome(status={self.status!r}, reason={self.reason!r})"
+
+
 @dataclass(frozen=True, slots=True)
 class _CacheReply:
     status: int
@@ -785,6 +812,56 @@ class RedisCompletionCache:
             await self._cleanup_if_version_matches(key, reply.value)
             return CacheReadOutcome("unsafe", "invalid_entry", None)
         return CacheReadOutcome("hit", "hit", entry)
+
+    async def invalidate(
+        self,
+        *,
+        team: AuthenticatedTeam,
+        identity: CacheIdentity,
+        target: ResolvedTarget,
+        observed: CacheReadOutcome,
+    ) -> CacheInvalidationOutcome:
+        """Remove only the exact validated entry observed for this team and identity."""
+        _validate_context(team, identity, target)
+        if type(observed) is not CacheReadOutcome or observed.status != "hit":
+            raise CacheStorageError("invalid_entry")
+        entry = observed.entry
+        if type(entry) is not CacheEntry:
+            raise CacheStorageError("invalid_entry")
+        try:
+            entry.__post_init__()
+            if (
+                entry.tenant_id != team.team_id
+                or entry.identity != identity
+                or entry.provider != target.provider
+                or entry.model != target.model
+            ):
+                raise CacheStorageError("invalid_entry")
+            expected = entry.to_bytes()
+        except CacheStorageError:
+            raise
+        except (AttributeError, TypeError, ValueError, RecursionError, UnicodeError):
+            raise CacheStorageError("invalid_entry") from None
+        key = self._key(team, identity)
+        try:
+            deleted = await self._foundation.execute_script(
+                _CACHE_COMPARE_DELETE,
+                (key,),
+                (expected,),
+            )
+        except asyncio.CancelledError:
+            raise
+        except RedisOperationTimeout:
+            return CacheInvalidationOutcome("uncertain", "redis_timeout")
+        except RedisConnectivityError:
+            return CacheInvalidationOutcome("uncertain", "redis_unavailable")
+        except RedisInvalidResponse:
+            return CacheInvalidationOutcome("uncertain", "invalid_response")
+        except RedisConfigurationError:
+            raise CacheStorageError("invalid_context") from None
+        if deleted == 1:
+            return CacheInvalidationOutcome("invalidated", "deleted")
+        return CacheInvalidationOutcome("not_current", "not_current")
 
     def _key(self, team: AuthenticatedTeam, identity: CacheIdentity) -> RedisKey:
         try:

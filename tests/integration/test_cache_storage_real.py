@@ -18,6 +18,7 @@ from services.gateway.guardrails.cache_storage import (
     MAX_CACHE_ENTRY_BYTES,
     MAX_CACHE_TTL_SECONDS,
     CacheEntry,
+    CacheInvalidationOutcome,
     RedisCompletionCache,
 )
 from services.gateway.guardrails.input import GuardrailInputDecision
@@ -444,6 +445,63 @@ async def test_real_cache_concurrent_writers_are_atomic_last_writer_wins() -> No
         assert retrieved.status == "hit"
         assert retrieved.entry is not None
         assert retrieved.entry.response.choices[0].message.content in contents
+    finally:
+        await _remove_key(foundation, identity)
+        await foundation.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_cache_invalidation_preserves_a_replacement_generation() -> None:
+    cache, foundation, _ = _real_cache()
+    team = _team("invalidate")
+    identity = _identity(team)
+    try:
+        await foundation.check_connectivity()
+        first = _entry(team, identity, "first synthetic response")
+        assert (
+            await cache.put(team=team, identity=identity, target=TARGET, entry=first)
+        ).status == "stored"
+        observed = await cache.get(
+            team=team,
+            identity=identity,
+            target=TARGET,
+            output_policy=_policy(team),
+        )
+        assert observed.status == "hit"
+
+        replacement = _entry(team, identity, "replacement synthetic response")
+        assert (
+            await cache.put(team=team, identity=identity, target=TARGET, entry=replacement)
+        ).status == "stored"
+        assert await cache.invalidate(
+            team=team,
+            identity=identity,
+            target=TARGET,
+            observed=observed,
+        ) == CacheInvalidationOutcome("not_current", "not_current")
+        current = await cache.get(
+            team=team,
+            identity=identity,
+            target=TARGET,
+            output_policy=_policy(team),
+        )
+        assert current.status == "hit"
+        assert current.entry is not None
+        assert current.entry.response.choices[0].message.content == "replacement synthetic response"
+        assert await cache.invalidate(
+            team=team,
+            identity=identity,
+            target=TARGET,
+            observed=current,
+        ) == CacheInvalidationOutcome("invalidated", "deleted")
+        assert (
+            await cache.get(
+                team=team,
+                identity=identity,
+                target=TARGET,
+                output_policy=_policy(team),
+            )
+        ).status == "miss"
     finally:
         await _remove_key(foundation, identity)
         await foundation.aclose()

@@ -22,6 +22,7 @@ from services.gateway.guardrails.cache_storage import (
     CACHE_TTL_SECONDS,
     MAX_CACHE_ENTRY_BYTES,
     CacheEntry,
+    CacheInvalidationOutcome,
     CacheReadOutcome,
     CacheStorageError,
     CacheWriteOutcome,
@@ -156,6 +157,7 @@ class FakeRedis:
         self.data: dict[str, tuple[bytes, float | None]] = {}
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.fail_put_after_write = False
+        self.fail_delete_after_write = False
         self.replace_before_delete: tuple[str, bytes, int] | None = None
         self.cancel_get = False
         self.fail_get = False
@@ -221,6 +223,9 @@ class FakeRedis:
             stored = self.data.get(key)
             if stored is not None and stored[0] == expected:
                 del self.data[key]
+                if self.fail_delete_after_write:
+                    self.fail_delete_after_write = False
+                    raise RedisTimeoutError("synthetic Redis timeout")
                 return 1
             return 0
         raise AssertionError("unexpected trusted Redis script")
@@ -568,6 +573,85 @@ async def test_get_returns_only_valid_matching_entry_and_does_not_refresh_ttl() 
     result.entry.response.choices[0].message.content = "caller mutation"
     assert result.entry.response.choices[0].message.content == "synthetic completion"
     assert fake.data[key][1] == ttl_before
+    await foundation.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalidation_deletes_only_the_exact_observed_generation() -> None:
+    cache, foundation, fake = make_cache()
+    entry = make_entry()
+    await cache.put(team=TEAM, identity=entry.identity, target=TARGET, entry=entry)
+    observed = await cache.get(
+        team=TEAM,
+        identity=entry.identity,
+        target=TARGET,
+        output_policy=pii_policy(),
+    )
+    assert observed.status == "hit"
+
+    replacement = make_entry(identity=entry.identity)
+    await cache.put(
+        team=TEAM,
+        identity=entry.identity,
+        target=TARGET,
+        entry=replacement,
+    )
+    outcome = await cache.invalidate(
+        team=TEAM,
+        identity=entry.identity,
+        target=TARGET,
+        observed=observed,
+    )
+
+    assert outcome == CacheInvalidationOutcome("not_current", "not_current")
+    assert (
+        await cache.get(
+            team=TEAM,
+            identity=entry.identity,
+            target=TARGET,
+            output_policy=pii_policy(),
+        )
+    ).status == "hit"
+    assert len(fake.calls) == 5
+    await foundation.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalidation_requires_a_valid_observation_and_reports_ambiguity() -> None:
+    cache, foundation, fake = make_cache()
+    entry = make_entry()
+    with pytest.raises(CacheStorageError):
+        await cache.invalidate(
+            team=TEAM,
+            identity=entry.identity,
+            target=TARGET,
+            observed=CacheReadOutcome("miss", "not_found", None),
+        )
+    assert not fake.calls
+
+    await cache.put(team=TEAM, identity=entry.identity, target=TARGET, entry=entry)
+    observed = await cache.get(
+        team=TEAM,
+        identity=entry.identity,
+        target=TARGET,
+        output_policy=pii_policy(),
+    )
+    fake.fail_delete_after_write = True
+    outcome = await cache.invalidate(
+        team=TEAM,
+        identity=entry.identity,
+        target=TARGET,
+        observed=observed,
+    )
+    assert outcome == CacheInvalidationOutcome("uncertain", "redis_timeout")
+    assert (
+        await cache.get(
+            team=TEAM,
+            identity=entry.identity,
+            target=TARGET,
+            output_policy=pii_policy(),
+        )
+    ).status == "miss"
     await foundation.aclose()
 
 

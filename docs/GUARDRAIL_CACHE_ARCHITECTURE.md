@@ -1,12 +1,12 @@
 # Stage 5.1 guardrail and cache architecture
 
-**Status:** Proposed architecture only. This is not an organizer-approved Stage 5
-roadmap, policy contract or implementation specification. No Stage 5 source code,
-configuration field or production activation is included.
+**Status:** Stage 5.1 remains proposed architecture, not an organizer-approved
+production policy. Standalone source contracts now exist through Stage 5.8, but
+they do not provision production policy or activate the public gateway.
 
-Stage 5.2 implementation now adds immutable, team-bound policy snapshots and
-trusted resolver contracts. It does not add enforcement, PII detection, cache
-storage or public activation.
+Stage 5.2 and later standalone stages add immutable policy snapshots, input and
+output PII protection, cache identity/storage, eligibility and invalidation
+contracts. They do not activate public enforcement or cache lifecycle.
 
 ## Purpose and scope
 
@@ -825,7 +825,78 @@ does not reserve memory for financial writes. Cache entries consume the same
 128 MiB budget and can contribute to pressure that causes later cache or
 financial writes to fail. Capacity isolation and monitoring remain future
 operational work.
-No cache hit is delivered or used in the public gateway. This stage does not
-implement invalidation, Stage 5.8 lifecycle integration, cache eligibility,
-cache-hit output enforcement, or proof of actual successful attempt
-provenance.
+No cache hit is delivered or used in the public gateway. Stage 5.8 adds
+standalone cache eligibility, candidate re-protection and invalidation; it
+does not activate the gateway lifecycle.
+
+## Stage 5.8 standalone cache eligibility and invalidation
+
+The implementation adds `CachePermissionPolicy`,
+`CachePermissionResolver`, `StaticCachePermissionResolver`,
+`CacheReuseAssessment`, `CacheRequestEligibility`,
+`CachePopulationEligibility`, and the functions
+`evaluate_cache_request(...)`, `evaluate_cache_response(...)`,
+`reprotect_cache_candidate(...)` and `store_cache_population(...)`.
+Permission is an explicit team-bound server injection; missing, invalid,
+cross-team, disabled or unavailable policy fails closed. The static resolver
+snapshots caller mappings but is not production policy provisioning. There
+is no public policy field, request-controlled cache mode, bypass header or
+normal-team default.
+
+Request eligibility requires an explicit `PromptIdentity`, current
+input-guardrail decision/policy, clean input PII result, output PII policy,
+resolved target, routing policy and a same-team permission. It additionally
+requires an injected `CacheReuseAssessment` with classification exactly
+`reusable`. Personalized, time-sensitive, external-state, evaluation and
+unknown workloads are ineligible; content is not heuristically classified.
+The injected authority must make that determination. The repository has no
+prompt registry, cache-permission production resolver or trusted workload
+classifier.
+
+Population re-resolves permission and checks the exact `ResilienceExecutor`
+success result. A private, nonserialized executor seal binds the trusted
+authenticated team ID, final successful attempt's provider/model, the
+deep-copied request snapshot supplied to the successful adapter and the
+normalized response snapshot. The request fingerprint is computed before
+awaiting the adapter, so later caller mutation cannot change the evidence.
+Directly constructed, copied or replaced results are not provenance. A
+bounded structural preflight limits strings/JSON values to 512 KiB, depth 128
+and 131,072 nodes before deep-copy or Pydantic dump work; response values are
+preflighted before normalization snapshots are fingerprinted. Missing trusted
+team context or out-of-bound evidence prevents cache eligibility without
+changing successful completion. The provider adapter remains trusted to honor
+the existing non-mutation contract. This is non-cryptographic, in-process
+provenance, not protection against arbitrary code running in the process.
+The public `ResilienceExecutor.complete()` return type and financial lifecycle
+are unchanged, and `ChatService` does not expose or consume cache evidence.
+
+`evaluate_cache_response()` applies current output protection and, after its
+await, rechecks both permission and the bound execution evidence before it
+issues a population candidate for a clean, finding-free response. Masked
+output is not population-eligible. `store_cache_population()` rechecks permission
+before calling the existing storage API. The lower-level Stage 5.7
+`RedisCompletionCache.put()` remains a storage primitive and does not itself
+enforce cache permission or successful execution provenance; lifecycle
+writers must use the eligibility-gated helper. Cache retrieval remains
+candidate only. `reprotect_cache_candidate()` validates current team, identity, target,
+permission and reuse context, then reruns the current output PII policy on the
+candidate; only a validated clean or newly masked response is returned. A
+masked candidate is not repopulated. These checks do not authorize a public
+response or establish atomic coordination with an external policy store.
+
+`RedisCompletionCache.invalidate(*, team, identity, target, observed)` accepts
+a validated hit-shaped observation and uses atomic compare-delete on the exact
+canonical envelope bytes. It is tenant/identity/target-bound; stale,
+expired or replaced generations are not deleted. Its fixed outcomes are
+`invalidated`, `not_current` or `uncertain`; ambiguous acknowledgements are
+never replayed. It performs no scan or broad deletion. Existing entries are
+not automatically purged after policy changes.
+
+The cache permission resolver is asynchronous, like the Stage 5.2/5.4
+resolver boundaries. `EvaluationPolicy` and its process-local store remain
+synchronous and have no cache permission fields; no implicit adapter or
+production default is introduced. No gateway lookup/population, evaluation
+bypass, streaming policy, provider call, financial/RPM mutation or output
+protection lifecycle is activated. SHA-256 identities and the in-process seal
+are neither encryption nor authorization against arbitrary code running in
+the process.

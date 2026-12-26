@@ -130,7 +130,52 @@ Stage 5.7 adds standalone `CacheEntry` serialization and `RedisCompletionCache` 
 
 The shared key builder accepts only `<namespace>:cache:{team:<team_id>}:completion:<64-lowercase-hex-digest>`. The tenant hash tag supports Redis Cluster slot co-location, while the cache resource remains distinct from financial/RPM resources. One-key trusted scripts atomically perform `SET ... EX` with a default 300-second TTL (trusted internal range 1–300 seconds), and check type, `PTTL` and serialized size on reads. Entries without TTL or with remaining TTL beyond 300 seconds are unsafe; reads do not refresh expiry. Writes are last-writer-wins and receive new generations. Ambiguous writes are reported as uncertain and not replayed. Cleanup compares exact observed bytes atomically and is attempted only when a valid generation can be parsed. Malformed or oversized data without safe cleanup evidence remains to expire.
 
-The cache is optional and shares the existing 128 MiB `noeviction` Redis service with financial/RPM state. `noeviction` prevents automatic removal but does not reserve memory for financial writes; cache data may contribute to pressure that causes later Redis writes to fail. The implementation changes no eviction policy, financial TTL, accounting/RPM path, provider behavior or bootstrap setting. Retrieval checks output-policy identity but does not rescan output content; Redis `clean` metadata is not proof of protection. Storage hits are candidates only, not delivery authorization. Future lifecycle integration must establish successful actual attempt provenance, re-protect every hit before delivery and isolate capacity/operational monitoring. No gateway, invalidation, cache-hit delivery or Stage 5.8 lifecycle is implemented.
+The cache is optional and shares the existing 128 MiB `noeviction` Redis service with financial/RPM state. `noeviction` prevents automatic removal but does not reserve memory for financial writes; cache data may contribute to pressure that causes later Redis writes to fail. The implementation changes no eviction policy, financial TTL, accounting/RPM path, provider behavior or bootstrap setting. Retrieval checks output-policy identity but does not rescan output content; Redis `clean` metadata is not proof of protection. Storage hits are candidates only, not delivery authorization. Future lifecycle integration must establish actual successful-attempt provenance, re-protect every hit before delivery and isolate capacity/operational monitoring. Stage 5.8 adds standalone eligibility and invalidation helpers, but no public gateway lookup/population or cache-hit delivery is implemented.
+
+Stage 5.8 adds explicit standalone `CachePermissionPolicy`/resolver and
+`CacheReuseAssessment` contracts with no defaults. Only an enabled same-team
+permission and explicitly `reusable` workload can pass request eligibility;
+personalized, time-sensitive, external-state, evaluation and unknown contexts
+fail closed. The code does not infer cache permission from authentication,
+evaluation access, absence of PII, or a cache hit. No production permission
+provisioner, prompt registry or authoritative reusable-context classifier
+exists.
+
+`evaluate_cache_response()` requires an in-process sealed `ExecutionResult`
+from the real `ResilienceExecutor` completion path with trusted
+`AuthenticatedTeam` context. Before awaiting the adapter, the executor bounds,
+deep-copies and fingerprints the request snapshot it supplies to that adapter
+using shared `build_payload()` semantics. The evidence binds the team ID,
+request fingerprint, final successful provider/model attempt and bounded
+normalized response fingerprint. Missing team context or out-of-bound
+evidence leaves completion successful but cache-ineligible. Directly
+constructed, copied or replaced results are not evidence. The executor's
+public return type and accounting lifecycle are unchanged. This is
+non-cryptographic in-process provenance; provider adapters remain trusted to
+honor the existing non-mutation contract, and arbitrary code in-process is
+outside the guarantee. Cache population rechecks the permission snapshot and
+requires current output protection to return a clean response with no PII
+findings. After awaiting output protection, it rechecks both permission and
+the bound execution result before issuing population eligibility. Cache
+candidates remain untrusted: the standalone re-protection
+helper validates current ownership/identity/target/permission and re-runs
+output protection before returning a clean or masked response. Neither helper
+is connected to `ChatService`.
+
+The Stage 5.7 low-level `RedisCompletionCache.put()` remains a storage
+primitive and does not itself enforce cache permission or successful
+execution provenance. Future lifecycle writers must use the eligibility-gated
+population helper.
+
+`RedisCompletionCache.invalidate()` accepts a validated observed hit and
+atomically compare-deletes its exact canonical bytes for the same team,
+identity and resolved target. A concurrent replacement is preserved; stale
+or expired observations are `not_current`, and lost acknowledgements are
+`uncertain`. No scans or broad deletes are performed. The current async
+permission resolver boundary is distinct from synchronous `EvaluationPolicy`;
+that policy has no cache field. These standalone contracts do not change
+public lookup/population, routing, provider calls, Redis financial/RPM state,
+or `accounting_enforcement_active=False`.
 
 The requested model, trusted resolved model and provider-reported `ChatCompletionResponse.model` are separate values. `build_payload()` sends the resolved target, while `normalize_completion()` preserves the provider-returned model string. The provider contract does not guarantee exact string equality; cache entries validate the resolved target separately and do not impose equality with the provider-reported model.
 
