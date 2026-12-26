@@ -10,6 +10,7 @@ from services.gateway.main import create_app
 from services.gateway.observability.correlation import RequestCorrelation
 from services.gateway.observability.events import (
     MAX_EVENT_BYTES,
+    AuthenticationEvent,
     RequestIngressEvent,
 )
 from services.gateway.observability.queue import (
@@ -351,3 +352,102 @@ async def test_counter_snapshot_is_immutable():
     snapshot = queue.snapshot()
     with pytest.raises(FrozenInstanceError):
         snapshot.accepted_events = 99
+
+
+@pytest.mark.asyncio
+async def test_requeue_rejects_forged_lease_without_losing_original():
+    queue = BoundedTraceQueue()
+    assert queue.submit(ingress()).outcome == "accepted"
+    lease = await queue.acquire()
+    assert lease is not None
+    forged = TraceLease(lease.owner_id, ingress().event_id.value, ingress().to_bytes())
+    assert queue.requeue_lease(forged) is False
+    assert queue.snapshot().inflight_events == 1
+    assert queue.complete(lease) is True
+
+
+@pytest.mark.asyncio
+async def test_requeue_full_queue_preserves_lease_and_accounting():
+    queue = BoundedTraceQueue(TraceQueueConfig(max_queued_events=1))
+    assert queue.submit(ingress()).outcome == "accepted"
+    lease = await queue.acquire()
+    assert lease is not None
+    assert queue.submit(ingress()).outcome == "accepted"
+    assert queue.requeue_lease(lease) is False
+    snapshot = queue.snapshot()
+    assert snapshot.queued_events == 1
+    assert snapshot.inflight_events == 1
+    assert snapshot.total_retained_bytes == snapshot.queued_bytes + snapshot.inflight_bytes
+    assert queue.complete(lease) is True
+
+
+@pytest.mark.asyncio
+async def test_copied_lease_cannot_complete_or_requeue_owned_event():
+    from dataclasses import replace
+
+    queue = BoundedTraceQueue()
+    assert queue.submit(ingress()).outcome == "accepted"
+    lease = await queue.acquire()
+    assert lease is not None
+    copy = replace(lease)
+    assert copy == lease and copy is not lease
+    assert queue.complete(copy) is False
+    assert queue.requeue_lease(copy) is False
+    assert queue.snapshot().inflight_events == 1
+    assert queue.complete(lease) is True
+
+
+@pytest.mark.asyncio
+async def test_multiple_requeues_keep_original_fifo_order():
+    queue = BoundedTraceQueue()
+    first, second = ingress(), ingress()
+    assert queue.submit(first).outcome == "accepted"
+    assert queue.submit(second).outcome == "accepted"
+    first_lease = await queue.acquire()
+    second_lease = await queue.acquire()
+    assert first_lease is not None and second_lease is not None
+    assert queue.requeue_lease(first_lease) is False
+    assert queue.snapshot().inflight_events == 2
+    assert queue.requeue_lease(second_lease) is True
+    assert queue.requeue_lease(first_lease) is True
+    acquired = [await queue.acquire(), await queue.acquire()]
+    assert [lease.event_id for lease in acquired] == [first.event_id.value, second.event_id.value]
+
+
+@pytest.mark.asyncio
+async def test_acquire_preserves_fifo_when_head_exceeds_remaining_inflight_bytes():
+    from services.gateway.auth.models import AuthenticatedTeam
+
+    queue = BoundedTraceQueue(
+        TraceQueueConfig(
+            max_queued_events=8,
+            max_queued_bytes=8 * MAX_EVENT_BYTES,
+            max_inflight_events=8,
+            max_inflight_bytes=MAX_EVENT_BYTES,
+        )
+    )
+    held = [ingress() for _ in range(4)]
+    team = AuthenticatedTeam("team_test", "Test", "key_test")
+    held.extend(
+        AuthenticationEvent.from_correlation(
+            RequestCorrelation.new().bind(team), timestamp_utc=NOW, outcome="succeeded"
+        )
+        for _ in range(2)
+    )
+    for event in held:
+        assert queue.submit(event).outcome == "accepted"
+    leases = [await queue.acquire() for _ in held]
+    head = AuthenticationEvent.from_correlation(
+        RequestCorrelation.new().bind(team), timestamp_utc=NOW, outcome="succeeded"
+    )
+    tail = ingress()
+    assert 0 < MAX_EVENT_BYTES - queue.snapshot().inflight_bytes < len(head.to_bytes())
+    assert len(tail.to_bytes()) <= MAX_EVENT_BYTES - queue.snapshot().inflight_bytes
+    assert queue.submit(head).outcome == "accepted"
+    assert queue.submit(tail).outcome == "accepted"
+    waiting = asyncio.create_task(queue.acquire())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    assert queue.complete(leases[0])
+    acquired = await asyncio.wait_for(waiting, 1)
+    assert acquired.event_id == head.event_id.value

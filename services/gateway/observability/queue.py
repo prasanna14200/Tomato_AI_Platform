@@ -154,13 +154,14 @@ class BoundedTraceQueue:
             maxsize=config.max_queued_events
         )
         self._event_available = asyncio.Event()
-        self._inflight: dict[str, QueuedTraceEvent] = {}
+        self._inflight: dict[str, tuple[QueuedTraceEvent, TraceLease]] = {}
         self._queued_bytes = 0
         self._inflight_bytes = 0
         self._state: Literal["open", "closed"] = "open"
         self._closed_event = asyncio.Event()
         self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._owner_thread: int | None = None
+        self._application_owner: object | None = None
         self._counters = {
             "accepted": 0,
             "dropped_count": 0,
@@ -196,6 +197,16 @@ class BoundedTraceQueue:
             _COUNTER_LIMIT,
             self._counters[name] + 1,
         )
+
+    def claim_application(self, owner: object) -> None:
+        """One injected queue belongs to one application lifespan."""
+        if (
+            not self._check_mutation_owner()
+            or self._state != "open"
+            or self._application_owner is not None
+        ):
+            raise TraceQueueError("invalid_owner")
+        self._application_owner = owner
 
     def submit(self, event: TraceEventV1) -> TraceSubmission:
         if not self._check_mutation_owner():
@@ -285,6 +296,7 @@ class BoundedTraceQueue:
 
             if len(item.payload) > self._config.max_inflight_bytes - self._inflight_bytes:
                 self._queue.put_nowait(item)
+                self._queue._queue.rotate(1)
                 self._event_available.set()
                 if self._state == "closed":
                     return None
@@ -294,20 +306,82 @@ class BoundedTraceQueue:
             while owner_id in self._inflight:
                 owner_id = uuid4().hex
             lease = TraceLease(owner_id, item.event_id, item.payload)
-            self._inflight[owner_id] = item
+            self._inflight[owner_id] = (item, lease)
             self._queued_bytes -= len(item.payload)
             self._inflight_bytes += len(item.payload)
             self._counter("acquisitions")
             return lease
+
+    def acquire_nowait(self) -> TraceLease | None:
+        if not self._check_mutation_owner():
+            raise TraceQueueError("invalid_owner")
+        if (
+            len(self._inflight) >= self._config.max_inflight_events
+            or self._inflight_bytes >= self._config.max_inflight_bytes
+        ):
+            return None
+        item = self.peek_nowait()
+        if (
+            item is None
+            or len(item.payload) > self._config.max_inflight_bytes - self._inflight_bytes
+        ):
+            return None
+        item = self._queue.get_nowait()
+        if self._queue.empty():
+            self._event_available.clear()
+        owner_id = uuid4().hex
+        while owner_id in self._inflight:
+            owner_id = uuid4().hex
+        lease = TraceLease(owner_id, item.event_id, item.payload)
+        self._inflight[owner_id] = (item, lease)
+        self._queued_bytes -= len(item.payload)
+        self._inflight_bytes += len(item.payload)
+        self._counter("acquisitions")
+        return lease
+
+    def peek_nowait(self) -> QueuedTraceEvent | None:
+        if not self._check_mutation_owner():
+            return None
+        try:
+            return self._queue._queue[0]
+        except (AttributeError, IndexError):
+            return None
+
+    def requeue_lease(self, lease: TraceLease) -> bool:
+        if not self._check_mutation_owner():
+            return False
+        if type(lease) is not TraceLease:
+            return False
+        owned = self._inflight.get(lease.owner_id)
+        if owned is None or owned[1] is not lease:
+            return False
+        # Requeue newest acquired first; otherwise repeated head insertion reverses FIFO.
+        if next(reversed(self._inflight)) != lease.owner_id:
+            return False
+        item = owned[0]
+        if (
+            self._queue.full()
+            or self._queued_bytes + len(item.payload) > self._config.max_queued_bytes
+        ):
+            return False
+        self._queue.put_nowait(item)
+        # The lease preceded all items submitted while it was in flight.
+        self._queue._queue.rotate(1)
+        del self._inflight[lease.owner_id]
+        self._inflight_bytes -= len(item.payload)
+        self._queued_bytes += len(item.payload)
+        self._event_available.set()
+        return True
 
     def complete(self, lease: TraceLease) -> bool:
         if not self._check_mutation_owner():
             return False
         if type(lease) is not TraceLease:
             return False
-        item = self._inflight.get(lease.owner_id)
-        if item is None or item.event_id != lease.event_id or item.payload != lease.payload:
+        owned = self._inflight.get(lease.owner_id)
+        if owned is None or owned[1] is not lease:
             return False
+        item = owned[0]
         del self._inflight[lease.owner_id]
         self._inflight_bytes -= len(item.payload)
         self._counter("completions")
@@ -320,9 +394,10 @@ class BoundedTraceQueue:
             return False
         if type(lease) is not TraceLease:
             return False
-        item = self._inflight.get(lease.owner_id)
-        if item is None or item.event_id != lease.event_id or item.payload != lease.payload:
+        owned = self._inflight.get(lease.owner_id)
+        if owned is None or owned[1] is not lease:
             return False
+        item = owned[0]
         del self._inflight[lease.owner_id]
         self._inflight_bytes -= len(item.payload)
         self._counter("discarded")

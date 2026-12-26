@@ -1,5 +1,6 @@
 """Gateway application factory and bootstrap health routes."""
 
+import asyncio
 import json
 import logging
 import sys
@@ -37,6 +38,11 @@ from services.gateway.observability.correlation import (
     abandon_correlation,
     enter_correlation,
     exit_correlation,
+)
+from services.gateway.observability.persistence import (
+    SQLiteTraceStore,
+    TracePersistenceConfig,
+    TracePersistenceWorker,
 )
 from services.gateway.observability.queue import BoundedTraceQueue
 from services.gateway.providers.base import ModelCapabilities
@@ -169,6 +175,9 @@ def create_app(
     accounting_eligibility: Callable[[ResolvedTarget], bool] | None = None,
     guardrail_integration: GuardrailGatewayIntegration | None = None,
     trace_queue: BoundedTraceQueue | None = None,
+    trace_persistence: TracePersistenceConfig | None = None,
+    trace_store: SQLiteTraceStore | None = None,
+    trace_persistence_worker: TracePersistenceWorker | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -232,6 +241,20 @@ def create_app(
         raise ValueError("guardrail integration must be a trusted composition")
     if trace_queue is not None and not isinstance(trace_queue, BoundedTraceQueue):
         raise ValueError("trace queue must be an application-scoped BoundedTraceQueue")
+    if trace_persistence is not None and not isinstance(trace_persistence, TracePersistenceConfig):
+        raise ValueError("trace persistence must be a validated TracePersistenceConfig")
+    if trace_store is not None and not isinstance(trace_store, SQLiteTraceStore):
+        raise ValueError("trace store must be an SQLiteTraceStore")
+    if trace_persistence_worker is not None and not isinstance(
+        trace_persistence_worker, TracePersistenceWorker
+    ):
+        raise ValueError("trace persistence worker must be a TracePersistenceWorker")
+    if (
+        trace_persistence is not None
+        or trace_store is not None
+        or trace_persistence_worker is not None
+    ) and trace_queue is None:
+        raise ValueError("trace persistence requires an application trace queue")
     if accounting_enforcement_active and (accounting is None or accounting_eligibility is None):
         raise ValueError("active accounting requires accounting and eligibility dependencies")
     if not accounting_enforcement_active and (
@@ -264,12 +287,21 @@ def create_app(
                     "active accounting requires a matching accounting-enabled ChatService"
                 )
 
+    trace_owner_token = object()
+
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         client = http_client
         owns_client = client is None
         redis_foundation = None
+        persistence_store = None
+        persistence_worker = None
+        claimed_trace_queue = False
+        claimed_persistence_store = False
         try:
+            if trace_queue is not None:
+                trace_queue.claim_application(trace_owner_token)
+                claimed_trace_queue = True
             if client is None:
                 client = (client_factory or _new_client)()
             if not isinstance(client, httpx.AsyncClient):
@@ -432,14 +464,76 @@ def create_app(
             application.state.rpm_policy_resolver = rpm_policy_resolver
             application.state.accounting_enforcement_active = accounting_enforcement_active
             application.state.accounting_eligibility = accounting_eligibility
+
+            if (
+                trace_persistence is not None
+                or trace_store is not None
+                or trace_persistence_worker is not None
+            ):
+                if trace_queue is None:
+                    raise ValueError("trace persistence requires an application trace queue")
+                persistence_store = trace_store
+                persistence_config = trace_persistence
+                if persistence_store is None:
+                    if persistence_config is None:
+                        if trace_persistence_worker is not None:
+                            persistence_config = trace_persistence_worker.config
+                        else:
+                            raise ValueError("trace persistence configuration unavailable")
+                    persistence_store = SQLiteTraceStore(persistence_config)
+                elif persistence_config is not None and (
+                    persistence_store.config != persistence_config
+                ):
+                    raise ValueError("trace persistence store and configuration disagree")
+                if persistence_config is None:
+                    persistence_config = persistence_store.config
+                persistence_store.claim_application(trace_owner_token)
+                claimed_persistence_store = True
+                if trace_persistence_worker is None:
+                    persistence_worker = TracePersistenceWorker(
+                        trace_queue,
+                        persistence_store,
+                        persistence_config,
+                    )
+                else:
+                    if (
+                        trace_persistence_worker.queue is not trace_queue
+                        or trace_persistence_worker.store is not persistence_store
+                        or trace_persistence_worker.config != persistence_config
+                    ):
+                        raise ValueError("trace persistence worker composition disagrees")
+                    persistence_worker = trace_persistence_worker
+                await persistence_store.initialize_async()
+                persistence_worker.start()
+            application.state.trace_store = persistence_store
+            application.state.trace_persistence_worker = persistence_worker
             yield
         finally:
+            if persistence_worker is not None and claimed_persistence_store:
+                prior_failure = sys.exc_info()[0] is not None
+                try:
+                    await persistence_worker.shutdown()
+                except asyncio.CancelledError:
+                    if not prior_failure:
+                        raise
+                    _logger.error("Trace persistence worker shutdown failed; internal_error")
+                except Exception:
+                    _logger.error("Trace persistence worker shutdown failed; internal_error")
+            elif persistence_store is not None and claimed_persistence_store:
+                try:
+                    await persistence_store.close_async(
+                        deadline_seconds=persistence_store.config.shutdown_deadline_seconds
+                    )
+                except Exception:
+                    _logger.error("Trace persistence shutdown failed; internal_error")
             application.state.chat_service = None
             application.state.auth_service = None
             application.state.guardrail_integration = None
             application.state.trace_queue = None
+            application.state.trace_store = None
+            application.state.trace_persistence_worker = None
             application.state.redis_foundation = None
-            if trace_queue is not None:
+            if trace_queue is not None and claimed_trace_queue:
                 trace_queue.close()
             application.state.budget_reservation_service = None
             application.state.rate_limit_service = None

@@ -37,6 +37,12 @@ __all__ = [
     "TraceSnapshot",
     "TraceSubmission",
     "TraceSubmitter",
+    "SQLiteTraceStore",
+    "TracePersistenceConfig",
+    "TracePersistenceError",
+    "TracePersistenceWorker",
+    "PersistenceResult",
+    "WorkerSnapshot",
 ]
 
 
@@ -57,4 +63,15 @@ def __getattr__(name: str):
         from . import queue
 
         return getattr(queue, name)
+    if name in {
+        "SQLiteTraceStore",
+        "TracePersistenceConfig",
+        "TracePersistenceError",
+        "TracePersistenceWorker",
+        "PersistenceResult",
+        "WorkerSnapshot",
+    }:
+        from . import persistence
+
+        return getattr(persistence, name)
     raise AttributeError(name)

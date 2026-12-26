@@ -51,9 +51,57 @@ after closure. Repeated close calls are harmless. Queue completion proves only
 that a consumer accepted ownership, never database persistence or exactly-once
 delivery.
 
-Stage 6.5 must provide owner-specific event production and persistence. No
+Later integration must provide owner-specific event production; Stage 6.5 provides opt-in persistence. No
 queue submission failure changes authentication, RPM, guardrails, provider,
 accounting or streaming decisions.
+
+## Stage 6.5 SQLite trace persistence
+
+`TracePersistenceConfig` validates a database path, batch count/bytes,
+collection interval, busy timeout, retry count/delay, shutdown deadline,
+database and in-flight limits, WAL checkpoint and synchronous settings.
+Provisional defaults use 64 events and 64 KiB per batch, 50 ms collection,
+50 ms busy timeout, three attempts, 50 ms retry delay, five-second shutdown,
+256 MiB database limit and 64 KiB in-flight bytes.
+The batch byte limit must be at least the 2048-byte maximum encoded event size.
+An invalid submitted batch with at most 64 events receives one fixed status per
+event; larger direct submissions are rejected before allocating result vectors.
+
+`SQLiteTraceStore` owns one SQLite connection on a single dedicated writer
+thread and initializes a versioned schema. Event IDs are primary keys. Identical
+payloads return identical replay; conflicting duplicate IDs fail explicitly.
+SQLite operations execute through a bounded thread executor and never run on
+the gateway event loop.
+Concurrent initialization and closure calls cannot queue duplicate control jobs
+behind the writer. Canceling an async waiter does not cancel its synchronous job.
+An injected queue or store can be claimed by only one application lifespan;
+closed resources cannot be reused. Queue leases require exact object ownership,
+and multiple requeues follow reverse acquisition order to preserve FIFO.
+
+`TracePersistenceWorker` acquires queue leases, collects a bounded FIFO batch,
+submits one persistence operation, completes successful/identical leases,
+retries only transient lock or uncertain commit outcomes, and discards invalid,
+permanent, capacity or conflicting outcomes. Cancellation before a write discards
+the lease. Cancellation during a write retains the lease and its bytes until the
+dedicated writer thread finishes, then a loop-thread callback discards it once.
+An unexpected worker failure closes optional queue admission.
+
+Shutdown closes queue admission, stops further acquisition, and shares one
+absolute deadline across worker drain and storage closure. An active write keeps
+the connection open after deadline exhaustion and remains tracked.
+A main-file `max_page_count` setting is checked against existing databases.
+Pre/post transaction file-size checks include WAL, SHM and journal sidecars;
+`journal_size_limit` and checkpointing do not guarantee a hard WAL cap. No
+automatic retention deletion is enabled. Local operators must set storage,
+backup, retention and aggregate-disk policies before production use.
+A blocked SQLite thread or process crash cannot be hard-stopped or guaranteed
+lossless. Persistence remains opt-in and does not activate runtime event
+production or retrieval.
+WAL with `synchronous=NORMAL` does not guarantee that every acknowledged commit
+survives sudden power loss. The main database page cap, advisory journal limit,
+WAL checkpoint setting and sidecar size checks do not impose one hard aggregate
+disk quota. A process ending before a deferred loop callback runs may leave
+bounded leases unresolved until exit.
 
 ## Stage 6.3 source checkpoint: event schemas and actual-attempt identity
 

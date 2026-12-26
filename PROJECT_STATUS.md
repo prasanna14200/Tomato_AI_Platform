@@ -1,5 +1,60 @@
 # Project status
 
+## Stage 6.5 SQLite trace persistence (current; lifecycle inactive)
+- Independent review reproduced and corrected copied-lease ownership bypass,
+  multiple-requeue FIFO inversion, repeated-initialization connection replacement,
+  malformed success acknowledgement, unsupported-schema retry, extended SQLite
+  error misclassification, commit-error diagnostic leakage, invalid-batch result
+  cardinality, unbounded worker counters, repeated-close reporting, concurrent
+  initialization/closure backlog, and shared
+  application resource ownership. Deterministic regressions were added before
+  each correction. The 2048-byte maximum event remains compatible with custom
+  batch-byte limits.
+- Independent review verification: 68 persistence/queue tests and 278 focused
+  persistence, queue, event, correlation, executor and lifespan tests passed.
+  Real Redis returned PONG; Redis selector groups passed 31, 9 and 8 tests.
+  Final full Redis-enabled regression passed 1513 tests, no skips, with one
+  existing Starlette deprecation warning. Pip check, Ruff format (246 files),
+  Ruff lint and `git diff --check` passed. These are local test results, not
+  live provider or deployed-service verification.
+- Added opt-in `TracePersistenceConfig`, `SQLiteTraceStore`, `TracePersistenceWorker`
+  and application lifespan ownership. Default storage is a caller-specified
+  SQLite path, 64-event/64 KiB batches, 50 ms collection, 50 ms lock timeout,
+  three attempts, 50 ms retry delay, five-second shutdown deadline, 256 MiB
+  configured database limit, SHA-256 payload digests, WAL, NORMAL synchronous
+  mode and 16 MiB advisory journal limit.
+- SQLite writes execute on one dedicated writer thread; the event loop submits
+  one bounded outstanding operation and never awaits persistence for gateway
+  decisions.
+- Schema 1 stores event IDs, type, request/trace/team/attempt metadata,
+  canonical timestamp and immutable canonical payload bytes. Duplicate identical
+  payloads return identical replay; conflicting duplicate IDs return conflict.
+- The worker acquires queue leases, collects bounded batches, retries transient
+  lock or uncertain commit outcomes, and completes or discards leases explicitly.
+- Recovery review reproduced and corrected invalid configuration type/NaN handling,
+  raw filesystem path errors, forged/full requeue lease corruption, FIFO reordering
+  under in-flight byte pressure, false success for incomplete store results, and
+  transient store exceptions treated as permanent. A cancelled worker retains its
+  queue lease while the dedicated SQLite write is active; the thread completion
+  callback then discards it exactly once. The store rejects overlapping write
+  submissions and prevents database closure while a write remains active.
+- Worker and storage shutdown now use one remaining-time budget; an exhausted
+  budget returns incomplete rather than closing an active writer connection.
+  Initialization checks the effective SQLite page cap for an oversized existing
+  database. Main-file page count is bounded, while WAL/journal sidecar growth is
+  checked before and after transactions but cannot be guaranteed as a hard
+  aggregate disk cap. No implicit retention deletion policy is enabled.
+- No runtime producer, retrieval endpoint, metrics endpoint or public trace
+  ingestion is activated. Shutdown is deadline-bounded and cannot hard-stop a
+  blocked SQLite thread or promise lossless delivery.
+- Recovery verification: `pip check`, isolated persistence imports, Ruff format
+  (246 files), Ruff lint and `git diff --check` passed. The focused Stage 6.5,
+  queue, event, executor and lifespan selector passed 204 tests. Redis PING
+  returned PONG; established, cache and integrated guardrail real-Redis selectors
+  passed 31, 9 and 8 tests. The final full Redis-enabled regression passed 1494
+  tests with no skips and one existing `StarletteDeprecationWarning`. No live
+  provider, runtime trace production or production deployment was verified.
+
 ## Stage 6.4 bounded asynchronous trace queue (current; lifecycle inactive)
 - Added opt-in `BoundedTraceQueue` application composition with validated count,
   byte, in-flight and individual-event limits.

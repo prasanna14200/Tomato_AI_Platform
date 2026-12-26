@@ -1,5 +1,36 @@
 # Architecture decisions
 
+## Stage 6.5 recovered persistence ownership
+
+- Preserve one dedicated SQLite writer thread and one outstanding write. The
+  outstanding counter follows the underlying concurrent future, not a cancelled
+  awaiting coroutine. An active write retains its queue leases and encoded bytes;
+  initialization and closure each use a guarded control job, so concurrent calls
+  cannot build an unbounded writer backlog and cancellation retains job ownership.
+  a loop-thread callback discards them once the writer actually finishes. If the
+  event loop ends before a blocked writer, those bounded in-process resources
+  remain unresolved until process exit. No asyncio cancellation is claimed to
+  terminate a synchronous SQLite operation.
+- Worker failure closes optional queue admission and retains fixed sanitized
+  diagnostics. Invalid store result vectors are failures, never successful empty
+  batches. Transient lock outcomes may retry only within the configured attempt
+  bound; stable event IDs make ambiguous retries idempotent at the primary key.
+  Queue requeue validates ownership and capacity before mutation and moves an
+  older lease to the FIFO head. Lease release requires the exact acquired object;
+  copied or stale lease values are rejected. Multiple requeues must occur in
+  reverse acquisition order to preserve FIFO. In-flight byte pressure does not
+  reorder events. A malformed or contradictory persistence result cannot
+  acknowledge a lease; unsupported schema and capacity failures are permanent.
+- Worker drain and store closure share one absolute shutdown deadline. The store
+  refuses closure while writes remain active. `max_page_count` bounds the SQLite
+  main file after checking the effective setting against an existing database;
+  pre/post size checks and WAL checkpoint/journal settings are best-effort sidecar
+  controls, not a hard aggregate disk quota. No silent event deletion or
+  retention policy is introduced. WAL with synchronous=NORMAL can lose recently
+  acknowledged commits after sudden power loss. Injected queue and store objects
+  have one application lifespan owner and cannot be shared across applications.
+  Local SQLite telemetry is not Redis accounting.
+
 ## Stage 6.3 trace-event and actual-attempt boundary
 
 - Mint one canonical UUID4 `ActualAttemptId` immediately before the executor calls `adapter.complete()` or first pulls the lazy `adapter.stream()` iterator, after circuit, deadline, replay and accounting gates. Preserve the ID in the terminal `AttemptRecord`. Standalone execution may have no request correlation; it must not fabricate one. Attempt identity is observation evidence, not a financial or provider-delivery permit. A failure to construct identity before invocation fails closed for availability and follows existing cleanup and financial uncertainty paths; it does not authorize replay.
@@ -57,6 +88,21 @@
 | Asynchronous trace processing with versioned events and sanitized telemetry | Keeps request latency low and limits secret exposure; requires eventual consistency and failure handling. |
 
 These are design commitments, not implemented production behavior. Deployment and provider assumptions remain unresolved in [PROJECT_STATUS.md](PROJECT_STATUS.md).
+
+## Stage 6.5 SQLite trace persistence
+- SQLite persistence is opt-in and application-owned. Normal bootstrap creates
+  neither a database nor a worker.
+- Schema 1 uses stable event IDs and canonical payload BLOBs. Identical
+  duplicates are replayed; conflicting IDs fail explicitly.
+- SQLite connection and work execute on one dedicated writer thread; the event
+  loop tracks at most one outstanding write. Cancellation may leave an underlying
+  write running until the writer completes or shutdown closes it.
+- Worker retry is bounded to three attempts for transient lock and uncertain
+  commit outcomes. Permanent, invalid, capacity and conflict outcomes discard
+  owned leases under the fixed worker policy.
+- Shutdown is deadline-bounded. Queued work may be drained, outstanding work
+  remains explicitly tracked, and process termination or blocked I/O is not
+  promised to be lossless or hard-stoppable.
 
 ## Stage 6.4 bounded asynchronous trace queue
 - Queue retention is application-local memory with exact count and serialized-byte
