@@ -8,6 +8,12 @@ from .input import (
     literal_topic_matches,
     normalize_input_text,
 )
+from .output import (
+    OutputProtectionError,
+    OutputProtectionIdentity,
+    OutputProtectionResult,
+    protect_response,
+)
 from .pii import (
     PIICategory,
     PIIFinding,
@@ -56,6 +62,10 @@ __all__ = [
     "StaticPIIProtectionPolicyResolver",
     "detect_pii",
     "protect_request",
+    "OutputProtectionError",
+    "OutputProtectionIdentity",
+    "OutputProtectionResult",
+    "protect_response",
     "GuardrailInputDecision",
     "GuardrailInputError",
     "extract_request_text",

@@ -226,8 +226,9 @@ must evaluate blocked topics on original
 input before masking, protect later prompt-introduced content, use the final
 protected request for provider serialization and financial estimation, make
 PII-finding requests cache-ineligible, and avoid reservation/provider work for
-rejected requests. Output PII protection is Stage 5.5. None of these lifecycle
-hooks, public HTTP errors or gateway enforcement are active.
+rejected requests. Standalone output PII protection is implemented in Stage
+5.5. None of these lifecycle hooks, public HTTP errors or gateway enforcement
+are active.
 
 Proposed initial PII detection is deterministic and local:
 
@@ -530,3 +531,106 @@ Stage 5.2 should implement trusted policy contracts only:
 
 Stage 5.2 requires developer approval of the blocked-topic semantics and policy
 version source before implementation.
+
+## Stage 5.5 standalone non-streaming output protection
+
+The current Stage 5.5 implementation is a standalone deterministic PII
+protector; it does not activate the gateway lifecycle above. It accepts a
+trusted `AuthenticatedTeam`, validated non-streaming `ChatCompletionRequest`
+context, normalized `ChatCompletionResponse`, and the existing asynchronous
+team-bound `PIIProtectionPolicyResolver`. It reuses Stage 5.4 category
+recognition, JSON-escape scanning, connected-overlap resolution and the fixed
+category placeholders. MASK and REJECT remain trusted policy modes; missing,
+invalid, unavailable and cross-team policy fail closed. Resolver exceptions
+are sanitized and cancellation propagates.
+
+The supported normalized response schema contains response `id`, `object`,
+`created`, `model`, choices, optional usage, and for each choice an index,
+assistant message, and optional finish reason. The evaluator scans separately:
+
+- each choice's assistant `message.content`;
+- tool-call IDs, function names and JSON argument strings;
+- each choice's `finish_reason`;
+- response `id` and `model`.
+
+The fixed `object`, numeric creation/index fields and numeric token usage are
+preserved but are not PII text candidates. `role` is schema-fixed to
+`assistant`. The provider normalizer discards provider-only fields, including
+unmodeled refusal/metadata fields, before this client-visible response schema;
+those discarded fields are not claimed as evaluated. No fields from different
+choices or response fields are concatenated.
+
+Only ordinary free-text assistant content can be masked. Content requested as
+`json_object` or `json_schema` is structured and cannot be rewritten. Independently
+of request format, any content that parses as JSON is conservatively considered
+structured and is rejected if PII is detected. JSON parsing rejects duplicate
+object keys, nonstandard constants, non-finite numeric results and malformed
+structured-looking text rather than allowing parser behavior to discard fields
+or masking ambiguous JSON as prose. JSON object response format requires an
+object root. Valid JSON tool arguments are scanned both as supplied and after
+JSON decoding so escaped characters do not bypass detection; malformed tool
+arguments fail closed because the normalized tool-call contract expects complete
+arguments. The outer `ChatCompletionResponse` schema is revalidated; this
+standalone evaluator does not implement a general JSON Schema validator for the
+inner generated payload. PII in structured content, tool-call fields,
+identifiers or metadata is rejected rather than mutated. No semantic PII
+detection or comprehensive detection of arbitrary encodings is claimed.
+Unrequested text that does not appear structured and cannot be parsed may
+still be treated as free text; structured-looking text is conservatively
+rejected on parse failure.
+
+The request is revalidated using the Stage 5.4 request bounds (256 messages,
+64 KiB aggregate supported text, 64 KiB tool text); its relevant context and
+the normalized response are snapshotted before awaiting the policy resolver.
+Direct result construction rejects conflicting request/context values.
+Clean and masked outcomes own bounded serialized response bytes and return a
+freshly schema-validated defensive copy. The original provider response is not
+mutated. Final masked output is rescanned against all categories enabled by
+policy. Rejected and required-failure results expose no deliverable response.
+Findings retain validated category, response field location, original
+Python-string offsets and source length, not matched values. The output
+protection identity is a deterministic SHA-256 digest binding team/policy
+identity and the versioned output extraction, strict-JSON and resource
+semantics; the embedded PII policy identity binds detector and placeholder
+semantics. It is an identity, not encryption or authorization.
+
+The standalone evaluator cannot prove that the supplied request caused the
+supplied provider response. Future gateway composition must pass the actual
+request associated with that response. Shared provider transport overrides
+the request's model value with a trusted resolved-model argument; future
+composition must preserve that association and must not treat standalone
+schema validation as provider provenance. Structured-looking but
+unclassifiable text and arbitrary encodings remain detection limitations.
+
+No organizer-approved output processing limits exist. This standalone
+development contract therefore uses at most 64 choices, 256 total tool calls,
+64 KiB aggregate supported UTF-8 text, 32 KiB tool text and 128 KiB serialized
+response. These output-specific ceilings bound field traversal and defensive
+serialization; they do not reuse the input message-count limit. Content is
+rejected rather than truncated. Provider HTTP response parsing and buffering
+occur before standalone evaluation and are outside these bounds.
+
+The existing `EvaluationPolicy.blocked_topics` and Stage 5.3 evaluator authorize
+input checking only. No output-topic policy or authorization was found, so
+Stage 5.5 does not apply those topics to generated output. No comprehensive
+semantic moderation is implemented. No ChatService/provider invocation,
+financial settlement, budget reservation, RPM, Redis, cache, HTTP/SSE mapping,
+or streaming code was changed. Output rejection cannot refund, release or
+reverse provider liability; the original usage object is preserved and is not
+recomputed from protected text. Protection is not retryable provider failure
+and does not authorize replay or fallback.
+
+Future composition must protect the complete non-streaming normalized response
+before delivery, after provider execution and authoritative accounting
+reconciliation remain independent. Output rejection must not change provider
+usage evidence or financial liability. Protection failure must not be
+classified as a retryable provider error. Streaming that requires protection
+must be rejected before provider execution until a safe streaming contract is
+implemented; independent chunk scanning is not complete-output protection.
+
+Future cache composition must prevent rejected or failed outputs from
+populating cache, consider only accepted protected responses, exclude
+PII-finding responses under the conservative proposal, and run output
+protection on cache hits. The output protection identity must participate in
+future cache identity. No cache eligibility enforcement or cache mutation is
+implemented in Stage 5.5.

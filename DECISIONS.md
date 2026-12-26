@@ -13,6 +13,18 @@
 
 These are design commitments, not implemented production behavior. Deployment and provider assumptions remain unresolved in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
+## Stage 5.5 standalone non-streaming output protection
+
+- The standalone `protect_response()` path uses a trusted authenticated team and the existing team-bound `PIIProtectionPolicy` resolver. It requires the validated non-streaming request as trusted context and a normalized `ChatCompletionResponse`; it does not add client-controlled policy fields or bypasses.
+- Response choices remain separate. The evaluator inspects supported assistant text, tool-call IDs/names/arguments, finish reasons, response ID and model. Numeric choice indexes and usage are preserved; provider-only refusal/extra fields are discarded by the existing normalizer and are not part of the client response schema.
+- MASK is limited to ordinary free text. Tool-call data and JSON/schema-constrained content are protected by rejection, not rewriting. Parseable JSON is conservatively considered structured even without a JSON response-format request. Duplicate object keys, nonstandard/non-finite JSON numbers, malformed tool arguments, malformed requested JSON and malformed JSON-shaped text fail closed. JSON object format requires an object root; general inner JSON Schema validation is not implemented.
+- Request context is revalidated within Stage 5.4's resource bounds and snapshotted with the response before asynchronous policy resolution. A future gateway must supply the actual request associated with the provider response; transport may override the request model with the trusted resolved model, and the standalone evaluator does not prove response provenance.
+- A protected result owns a bounded serialized snapshot and returns a newly validated response copy. Final output is rescanned against all policy categories. Rejected/failed results expose no deliverable response; no raw match values or response bodies are included in diagnostics.
+- Provisional output-only development limits are 64 choices, 256 total tool calls, 64 KiB aggregate UTF-8 text, 32 KiB tool text and 128 KiB serialized response. The revalidated request context uses Stage 5.4's limits of 256 messages, 64 KiB aggregate text and 64 KiB tool text. These are standalone bounds, not provider transport limits; initial HTTP/provider parsing and buffering precede this evaluator.
+- No approved output-topic authorization exists. `EvaluationPolicy.blocked_topics` is consumed by input evaluation only, so Stage 5.5 does not extend it to generated output. Restricted-topic and semantic moderation behavior remains unresolved.
+- Output protection does not recalculate or invoke accounting, release liabilities, retry/fallback providers, mutate RPM/Redis/cache state or integrate with `ChatService`. Provider usage evidence is copied unchanged. Rejection occurs after provider expenditure and cannot erase it.
+- Streaming delivery, public enforcement/error mappings, cache decisions and lifecycle ordering remain future integration work. Guarded streaming must be gated before provider execution until safe delivery is defined. The proposed conservative cache rules are: rejected/failed results cannot populate; only accepted protected responses may be considered; PII findings make a response cache-ineligible; cache hits require output protection; and the output protection identity must participate in future cache identity. No cache code is added.
+
 ## Stage 5.4 standalone PII protection
 
 - Email, telephone, Luhn-valid payment-card candidates and Verhoeff-valid Aadhaar-like identifiers are supported synthetically.
@@ -23,7 +35,7 @@ These are design commitments, not implemented production behavior. Deployment an
 - MASK and REJECT protection modes are trusted immutable policy options.
 - PII policy resolution is team-bound and uses the existing asynchronous resolver boundary; its policy type remains separate from Stage 5.2. The Stage 5.2 evaluation adapter wraps its synchronous process-local store read.
 - Processing limits are 256 messages, 64 KiB combined supported text and 64 KiB tool text by UTF-8 bytes; initial HTTP parsing is outside these limits.
-- The versioned SHA-256 identity binds configuration plus detector/masking semantics version. A semantics or placeholder change requires a version bump. It is not cache identity integration or authorization. PII cache ineligibility and output PII protection remain future lifecycle requirements.
+- The versioned SHA-256 identity binds configuration plus detector/masking semantics version. A semantics or placeholder change requires a version bump. It is not cache identity integration or authorization. Output PII protection is available as a standalone Stage 5.5 evaluator; PII cache ineligibility remains a future lifecycle requirement.
 - Results own an immutable serialized request snapshot and return schema-validated defensive copies. Clean/masked results are rechecked against all categories in their attached policy; post-mask byte growth or residual findings fail closed.
 - The implementation is standalone and has no provider, Redis, financial or public HTTP activation.
 

@@ -1,5 +1,16 @@
 # Project status
 
+## Stage 5.5 standalone non-streaming output protection (current implementation; restricted-topic scope unresolved)
+
+- Added `protect_response()` for trusted team-bound, non-streaming `ChatCompletionResponse` values. It requires the validated request context and reuses the Stage 5.4 PII policy, detector, JSON escape handling, overlap resolution and placeholders.
+- Scans every choice separately: assistant content, tool-call IDs/names/arguments, finish reasons, response ID and model. Usage and non-sensitive response metadata are preserved; provider-only refusal/extra fields are discarded by the existing normalizer and are not represented in the client response schema.
+- MASK is limited to ordinary free text. Tool-call fields and structured JSON/schema-constrained content are rejected rather than transformed. Parseable JSON is conservatively treated as structured; duplicate object keys, nonstandard/non-finite JSON numbers, malformed tool arguments, malformed requested JSON and malformed JSON-shaped text fail closed. JSON object mode requires an object root; inner JSON Schema validation is not implemented.
+- Request context is fully revalidated within Stage 5.4's request bounds and snapshotted with the response before asynchronous policy resolution. Direct result construction rejects conflicting request/context metadata. A future gateway must pass the actual request associated with the provider response; the provider transport can override the requested model with its trusted resolved model, and standalone validation does not prove provenance.
+- Results own immutable serialized response bytes, return schema-validated defensive copies, recheck all policy-enabled categories after masking, and expose no deliverable response on rejection/failure.
+- Provisional standalone output bounds: 64 choices, 256 total tool calls, 64 KiB aggregate UTF-8 text, 32 KiB tool text and 128 KiB serialized response. The request context also uses the Stage 5.4 bounds (256 messages, 64 KiB aggregate text, 64 KiB tool text). Initial HTTP/provider response parsing and buffering are outside these bounds; no truncation occurs.
+- Material policy limitation: `EvaluationPolicy.blocked_topics` and Stage 5.3 authorize input evaluation only. No output-topic policy or authorization was found, so output restricted-topic evaluation is not implemented. This is not semantic moderation.
+- No ChatService, provider, accounting, RPM, Redis, cache, public HTTP/SSE or streaming integration was added. Provider usage evidence is preserved; rejection does not undo expenditure and must not cause provider replay/fallback. Guarded streaming must be gated before provider execution until a safe delivery contract exists. Rejected/failed output and PII findings remain proposed cache-ineligible; cache hits would require output protection. These cache rules are not implemented. Public accounting remains disabled.
+
 ## Stage 5.4 standalone PII protection (current implementation)
 
 - Stage 5.4 adds deterministic standalone PII detection and masking/rejection contracts.
@@ -13,7 +24,7 @@
 - Processing enforces 256 messages, 64 KiB combined supported text and 64 KiB tool text using UTF-8 bytes; initial HTTP parsing remains outside the standalone bounds.
 - Masked output is reconstructed through request-schema validation, re-scanned against every enabled category and rejected if it exceeds limits or remains sensitive. Results keep an immutable serialized snapshot and return validated defensive copies.
 - Stable PII transformation identity binds configuration and explicit detector/masking semantics versions; changes to detection or placeholders require a version bump. No cache identity integration or cache eligibility enforcement exists.
-- No PII gateway activation, PII cache, output guardrail or public HTTP mapping exists.
+- No PII gateway activation, PII cache, public HTTP mapping or output guardrail gateway activation exists. Standalone non-streaming output PII protection is implemented separately in Stage 5.5.
 - Public accounting remains disabled.
 
 ## Stage 5.3 standalone input guardrails

@@ -413,6 +413,11 @@ _FIELD_LOCATION = re.compile(
     r"|tool_choice\.function\.name"
     r"|response_format"
     r"|request\.model"
+    r"|response\.(?:id|model)"
+    r"|choices\[\d+\]\.finish_reason"
+    r"|choices\[\d+\]\.message\.content"
+    r"|choices\[\d+\]\.message\.tool_calls\[\d+\]\."
+    r"(?:id|function\.(?:name|arguments))"
     r")\Z"
 )
 
@@ -827,6 +832,41 @@ def _copy_validated_request(request: ChatCompletionRequest) -> ChatCompletionReq
         raise PIIProtectionError("unsupported_content") from None
 
 
+def _detect_pii_json_text(
+    text: str,
+    *,
+    field_location: str,
+    categories: frozenset[PIICategory],
+    require_valid_json: bool = False,
+) -> tuple[PIIFinding, ...]:
+    findings = list(detect_pii(text, field_location=field_location, categories=categories))
+    try:
+        decoded = json.loads(text)
+    except json.JSONDecodeError:
+        if require_valid_json:
+            raise PIIProtectionError("unsupported_content") from None
+        return tuple(findings)
+    except RecursionError:
+        raise PIIProtectionError("unsupported_content") from None
+
+    decoded_text = _bounded_json_text(
+        decoded,
+        max_bytes=MAX_REQUEST_TEXT_BYTES,
+    )
+    decoded_findings = detect_pii(
+        decoded_text,
+        field_location=field_location,
+        categories=categories,
+    )
+    for category in sorted(
+        {item.category for item in decoded_findings},
+        key=lambda item: item.value,
+    ):
+        if text:
+            findings.append(PIIFinding(category, 0, len(text), field_location, len(text)))
+    return _resolve_findings(findings)
+
+
 def _analyze_request(
     request: ChatCompletionRequest,
     categories: frozenset[PIICategory],
@@ -837,33 +877,19 @@ def _analyze_request(
     for location, text, maskable in fields:
         if maskable:
             maskable_locations.add(location)
-        field_findings = list(detect_pii(text, field_location=location, categories=categories))
         if location.endswith(".function.arguments"):
-            try:
-                decoded_arguments = json.loads(text)
-            except json.JSONDecodeError:
-                decoded_arguments = None
-            except RecursionError:
-                raise PIIProtectionError("unsupported_content") from None
-            if decoded_arguments is not None:
-                decoded_text = _bounded_json_text(
-                    decoded_arguments,
-                    max_bytes=MAX_REQUEST_TEXT_BYTES,
-                )
-                decoded_findings = detect_pii(
-                    decoded_text,
-                    field_location=location,
-                    categories=categories,
-                )
-                for category in sorted(
-                    {item.category for item in decoded_findings},
-                    key=lambda item: item.value,
-                ):
-                    if text:
-                        field_findings.append(
-                            PIIFinding(category, 0, len(text), location, len(text))
-                        )
-        findings.extend(_resolve_findings(field_findings))
+            field_findings = _detect_pii_json_text(
+                text,
+                field_location=location,
+                categories=categories,
+            )
+        else:
+            field_findings = detect_pii(
+                text,
+                field_location=location,
+                categories=categories,
+            )
+        findings.extend(field_findings)
     return (
         tuple(
             sorted(
