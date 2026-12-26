@@ -6,6 +6,13 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from services.gateway.api.schemas import ErrorDetail, ErrorResponse
+from services.gateway.observability.correlation import (
+    CORRELATION_REQUIRED_KEY,
+    CORRELATION_STATE_KEY,
+    CorrelationError,
+    bind_authenticated_team,
+    current_correlation,
+)
 
 from .errors import AuthenticationError, AuthenticationUnavailableError
 from .keys import validate_credential
@@ -65,10 +72,22 @@ async def get_authenticated_team(
         raise AuthHTTPError(401)
     try:
         validate_credential(parts[1])
-        return await service.authenticate(parts[1])
+        team = await service.authenticate(parts[1])
+        state = request.scope.get("state")
+        if CORRELATION_REQUIRED_KEY in request.scope:
+            if request.scope[CORRELATION_REQUIRED_KEY] is not True:
+                raise CorrelationError
+            bind_authenticated_team(request.scope, team)
+        elif current_correlation() is not None or (
+            isinstance(state, dict) and CORRELATION_STATE_KEY in state
+        ):
+            bind_authenticated_team(request.scope, team)
+        return team
     except AuthenticationError:
         raise AuthHTTPError(401) from None
     except AuthenticationUnavailableError:
         raise AuthHTTPError(503) from None
+    except CorrelationError:
+        raise
     except Exception:
         raise AuthHTTPError(503) from None

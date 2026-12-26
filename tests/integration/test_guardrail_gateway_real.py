@@ -44,6 +44,7 @@ from services.gateway.guardrails.streaming_compatibility import (
     StreamingProtectionRequirement,
 )
 from services.gateway.main import create_app
+from services.gateway.observability.correlation import current_correlation
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.errors import ProviderServerError
 from services.gateway.providers.registry import ProviderRegistry
@@ -425,12 +426,22 @@ async def test_actual_redis_miss_hit_rpm_and_settlement():
         accounting_eligibility=eligibility,
     )
 
+    response_contexts = []
+
+    async def observed_app(scope, receive, send):
+        async def observed_send(message):
+            if message["type"] == "http.response.start":
+                response_contexts.append(current_correlation())
+            await send(message)
+
+        await app(scope, receive, observed_send)
+
     try:
         async with app.router.lifespan_context(app):
             issued = await app.state.auth_service.issue_key(TEAM.team_id)
             key_id = issued.record.key_id
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
+                transport=httpx.ASGITransport(app=observed_app),
                 base_url="http://test",
             ) as client:
                 payload = {
@@ -466,6 +477,11 @@ async def test_actual_redis_miss_hit_rpm_and_settlement():
                 assert adapter.calls == 1
                 assert second_state.settled_units == first_state.settled_units
                 assert len([name for name in second_records if name.startswith("a:")]) == 1
+
+            assert len(response_contexts) == 2
+            assert all(context.team_id == TEAM.team_id for context in response_contexts)
+            assert response_contexts[0] is not response_contexts[1]
+            assert current_correlation() is None
 
             rpm_key = RedisKeys(namespace).rate_history(key_id)
             assert await foundation._client.zcard(rpm_key.value) == 2

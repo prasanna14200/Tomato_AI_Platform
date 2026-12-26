@@ -1,5 +1,19 @@
 # Project status
 
+## Stage 6.2 independent ownership review (verified source correction)
+
+- Failing-first deterministic tests reproduced five ownership defects: standalone-auth compatibility could hide a missing gateway context; a wrong cleanup token could consume another scope's token; failed ingress or team-binding ContextVar installation could publish partial scope snapshots; and response-send failure with damaged scope bookkeeping could retain task context.
+- The gateway now marks required correlation ownership, distinguishes standalone auth, validates cleanup token/snapshot ownership, installs context before scope state, and recovers using its locally held token if scope bookkeeping is damaged. Fixed diagnostics preserve existing sanitized response and cancellation behavior. No accounting, routing, cache, provider or public API contract was changed.
+- Review verification: 133 focused correlation/authentication/routing/streaming/guardrail tests passed; established, cache and integrated guardrail actual-Redis selectors passed 31, 9 and 8 tests respectively; the full Redis-enabled suite passed 1435 tests with no skips and one existing `StarletteDeprecationWarning`. Redis `PING`, `pip check`, Ruff format (239 files), Ruff lint and `git diff --check` passed. These are source and local-Redis results, not live-provider or deployed telemetry evidence.
+
+## Stage 6.2 request correlation and trace identity (source implemented; no trace events)
+
+- Added immutable canonical UUID4 `RequestId`, `TraceId`, and unbound/bound `RequestCorrelation` contracts. The outer HTTP ASGI owner generates and clears one request-local context; trusted authentication binds the team after success. A `ContextVar` propagates identity through awaits and controlled streaming tasks, while the ASGI scope retains the same immutable snapshot.
+- Correlation is observation-only and does not alter RPM admission identity, financial reservation identity, provider eligibility, cache isolation, or response envelopes. There is no public correlation header, event schema, queue, persistence, metrics endpoint, or trace retrieval.
+- The executor still lacks a universal actual-attempt ID and complete event producer coverage. Stage 6.3 must not treat `AttemptRecord.sequence` or a financial reservation ID as a universally available attempt identity.
+- Failing-first full regression found that the reusable `get_authenticated_team()` dependency also runs in plain FastAPI compositions without the gateway ingress. Strict binding raised `CorrelationError` in its existing test. Binding now occurs when a gateway correlation context exists; standalone authentication remains unchanged. The focused auth/correlation selector passed with 45 tests after correction.
+- Verification: Redis `PING` returned `PONG`; `pip check` and Ruff checks passed (239 formatted files). The final correlation module passed 32 focused tests, and the auth/correlation selector passed 45. Separate real-Redis selectors passed with 31 established, 9 cache and 8 integrated guardrail tests. Full real-Redis-enabled regression passed with 1419 tests, no skips, and one existing `StarletteDeprecationWarning`. No live provider call or production telemetry is implied.
+
 ## Stage 6.1 independent architecture review (documentation corrections only)
 
 - Confirmed that current observer callbacks are incomplete for tracing: JSON `on_attempt` records completed attempts, `on_execution` is not a universal failed-request or downstream-delivery observer, and existing records lack attempt timing, circuit, financial, cache, and output-protection outcomes. The observability proposal now assigns future producers to their owning boundaries.

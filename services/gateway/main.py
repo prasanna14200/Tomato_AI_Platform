@@ -31,6 +31,13 @@ from services.gateway.auth.service import AuthService
 from services.gateway.chat.resolver import ModelResolver, ResolvedTarget
 from services.gateway.chat.service import ChatService
 from services.gateway.guardrails.integration import GuardrailGatewayIntegration
+from services.gateway.observability.correlation import (
+    CORRELATION_REQUIRED_KEY,
+    CorrelationError,
+    abandon_correlation,
+    enter_correlation,
+    exit_correlation,
+)
 from services.gateway.providers.base import ModelCapabilities
 from services.gateway.providers.gemini import GeminiAdapter
 from services.gateway.providers.groq import GroqAdapter
@@ -61,6 +68,16 @@ class GatewayApplication(FastAPI):
             await super().__call__(scope, receive, send)
             return
 
+        scope[CORRELATION_REQUIRED_KEY] = True
+        try:
+            correlation_token = enter_correlation(scope)
+        except Exception:
+            scope.pop(CORRELATION_REQUIRED_KEY, None)
+            _logger.error("Request correlation unavailable; internal_error")
+            response = await unexpected_error_handler(Request(scope), Exception())
+            await response(scope, receive, send)
+            return
+
         response_started = False
 
         async def tracked_send(message):
@@ -81,12 +98,21 @@ class GatewayApplication(FastAPI):
                     response = await unexpected_error_handler(Request(scope), Exception())
                     await response(scope, receive, send)
         finally:
-            owned_stream = scope.get("state", {}).pop(STREAM_STATE_KEY, None)
-            if owned_stream is not None:
+            try:
+                owned_stream = scope.get("state", {}).pop(STREAM_STATE_KEY, None)
+                if owned_stream is not None:
+                    try:
+                        await owned_stream.aclose()
+                    except Exception:
+                        _logger.error("Streaming cleanup failed; internal_error")
+            finally:
                 try:
-                    await owned_stream.aclose()
-                except Exception:
-                    _logger.error("Streaming cleanup failed; internal_error")
+                    exit_correlation(scope, correlation_token)
+                except CorrelationError:
+                    abandon_correlation(scope, correlation_token)
+                    _logger.error("Request correlation cleanup failed; internal_error")
+                finally:
+                    scope.pop(CORRELATION_REQUIRED_KEY, None)
 
 
 def _new_client() -> httpx.AsyncClient:

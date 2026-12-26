@@ -18,6 +18,7 @@ from services.gateway.auth.models import Team
 from services.gateway.auth.repository import InMemoryAuthRepository
 from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.main import create_app as _create_app
+from services.gateway.observability.correlation import current_correlation
 from services.gateway.routing import (
     CircuitState,
     ExecutionPolicy,
@@ -661,6 +662,34 @@ async def test_public_timeout_and_connection_failures_fall_back(failure):
             assert result.json()["model"] == "groq-model"
             assert "synthetic-sensitive-marker" not in result.text
             assert requests == ["gemini-model", "groq-model"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_provider_calls_share_request_correlation_without_rebinding():
+    observed = []
+
+    def fail(model, _number):
+        observed.append((model, current_correlation()))
+        if model == "gemini-model":
+            return httpx.Response(503, text="synthetic-sensitive-provider-body")
+        return None
+
+    app, provider_client, requests = await client_for(
+        fail=fail, execution_policy=ExecutionPolicy(RetryPolicy(max_attempts=1))
+    )
+    async with provider_client:
+        async with app.router.lifespan_context(app):
+            headers = await bearer(app)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                result = await client.post("/v1/chat/completions", json=payload(), headers=headers)
+    assert result.status_code == 200
+    assert requests == ["gemini-model", "groq-model"]
+    assert [model for model, _ in observed] == requests
+    assert observed[0][1] is observed[1][1]
+    assert observed[0][1].team_id == "team_a"
+    assert current_correlation() is None
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,17 @@
 # Architecture decisions
 
+## Stage 6.2 independent ownership review
+
+- The reusable auth dependency binds correlation only when a gateway owner exists. The outer gateway marks correlation as required, so missing or contradictory scope/ContextVar state is an internal failure rather than a silent standalone-auth path.
+- Scope cleanup validates the exact owner token and current immutable snapshot before reset. The outer gateway retains that token and uses it for fixed-diagnostic fallback cleanup after internal scope damage, preserving an earlier response-send error or cancellation.
+- ContextVar installation precedes scope publication; a failed installation cannot leave a published partial context. Child tasks inherit creation-time snapshots, including a pre-authentication unbound snapshot if created early. They must be joined under their owning lifecycle; later telemetry workers receive sanitized event values instead of live request context.
+
+## Stage 6.2 request-local correlation boundary
+
+- Separate canonical UUID4 `RequestId` and `TraceId` values are minted by the outer HTTP ASGI owner. A `RequestCorrelation` begins unbound and is bound only after trusted `AuthService.authenticate()` returns an `AuthenticatedTeam`; cross-team rebinding fails. Client-supplied identifiers cannot establish authority.
+- A request-local `ContextVar` and matching ASGI scope state carry immutable context across JSON and SSE work. The outer owner resets its token after stream cleanup, including cancellation. Child tasks inherit a context snapshot, so later background telemetry must receive sanitized values and must not retain request context in detached tasks.
+- Correlation is never authentication, tenant access, RPM idempotency, financial authorization, or provider-attempt evidence. The RPM ID and accounting reservation IDs remain independent. Current executor records lack a universal attempt-start ID; future instrumentation needs a separate executor-owned seam.
+
 ## Stage 6.1 independent review refinements
 
 - The current execution callbacks are observation seams, not complete request, attempt-start, streaming-delivery, circuit, or financial event producers. Future hooks must be installed at each owner and isolate optional observer failures without masking cancellation or mandatory accounting outcomes.

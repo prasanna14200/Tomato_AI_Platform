@@ -7,6 +7,74 @@ The original hackathon problem statement and an authoritative Stage 6 substage
 roadmap were not found in this checkout. The sequence below is a project proposal,
 not an organizer requirement.
 
+## Stage 6.2 source checkpoint: request correlation identity
+
+Stage 6.2 adds `services.gateway.observability.correlation` identity infrastructure
+only. `RequestId` and `TraceId` are separate immutable values containing exactly
+32 lowercase hexadecimal characters from a valid UUID4; `new()` uses `uuid4()`.
+`RequestCorrelation` contains those IDs and an optional authenticated team ID.
+Its public constructor creates only an unbound context. `bind()` accepts an exact
+`AuthenticatedTeam`, preserves both IDs, permits repeat binding to the same
+team, and rejects a different team. These values are observation context, not
+authentication, provider authorization, or financial permits. A client header,
+request body, or provider field cannot supply them. UUID4 provides very low
+collision probability, not a mathematical uniqueness guarantee.
+
+`GatewayApplication.__call__` creates one context at HTTP ASGI ingress and owns
+its token through the full response and owned-stream cleanup. The context also
+resides in that request's ASGI `scope["state"]`; it is removed in `finally`.
+`get_authenticated_team()` binds only after `AuthService.authenticate()` returns
+a trusted team and a gateway correlation context exists. The reusable auth
+dependency also works in plain FastAPI compositions without that gateway owner;
+it authenticates there without creating an implicit trace context. Authentication
+failure leaves a gateway context unbound. A gateway-owned scope carries a separate
+internal required marker. If its ContextVar and scope snapshot unexpectedly go
+missing or disagree, authentication cannot silently take the standalone path:
+the gateway returns its sanitized internal-error response. Existing RPM
+`RateRequestId` remains a separate admission idempotency value. Neither the
+accounting reservation identity nor synthetic chaos evidence is repurposed as a
+trace or attempt ID.
+
+A `ContextVar` exposes the immutable current context across awaits and the
+controlled child tasks used by SSE preparation and delivery. The ingress owner
+resets its token on normal completion, handled errors, and cancellation. A
+newly created asyncio task inherits a snapshot of its creator's context;
+binding the parent later does not update an already-created child, and resetting
+the parent does not erase a child task's inherited value. Future
+background telemetry must therefore pass sanitized event values, not retain a
+request context in detached tasks. Existing stream cleanup and disconnect tasks
+remain joined under their accepted lifecycle. Request-scope state and context
+are never financial or tenant authorization sources. An internal correlation
+creation failure returns the existing sanitized 500 envelope with a fixed log
+message; it cannot cause provider replay or relax mandatory controls.
+Ingress and trusted-team binding install the ContextVar before publishing their
+scope snapshots, so a failed install cannot leave a partial identity in scope.
+If snapshot publication fails, its new token is reset. The ASGI owner retains
+the ingress token. Normal exit validates that token against the scope owner and the
+current snapshot before removing either; a wrong token or another task cannot
+clear a different request. If internal scope bookkeeping is damaged during
+delivery or cleanup, the gateway uses its original local token to discard the
+snapshot and restore the prior context without masking an original failure or
+cancellation. The fallback logs only a fixed diagnostic. These checks protect
+internal ownership; they do not make correlation an access-control credential.
+This treats a corrupt or unavailable **internal correlation invariant** as a
+sanitized HTTP 500, which can reduce request availability. It is distinct from
+the optional trace submission, queue and storage failures proposed for later
+stages: those must not block or authorize requests. This fail-closed choice
+preserves security controls but should be reviewed against any later organizer
+availability requirement before production activation.
+
+Request and trace IDs persist across actual retries and fallback in one request.
+The executor does not yet issue a universal actual provider-attempt ID:
+`AttemptRecord.sequence` is bounded evidence after completion, while reservation
+IDs exist only in accounting-enabled paths. Stage 6.3 or a later instrumentation
+checkpoint needs a minimal executor-owned attempt-start seam, with distinct IDs
+only after a real invocation is authorized. Cache hits, chaos skips, circuit
+denials, guardrail rejections, and financial denials must not invent attempts.
+Existing callbacks also do not cover every failure or downstream-delivery
+boundary. Correlation alone does not emit trace events, persist traces, or
+measure latency.
+
 ## Existing boundaries and ownership
 
 The authenticated chat route in `services/gateway/api/chat.py` applies an optional
