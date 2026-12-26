@@ -13,6 +13,20 @@
 
 These are design commitments, not implemented production behavior. Deployment and provider assumptions remain unresolved in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
+## Stage 5.4 standalone PII protection
+
+- Email, telephone, Luhn-valid payment-card candidates and Verhoeff-valid Aadhaar-like identifiers are supported synthetically.
+- Valid format or checksum does not prove real identity.
+- Masking is allowed only for free-text message content.
+- Structured provider-bound text, including model/tool identifiers, assistant tool-call IDs, tool-result `tool_call_id`, named tool choice, tool definitions/arguments and response-format schemas, rejects rather than masks when PII is detected.
+- Findings retain category, source-bounded original spans, validated safe field location and source length; connected overlapping intervals are merged to protect the full covered union.
+- MASK and REJECT protection modes are trusted immutable policy options.
+- PII policy resolution is team-bound and uses the existing asynchronous resolver boundary; its policy type remains separate from Stage 5.2. The Stage 5.2 evaluation adapter wraps its synchronous process-local store read.
+- Processing limits are 256 messages, 64 KiB combined supported text and 64 KiB tool text by UTF-8 bytes; initial HTTP parsing is outside these limits.
+- The versioned SHA-256 identity binds configuration plus detector/masking semantics version. A semantics or placeholder change requires a version bump. It is not cache identity integration or authorization. PII cache ineligibility and output PII protection remain future lifecycle requirements.
+- Results own an immutable serialized request snapshot and return schema-validated defensive copies. Clean/masked results are rechecked against all categories in their attached policy; post-mask byte growth or residual findings fail closed.
+- The implementation is standalone and has no provider, Redis, financial or public HTTP activation.
+
 ## Proposed Stage 5.1 guardrail and cache architecture
 
 - Stage 5.1 is architecture-only. It does not implement moderation, PII, cache storage or cache invalidation.

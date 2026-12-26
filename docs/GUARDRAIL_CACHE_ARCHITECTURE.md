@@ -155,6 +155,80 @@ Regex metacharacters are escaped.
 
 ## PII policy
 
+Stage 5.4 provides standalone deterministic PII detection and protection only.
+Supported synthetic categories are:
+
+- ASCII email-address candidates using a conservative local-part/domain pattern.
+- Telephone candidates matching the implementation's explicit formats: 10-digit
+  local forms beginning 6-9; `0` or `91` prefixes; `+91`; or `+` plus a 1-3 digit
+  country code and 6-12 subscriber digits. A single space or hyphen is accepted
+  at the implemented separator positions; parentheses and dotted formatting
+  are not supported.
+- 13-19 digit payment-card candidates with optional spaces or hyphens between
+  digits and a valid Luhn checksum.
+- 12 ASCII-digit Aadhaar-like candidates, first digit 2-9, passing Verhoeff.
+
+Formats and checksums identify candidates only; they do not prove a real
+identity. Detection is not semantic, contextual or complete and can have false
+positives and false negatives. No name/address recognition or external
+verification is performed. Detection uses the original text without Unicode
+normalization; spans are Python string indices and refer to that original text.
+Each finding stores a validated source length, and offsets must be non-boolean
+integers within that length. Overlapping intervals are merged by connected
+component, per field, using deterministic category precedence; the union is
+masked so partially or transitively overlapping findings cannot expose a tail.
+
+MASK and REJECT are trusted immutable policy modes resolved asynchronously for
+the authenticated team. The standalone PII policy contract is separate from the
+accepted Stage 5.2 blocked-topic policy. Both resolver interfaces are
+asynchronous; the existing evaluation resolver performs its process-local
+synchronous store lookup inside that async boundary. Missing, invalid, unavailable and
+cross-team policies fail closed. MASK replaces findings in free-text message
+content with fixed category placeholders (`[EMAIL_REDACTED]`,
+`[PHONE_REDACTED]`, `[PAYMENT_CARD_REDACTED]`, `[AADHAAR_REDACTED]`) in a deep
+request copy; it does not mutate the caller's request or guarantee anonymization.
+Detected PII in structured fields is rejected rather than rewritten. This
+includes model and tool identifiers, tool-call IDs, tool-result `tool_call_id`,
+named tool-choice names, function names/arguments, tool definitions/descriptions/
+parameters, and response-format schemas. Only the free-text message content is
+maskable. Findings retain category, original span and a validated safe field
+location plus source length, not the detected value. A frozen result owns an
+immutable serialized request snapshot; its `protected_request` accessor returns
+a newly schema-validated copy. Clean and masked direct construction rechecks all
+categories enabled by the attached trusted policy against every supported
+provider-bound field. Masking is revalidated after reconstruction and fails
+closed if any enabled-category finding remains or if replacement expansion
+exceeds the byte limit.
+
+Processing rejects more than 256 messages or more than 64 KiB of combined
+supported provider-bound text, including a 64 KiB tool-text ceiling. Counts use
+UTF-8 bytes; there is no truncation. JSON text is serialized incrementally and
+fails when the byte ceiling is exceeded; malformed Unicode and unsupported or
+excessively nested structures fail closed. Initial HTTP body parsing and JSON
+decoding happen before this standalone evaluator and are outside these bounds.
+The shared Gemini/Groq transport serializes the validated request fields but
+overrides `request.model` with the separately resolved adapter `model` argument.
+The standalone protector scans the request's `model` field but does not receive
+that trusted routing target; future protection-to-transport composition must
+preserve the distinction.
+
+PII protection identity is a deterministic versioned SHA-256 digest of team,
+mode, source version, enabled categories and explicit detector/masking semantics
+version (`detector-v1+mask-v1`); changes to regex, checksum or placeholder
+semantics require a semantics-version bump. It is not an authorization proof,
+encryption key or cache implementation. No cache population or identity
+integration exists. Tool-call argument strings are scanned as supplied and,
+when valid JSON, decoded JSON text is also scanned so JSON escapes do not bypass
+candidate checks. Incomplete/malformed argument strings are preserved by the
+existing schema and scanned as raw text only; other encodings are not universally
+decoded, so arbitrary encoding cannot be claimed as covered. Future activation
+must evaluate blocked topics on original
+input before masking, protect later prompt-introduced content, use the final
+protected request for provider serialization and financial estimation, make
+PII-finding requests cache-ineligible, and avoid reservation/provider work for
+rejected requests. Output PII protection is Stage 5.5. None of these lifecycle
+hooks, public HTTP errors or gateway enforcement are active.
+
 Proposed initial PII detection is deterministic and local:
 
 - validated labels for common identifiers;

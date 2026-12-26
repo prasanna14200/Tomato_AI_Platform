@@ -1,5 +1,21 @@
 # Project status
 
+## Stage 5.4 standalone PII protection (current implementation)
+
+- Stage 5.4 adds deterministic standalone PII detection and masking/rejection contracts.
+- Supported categories are email, telephone, Luhn-valid payment-card candidates and Verhoeff-valid Aadhaar-like candidates.
+- Findings retain category, bounded original-text span, validated safe field location and source length; raw detected values are not stored. Overlap components are merged to protect their full union.
+- MASK and REJECT policies are trusted immutable contracts.
+- Message content may be masked in the standalone protected request.
+- Model and tool identifiers, assistant tool-call IDs, tool-result `tool_call_id`, named tool-choice names, tool arguments/definitions and response-format schemas are scanned and rejected rather than masked when findings occur.
+- Provider-bound extraction follows the request schema/transport payload; only free-text message content is maskable.
+- The async team-bound PII resolver uses the same asynchronous boundary as Stage 5.2 while remaining a separate policy type; the Stage 5.2 evaluation adapter wraps a synchronous store lookup. Missing, invalid, unavailable and cross-team policy fails closed.
+- Processing enforces 256 messages, 64 KiB combined supported text and 64 KiB tool text using UTF-8 bytes; initial HTTP parsing remains outside the standalone bounds.
+- Masked output is reconstructed through request-schema validation, re-scanned against every enabled category and rejected if it exceeds limits or remains sensitive. Results keep an immutable serialized snapshot and return validated defensive copies.
+- Stable PII transformation identity binds configuration and explicit detector/masking semantics versions; changes to detection or placeholders require a version bump. No cache identity integration or cache eligibility enforcement exists.
+- No PII gateway activation, PII cache, output guardrail or public HTTP mapping exists.
+- Public accounting remains disabled.
+
 ## Stage 5.3 standalone input guardrails
 
 - Added standalone deterministic blocked-topic evaluation for accepted text, tool names, tool descriptions, parameters and tool arguments.
