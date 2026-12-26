@@ -13,6 +13,8 @@ class TrustedScript:
     name: str
     source: str = field(repr=False)
     validate_response: Callable[[object], object] = field(repr=False)
+    max_argument_bytes: int = 4096
+    max_arguments_bytes: int = 131072
 
     def __post_init__(self) -> None:
         try:
@@ -24,6 +26,10 @@ class TrustedScript:
             or not _NAME.fullmatch(self.name)
             or not 1 <= source_size <= 16384
             or not callable(self.validate_response)
+            or type(self.max_argument_bytes) is not int
+            or not 1 <= self.max_argument_bytes <= 65536
+            or type(self.max_arguments_bytes) is not int
+            or not self.max_argument_bytes <= self.max_arguments_bytes <= 131072
         ):
             raise ValueError("invalid trusted Redis script")
 

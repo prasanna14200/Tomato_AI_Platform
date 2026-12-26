@@ -169,8 +169,10 @@ def test_keys_validate_identifiers_and_isolate_slots() -> None:
     attempt = keys.attempt_reservation("team-A", "attempt_1")
     liability = keys.outstanding_liability("team-A", "attempt_1")
     operation = keys.operation_idempotency("team-A", "op_1")
+    cache = keys.cache_completion("team-A", "a" * 64)
     assert "{team:team-A}" in team.value
     assert all("{team:team-A}" in key.value for key in (attempt, liability, operation))
+    assert cache.value == ("tomato:m3:v1:cache:{team:team-A}:completion:" + "a" * 64)
     assert "{team:team-B}" in keys.team_accounting("team-B").value
     assert "{key:key-A}" in keys.rate_history("key-A").value
     assert "synthetic-secret" not in repr(team)
@@ -193,9 +195,12 @@ def test_all_key_builders_reject_untrusted_identifiers(identifier: str) -> None:
         lambda: keys.attempt_reservation("team", identifier),
         lambda: keys.outstanding_liability("team", identifier),
         lambda: keys.operation_idempotency("team", identifier),
+        lambda: keys.cache_completion(identifier, "a" * 64),
     ):
         with pytest.raises(ValueError):
             build()
+    with pytest.raises(ValueError):
+        keys.cache_completion("team", identifier)
     with pytest.raises(ValueError):
         RedisKey("tomato:m3:v1", f"tomato:m3:v1:budget:{{team:{identifier}}}:state")
 
@@ -208,9 +213,10 @@ def test_key_resources_and_teams_do_not_collide() -> None:
         keys.attempt_reservation("same", "same").value,
         keys.outstanding_liability("same", "same").value,
         keys.operation_idempotency("same", "same").value,
+        keys.cache_completion("same", "a" * 64).value,
         keys.team_accounting("different").value,
     }
-    assert len(values) == 6
+    assert len(values) == 7
 
 
 @pytest.mark.parametrize(
@@ -220,6 +226,7 @@ def test_key_resources_and_teams_do_not_collide() -> None:
         "tomato:m3:v1:rpm:{team:A}:history",
         "tomato:m3:v1:budget:{key:A}:state",
         "tomato:m3:v1:budget:{team:A}:unknown:x",
+        "tomato:m3:v1:cache:{team:A}:completion:bad-digest",
     ],
 )
 def test_direct_key_construction_rejects_unknown_resources(value: str) -> None:
@@ -407,6 +414,25 @@ async def test_script_argument_byte_bound_and_invalid_unicode() -> None:
         await foundation.execute_script(script(), (), ("\ud800",))
     with pytest.raises(ValueError, match="invalid trusted Redis script"):
         TrustedScript("bad", "\ud800", lambda result: result)
+
+
+@pytest.mark.asyncio
+async def test_script_custom_argument_and_aggregate_byte_bounds() -> None:
+    fake = FakeRedis()
+    foundation = RedisFoundation(options(), fake, owns_client=False)
+    bounded = TrustedScript(
+        "bounded_probe",
+        "return 1",
+        lambda result: result,
+        max_argument_bytes=8,
+        max_arguments_bytes=10,
+    )
+
+    assert await foundation.execute_script(bounded, (), ("é" * 4, "ab")) == 1
+    with pytest.raises(RedisConfigurationError):
+        await foundation.execute_script(bounded, (), ("é" * 5,))
+    with pytest.raises(RedisConfigurationError):
+        await foundation.execute_script(bounded, (), ("é" * 4, "abc"))
 
 
 @pytest.mark.asyncio

@@ -179,19 +179,37 @@ class RedisFoundation:
             )
         ):
             raise RedisConfigurationError from None
+        if (
+            type(script.max_argument_bytes) is not int
+            or not 1 <= script.max_argument_bytes <= 65536
+            or type(script.max_arguments_bytes) is not int
+            or not script.max_argument_bytes <= script.max_arguments_bytes <= 131072
+        ):
+            raise RedisConfigurationError from None
         values: list[object] = [key.value for key in keys]
+        argument_bytes = 0
         for arg in args:
             if type(arg) is int and -(2**63) <= arg < 2**63:
+                argument_bytes += len(str(arg))
+                if argument_bytes > script.max_arguments_bytes:
+                    raise RedisConfigurationError from None
                 values.append(arg)
             elif type(arg) is str:
                 try:
-                    valid_size = len(arg.encode("utf-8")) <= 4096
+                    size = len(arg.encode("utf-8"))
                 except UnicodeEncodeError:
-                    valid_size = False
-                if not valid_size:
+                    raise RedisConfigurationError from None
+                argument_bytes += size
+                if size > script.max_argument_bytes or argument_bytes > script.max_arguments_bytes:
                     raise RedisConfigurationError from None
                 values.append(arg)
-            elif type(arg) is bytes and len(arg) <= 4096:
+            elif type(arg) is bytes:
+                argument_bytes += len(arg)
+                if (
+                    len(arg) > script.max_argument_bytes
+                    or argument_bytes > script.max_arguments_bytes
+                ):
+                    raise RedisConfigurationError from None
                 values.append(arg)
             else:
                 raise RedisConfigurationError from None

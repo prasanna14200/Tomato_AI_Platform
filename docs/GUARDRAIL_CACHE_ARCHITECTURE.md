@@ -697,11 +697,11 @@ parsing remains outside the standalone evaluator's bounds.
 namespace-bound key string is
 `<validated-namespace>:cache:{team:<team_id>}:completion:<sha256>`. The
 namespace is checked with the existing Redis namespace validator, and the
-resource segment is distinct from RPM and financial keys. The current
-`RedisKey` allowlist does not admit this cache resource; Stage 5.6 does not
-construct a `RedisKey`, perform Redis I/O, store cache entries, enforce
-ownership, set a TTL or perform lookup/population. The key shape remains a
-proposal, not organizer approval. SHA-256 is not encryption or authorization.
+resource segment is distinct from RPM and financial keys. At Stage 5.6
+completion, the `RedisKey` allowlist did not admit this resource and Stage 5.6
+itself performed no Redis I/O, cache storage, ownership enforcement, TTL or
+lookup/population. Stage 5.7 adds the exact cache resource to the trusted
+allowlist. SHA-256 is not encryption or authorization.
 
 Identity generation does not establish cache eligibility. It cannot prove
 that a caller-supplied `ResolvedTarget` was the actual provider execution
@@ -713,3 +713,119 @@ protection, ownership and cache-entry validation remain future lifecycle
 gates. No gateway activation, provider call, Redis mutation, RPM/financial
 side effect, or change to normal bootstrap is part of this stage. Public
 accounting remains disabled.
+
+## Stage 5.7 standalone Redis cache storage
+
+Stage 5.7 adds `CacheEntry`, `CacheStorageError`, `CacheWriteOutcome`,
+`CacheReadOutcome` and `RedisCompletionCache` in
+`services.gateway.guardrails.cache_storage`. `CacheEntry(...)` requires a
+same-team authenticated team, `CacheIdentity`, trusted `ResolvedTarget` and
+clean `OutputProtectionResult` with no findings. The storage boundary checks
+tenant, identity, provider/model, output-policy identity and strict
+`ChatCompletionResponse` validation. It cannot prove the supplied target was
+the actual successful provider attempt or that the response came from it;
+trusted caller lifecycle code must bind that provenance before writing.
+
+The canonical JSON envelope includes schema version, tenant ID, identity and
+version, a fresh per-put UUID-hex generation, provider/model, the fixed
+`clean` output-protection status and output-protection identity, and the full
+validated normalized response. It excludes requests/prompts, credentials and
+provider headers. The response is retained as canonical serialized bytes,
+not as mutable nested objects; response access reparses and validates a new
+model copy. The clean marker and identity are useful consistency metadata, not
+proof that output evaluation ran. Entry construction and deserialization
+reject non-clean status, invalid metadata, unknown envelope fields, malformed
+or noncanonical JSON, and invalid response structures. No streaming chunks
+are accepted.
+
+The public `CacheEntry(...)` constructor accepts a validated
+`OutputProtectionResult`; that result constructor rescans the response against
+its attached policy and request context. A successful construction carries
+an in-process, nonserialized validation seal required by `put()`.
+`CacheEntry.from_bytes()` creates an unsealed candidate, so a Redis `clean`
+marker cannot be replayed as write-time output-protection evidence. Deserialized
+candidates remain untrusted for delivery.
+
+`CacheIdentity` is an opaque digest. `CacheEntry` can recompute and store the
+identity of the policy attached to its `OutputProtectionResult`, but cannot
+reverse the cache digest to prove that the same output policy was supplied to
+`CacheIdentity.derive()`. The trusted population caller must pair the identity
+and output result from the same effective request and same output-policy
+snapshot. Team equality and matching policy labels alone do not prove that
+relationship. `OutputProtectionResult` construction validates the response
+against its attached policy and request context, but does not attest that a
+specific resolver invocation or provider attempt occurred.
+
+The entire serialized envelope has a strict 64 KiB UTF-8 byte limit. JSON
+depth is at most 64 and node count at most 16,384. Duplicate object keys,
+non-finite numbers, invalid UTF-8/Unicode, unsupported JSON values and
+oversized data reject; there is no truncation. Redis reads check string type,
+size and `PTTL` atomically before returning the bytes. Persistent values and
+remaining TTL greater than 300 seconds are unsafe. JSON decoding and response
+schema validation are performed by the Python storage layer after the
+atomic bounded read. Initial request parsing and output-protection processing
+before the cache layer are outside these bounds.
+
+`RedisCompletionCache(foundation, *, ttl_seconds=300)` accepts only a strict
+integer TTL from 1 through 300; this is trusted internal configuration, not
+request input. `put(*, team, identity, target, entry)` performs one
+single-key trusted Lua operation with `SET ... EX`, atomically assigning value
+and TTL. Each write gets a new UUID-hex generation and concurrent writers
+replace one another atomically (last writer wins). Ambiguous write timeouts
+return an `uncertain` outcome and are not replayed. `get(*, team, identity,
+target, output_policy)` requires current same-team output policy identity,
+atomically reads only a bounded value with valid TTL, then validates envelope
+and all supplied context. Retrieval checks output-policy identity consistency;
+it does not re-run the PII detector or `protect_response()`. Redis contents
+are not authenticated, so a forged `clean` marker is not evidence that output
+protection ran. A `hit` is an untrusted storage candidate only, never
+authorization to deliver; a future caller must re-protect every candidate
+before delivery. There is no current gateway consumer. Read operations do not
+extend TTL. The Lua read uses `PTTL` in milliseconds and evaluates missing,
+expired, type, byte-size and value checks in one script. A value may expire
+immediately after the successful script returns; a hit is not an expiry lease.
+Wrong-type values and oversized values are returned as safe non-hits without
+deletion because there is no bounded trustworthy byte snapshot for conditional
+cleanup.
+
+The requested model, trusted resolved target and provider-reported
+`ChatCompletionResponse.model` are distinct values. The shared transport sends
+the resolved model in the request but preserves the provider-reported model
+from its response; no guarantee that those strings are identical was found.
+The entry validates and binds its separate provider/model metadata to the
+supplied target and cache identity, while the response schema independently
+validates its reported model. Storage cannot prove that the provider-reported
+value is genuine or originated from the supplied target.
+
+Invalid bounded entries are compare-and-deleted atomically only if the stored
+bytes still equal the exact bytes observed by the reader. Cleanup is attempted
+only when bounded parsing exposes a valid generation; malformed or oversized
+values without such evidence are conservatively left to expire. Redis write
+timeouts/connection/invalid-response outcomes are sanitized and do not replay
+mutations. Cancellation propagates. The cache uses a fresh generation for
+valid writes so concurrent replacement does not match stale cleanup bytes.
+Cancellation after dispatch does not prove that Redis did not apply a write
+or cleanup. A `stored` outcome means Redis acknowledged the atomic command; it
+does not attest AOF fsync or durable persistence (`appendfsync everysec`).
+
+`RedisKeys.cache_completion(team_id, identity_digest)` allows only the exact
+`cache:{team:<team_id>}:completion:<64 lowercase hex>` resource. The team
+hash-tag intentionally co-locates keys in the existing Redis Cluster slot;
+each script uses one key. `TrustedScript` now supports explicit per-script
+argument byte and aggregate byte ceilings while preserving the original 4 KiB
+per-argument default. Cache scripts allow at most 64 KiB per payload argument
+and bounded aggregate arguments; all other Redis operations retain their
+existing ceilings.
+
+Cache storage shares the existing 128 MiB `noeviction` Redis service with
+financial and RPM state. No eviction policy, financial key, TTL, reservation,
+settlement, RPM, provider, gateway or normal bootstrap behavior changes. Cache
+keys do not reserve capacity: `noeviction` prevents automatic eviction but
+does not reserve memory for financial writes. Cache entries consume the same
+128 MiB budget and can contribute to pressure that causes later cache or
+financial writes to fail. Capacity isolation and monitoring remain future
+operational work.
+No cache hit is delivered or used in the public gateway. This stage does not
+implement invalidation, Stage 5.8 lifecycle integration, cache eligibility,
+cache-hit output enforcement, or proof of actual successful attempt
+provenance.

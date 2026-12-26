@@ -8,8 +8,10 @@ _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _RESOURCE = re.compile(
     r"(?:rpm:\{key:[A-Za-z0-9][A-Za-z0-9_-]{0,63}\}:history|"
     r"budget:\{team:[A-Za-z0-9][A-Za-z0-9_-]{0,63}\}:"
-    r"(?:state|(?:attempt|liability|op):[A-Za-z0-9][A-Za-z0-9_-]{0,63}))\Z"
+    r"(?:state|(?:attempt|liability|op):[A-Za-z0-9][A-Za-z0-9_-]{0,63})|"
+    r"cache:\{team:[A-Za-z0-9][A-Za-z0-9_-]{0,63}\}:completion:[a-f0-9]{64})\Z"
 )
+_CACHE_IDENTITY = re.compile(r"[a-f0-9]{64}\Z")
 
 
 def validate_namespace(value: str) -> str:
@@ -75,4 +77,13 @@ class RedisKeys:
         return RedisKey(
             self.namespace,
             f"{self.namespace}:budget:{{team:{_identifier(team_id)}}}:op:{_identifier(operation_id)}",
+        )
+
+    def cache_completion(self, team_id: str, identity_digest: str) -> RedisKey:
+        team = _identifier(team_id)
+        if type(identity_digest) is not str or not _CACHE_IDENTITY.fullmatch(identity_digest):
+            raise ValueError("invalid cache identity digest") from None
+        return RedisKey(
+            self.namespace,
+            f"{self.namespace}:cache:{{team:{team}}}:completion:{identity_digest}",
         )

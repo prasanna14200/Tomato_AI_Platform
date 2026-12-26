@@ -26,7 +26,7 @@ from services.gateway.guardrails.pii import (
 from services.gateway.guardrails.policy import GuardrailPolicySnapshot
 from services.gateway.providers.transport import build_payload
 from services.gateway.routing.models import RoutingPolicy
-from shared.redis.keys import validate_namespace
+from shared.redis.keys import RedisKeys, validate_namespace
 
 MAX_CACHE_IDENTITY_BYTES = 512 * 1024
 MAX_CACHE_IDENTITY_NODES = 131_072
@@ -124,7 +124,10 @@ class CacheIdentity:
             validated_namespace = validate_namespace(namespace)
         except (TypeError, ValueError):
             raise CacheIdentityError("invalid_identity") from None
-        return f"{validated_namespace}:cache:{{team:{self.team_id}}}:completion:{self.digest}"
+        try:
+            return RedisKeys(validated_namespace).cache_completion(self.team_id, self.digest).value
+        except (TypeError, ValueError):
+            raise CacheIdentityError("invalid_identity") from None
 
     def __repr__(self) -> str:
         return f"CacheIdentity(version={self.version}, tenant_bound=True)"

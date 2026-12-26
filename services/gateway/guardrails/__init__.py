@@ -1,6 +1,13 @@
 """Trusted guardrail policy contracts."""
 
 from .cache_identity import CacheIdentity, CacheIdentityError, PromptIdentity
+from .cache_storage import (
+    CacheEntry,
+    CacheReadOutcome,
+    CacheStorageError,
+    CacheWriteOutcome,
+    RedisCompletionCache,
+)
 from .input import (
     GuardrailInputDecision,
     GuardrailInputError,
@@ -45,6 +52,11 @@ __all__ = [
     "CacheIdentity",
     "CacheIdentityError",
     "PromptIdentity",
+    "CacheEntry",
+    "CacheReadOutcome",
+    "CacheStorageError",
+    "CacheWriteOutcome",
+    "RedisCompletionCache",
     "GuardrailPolicyError",
     "GuardrailPolicyResolver",
     "GuardrailPolicySnapshot",
