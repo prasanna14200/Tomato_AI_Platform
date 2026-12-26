@@ -1,5 +1,19 @@
 # Project status
 
+## Stage 6.1 independent architecture review (documentation corrections only)
+
+- Confirmed that current observer callbacks are incomplete for tracing: JSON `on_attempt` records completed attempts, `on_execution` is not a universal failed-request or downstream-delivery observer, and existing records lack attempt timing, circuit, financial, cache, and output-protection outcomes. The observability proposal now assigns future producers to their owning boundaries.
+- Clarified distinct request, trace, actual-attempt, RPM admission, accounting reservation, authenticated-team, and synthetic-chaos identities. The proposed queue now bounds count, encoded bytes, in-flight batches, and process memory; the SQLite design explicitly addresses blocking calls, lock/disk failure, transactional writes, ambiguous retries, and bounded shutdown limitations.
+- Corrected confirmed present-tense Stage 4/5 status wording in `README.md` and `docs/BUDGET_ARCHITECTURE.md`. These corrections do not activate public enforcement or implement Stage 6 runtime components.
+- Independent-review verification: `main`, `HEAD` and `origin/main` remain at `8abdd17`; local Redis `PING` returned `PONG`; `pip check`, Ruff format (236 files), Ruff lint and `git diff --check` passed. The full real-Redis-enabled suite passed with 1386 tests, no skips, and one existing `StarletteDeprecationWarning`. These are source regression results, not implemented observability or live-provider evidence.
+
+## Stage 6.1 observability architecture and contracts (proposal; no runtime implementation)
+
+- Added [observability architecture and roadmap](docs/OBSERVABILITY_ARCHITECTURE.md) for sanitized versioned request and provider-attempt events, correlation, bounded best-effort submission, worker ownership, local persistence tradeoffs, tenant isolation, failure independence, and metric definitions. No trace ID, queue, worker, database, metrics endpoint, or retrieval API was implemented.
+- Current reusable hooks are `ResilienceExecutor` attempt/synthetic callbacks, `ChatService` execution callbacks, request-local ASGI execution evidence, RPM request IDs, and fixed sanitized operational logs. RPM IDs are not general trace IDs. The financial Redis ledger remains authoritative; trace events cannot authorize, settle, release, or replay provider work.
+- The original hackathon problem statement and a definitive Stage 6 substage roadmap were not found in this checkout. The 6.1–6.10 sequence is a project proposal pending requirement and storage/retention reconciliation. Stage 5.10 opt-in gateway behavior and normal bootstrap activation remain unchanged.
+- Stage 6.1 verification: local Redis `PING` returned `PONG`; `pip check` found no broken requirements; Ruff format check reported 236 formatted files and lint passed; the full real-Redis-enabled suite passed with 1386 tests and one existing `StarletteDeprecationWarning`. These checks verify the documentation-only checkpoint and existing regression baseline, not a Stage 6 runtime implementation or live provider behavior.
+
 ## Stage 5.10 opt-in complete gateway guardrail and cache integration (current; normal bootstrap inactive)
 
 - Targeted actual-Redis verification now covers cache miss/hit RPM and settlement, output-rejection liability, fallback Groq population with Gemini uncertainty, evaluation bypass accounting, compatible streaming accounting, cross-team cache identity isolation, and cache-write timeout without provider replay or settlement loss.

@@ -1,5 +1,20 @@
 # Architecture decisions
 
+## Stage 6.1 independent review refinements
+
+- The current execution callbacks are observation seams, not complete request, attempt-start, streaming-delivery, circuit, or financial event producers. Future hooks must be installed at each owner and isolate optional observer failures without masking cancellation or mandatory accounting outcomes.
+- A queue event-count cap alone is insufficient: proposed submission also caps immutable encoded event bytes and aggregate queued/in-flight bytes, with a tested process-memory budget. A stable event ID and storage uniqueness constrain duplicate persistence; drops still make aggregates incomplete.
+- SQLite remains provisional. A lifespan-owned controlled writer, bounded transactions, finite lock waits, disk/WAL limits, retention, and verified nonblocking offload are prerequisites. Asyncio timeouts do not terminate synchronous SQLite operations or threads; bounded shutdown cannot be claimed without proving writer termination.
+- Cancellation propagates while accounting cleanup remains bounded best effort and unresolved financial liability stays conservative. Optional telemetry cannot guarantee settlement, repair ambiguous Redis mutations, or become an authoritative expenditure ledger.
+
+## Stage 6.1 proposed observability boundaries
+
+- [Observability architecture](docs/OBSERVABILITY_ARCHITECTURE.md) proposes server-owned request/trace IDs, immutable bounded versioned events, and distinct request-level versus actual provider-attempt evidence. Trusted executor records establish the successful provider target; untrusted response metadata does not.
+- Telemetry is optional and best effort. A future bounded nonblocking queue drops new events when full, counts drops, and uses a lifespan-owned worker with bounded persistence and shutdown. Queue or storage failure cannot change authentication, RPM, guardrails, cache isolation, provider replay, streaming commitment, or financial liability. The Redis financial ledger remains authoritative.
+- SQLite is the preferred zero-cost first local trace-store candidate, subject to original organizer requirements and approved retention/capacity limits. Redis telemetry must not share mandatory accounting capacity without isolation analysis. Neither storage nor worker is implemented in Stage 6.1.
+- Metric populations must distinguish admitted requests, actual adapter invocations, circuit decisions, cache lookups, confirmed settlement, unknown usage, and dropped telemetry. No raw prompts, responses, tool arguments, credentials, detected PII, arbitrary exception text, or high-cardinality IDs are approved for telemetry.
+- No original hackathon problem-statement file or authoritative Stage 6 substage roadmap was found in the checkout. The 6.1–6.10 sequence is provisional project planning, not an organizer requirement.
+
 ## Stage 5.10 opt-in gateway guardrail and cache integration
 
 - Targeted verification preserves one RPM slot for each HTTP request, independent cache-hit no-expenditure behavior, successful miss settlement, output-rejection expenditure retention, Groq-only fallback population, evaluation and streaming accounting, cross-team cache isolation, and cache-write-failure no-replay behavior.

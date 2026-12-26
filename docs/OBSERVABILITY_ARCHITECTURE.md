@@ -1,0 +1,286 @@
+# Observability architecture and contracts (Stage 6.1 proposal)
+
+**Status:** Architecture only. No trace identity, event producer, queue, worker,
+database, metrics endpoint, or retrieval API is implemented by this stage.
+Stages 1–5 are accepted source-development checkpoints, not production evidence.
+The original hackathon problem statement and an authoritative Stage 6 substage
+roadmap were not found in this checkout. The sequence below is a project proposal,
+not an organizer requirement.
+
+## Existing boundaries and ownership
+
+The authenticated chat route in `services/gateway/api/chat.py` applies an optional
+RPM admission and owns request-local ASGI state. `ChatService` prepares a protected
+effective request, routes, checks cache eligibility, invokes the executor when
+needed, and protects complete output. `ResilienceExecutor` owns actual attempt,
+circuit, retry/fallback, deadline, and financial-invocation boundaries.
+`BudgetAttemptAccounting` and the Redis reservation service own financial state.
+`OwnedStreamingResponse` owns downstream SSE completion and closure. Application
+lifespan in `create_app()` owns shared clients and shutdown.
+
+Existing `on_attempt`, `on_synthetic`, and `on_execution` callbacks and the
+request-local `_tomato_execution_evidence` are reusable observation seams.
+`AttemptRecord` contains provider, model, sequence, fixed outcome, retry and
+fallback flags. `ExecutionResult` and `ExecutionStream` provide trusted executor
+evidence. The RPM `RateRequestId` is scoped to one admission and is not a general
+trace ID. Fixed `tomato.gateway` log messages provide safe operational diagnostics,
+not durable traces. No callback is an accounting ledger or proof of HTTP delivery.
+These callbacks do not cover every boundary: `on_attempt` currently records
+completed JSON attempts, not invocation starts or stream attempts;
+`on_execution` follows successful JSON execution and runs from streaming cleanup,
+but is not a general failed-request or delivery-final observer. The current
+records contain no attempt duration, circuit decision, reservation identity,
+settlement result, cache outcome, or output-protection result. Future producers
+must be added at those owners, with observer failures isolated so they cannot
+mask the original failure or cancellation. Do not infer missing events from a
+successful callback or request-local evidence snapshot.
+
+## Proposed lifecycle and correlation
+
+1. At ASGI ingress, mint an opaque, server-owned request ID and monotonic start.
+   Ignore an untrusted client correlation header for authorization or identity.
+   Pre-authentication failures may emit only anonymous, aggregate-safe outcomes.
+2. After authentication, bind the validated `AuthenticatedTeam.team_id` to an
+   internal trace ID and request context. The context belongs to this request,
+   including its SSE lifetime. The RPM admission may retain its distinct
+   idempotency ID; record a sanitized admission outcome, never the key or digest.
+3. Record original-input topic and PII decisions as fixed outcomes. Neither
+   matched text nor detected PII enters telemetry. Record routing strategy,
+   candidate count, cache eligibility/hit/miss/bypass, and selected target only
+   from trusted policy, registry, and executor evidence.
+4. Assign an attempt correlation ID before each **actual** provider invocation.
+   Record circuit admission or denial, financial authorization, retry/fallback,
+   normalized provider outcome, validated usage, and reconciliation outcome at
+   the appropriate owner boundary. Synthetic chaos skips have no attempt ID,
+   provider call, reservation, or provider-failure count. A circuit denial is a
+   decision, not an actual provider attempt.
+5. Record output protection and final request outcome. A cache hit is a request
+   event and does not create an attempt or new provider expenditure. A successful
+   provider attempt can still lead to an output rejection; these are separate
+   facts. Use the last successful executor attempt for provider identity, never
+   a model value in an untrusted response body.
+6. For SSE, finalization belongs to the response owner after terminal delivery,
+   disconnect, cancellation, or failed cleanup. Receipt of an upstream chunk
+   does not prove downstream commitment or successful completion. A successful
+   DONE marker is only a clean-stream outcome. Finalization is best effort and
+   does not delay or replay provider work.
+7. The request owner submits immutable, sanitized events to a bounded local
+   queue. A lifespan-owned worker persists them asynchronously. Telemetry
+   submission and persistence are outside financial and policy decisions.
+
+Identity ownership is separate: the future ASGI ingress boundary mints the
+request ID; the trace context owner mints a distinct trace ID and binds it to
+the authenticated team after successful authentication; the executor mints an
+attempt ID only for an actual invocation; accounting alone mints and validates
+reservation/operation identities; and chaos keeps its own synthetic evidence.
+The current RPM service mints a separate admission idempotency ID. None is an
+alias for another, and no client-supplied value establishes tenant ownership,
+provider eligibility, or financial authorization. Use ASGI request scope or a
+context variable whose token is reset in `finally`; no process-global mutable
+request identity may leak across concurrent requests.
+
+Request-level events cover admission, protection, routing, cache, final HTTP/SSE
+outcome, and request latency. Attempt-level events cover actual invocation,
+provider outcome and latency, retry/fallback, circuit permit, and accounting
+outcome. A failed request may have zero, one, or several actual attempts. A
+single request-final event is desired but cannot be guaranteed across process
+crash or queue loss; metrics must disclose that limitation.
+
+## Proposed version 1 event contract
+
+Use an immutable `TraceEventV1` value built only from approved enums and bounded
+trusted fields, plus a `TraceSink.submit_nowait(event) -> bool` interface. A
+versioned serializer must reject unknown fields and oversized events before
+submission; no arbitrary metadata or exception-message field is allowed. The
+following bounds are **proposed**, not currently enforced: 2,048 UTF-8 bytes per
+serialized event; 32 lowercase hex characters for server-generated event, trace,
+request and attempt IDs; existing validated team IDs (1–64 ASCII characters);
+registered provider/model identifiers subject to an explicit bounded allowlist
+or normalization contract before persistence. No truncation of sensitive input
+is permitted as a way to fit the bound: reject the event and count the drop.
+
+| Field | Contract and source |
+| --- | --- |
+| `schema_version` | Integer `1`; incompatible versions fail closed at the worker. |
+| `event_id` | Opaque server-generated ID, stable for persistence retry and deduplication. |
+| `trace_id`, `request_id` | Opaque server-generated IDs; correlated within one process request. |
+| `team_id` | Validated authenticated team ID, or absent for anonymous aggregate-only outcomes. |
+| `event_type`, `scope` | Fixed enum and `request` or `attempt`; no free-form names. |
+| `attempt_id`, `attempt_sequence` | Present only for actual attempts; sequence matches executor evidence. |
+| `provider`, `model` | Registered target from trusted routing/executor evidence, never response metadata. |
+| `timestamp_utc` | Strict timezone-aware UTC timestamp, validated and serialized canonically; not used for elapsed calculations. |
+| `elapsed_ms` | Finite nonnegative bounded monotonic duration from the owning operation; no wall-clock subtraction. Exact maximum is a later schema decision. |
+| `outcome` | Fixed normalized enum such as admitted, denied, success, provider_failure, cancelled, or unknown. |
+| `cache_outcome`, `guardrail_outcome`, `financial_outcome` | Separate fixed enums; `not_applicable` differs from `unknown`. |
+| `prompt_tokens`, `completion_tokens`, `total_tokens` | Validated actual usage only, or absent. Estimated tokens use separate names if later needed. |
+| `accounted_cost_units` | Canonical nonnegative integer units of `10^-24` INR from confirmed accounting outcome, or absent; use the accepted accounting magnitude bound and no float conversion. |
+| `completion_state` | Fixed request/SSE state: complete, failed, disconnected, cancelled, or unknown. |
+
+The initial event allowlist should be small: `request_admitted`,
+`input_protection`, `route_selected`, `cache_decision`, `attempt_started`,
+`attempt_finished`, `circuit_decision`, `financial_decision`,
+`output_protection`, `stream_finished`, and `request_finished`. An event may
+contain only fields appropriate to its type and scope. A trusted financial
+settlement ID can support later correlation, but it must not be treated as a
+telemetry-controlled mutation key. Future schema constructors must use strict
+types, existing validated domain values, explicit enum allowlists, bounded
+numeric magnitudes, UTC timestamp checks, cross-field rules, and canonical
+serialization followed by the final byte-size check. Arbitrary `dict` metadata,
+`str(exception)`, and `repr` of payload-bearing objects are forbidden. Unknown
+provider usage remains `null`/absent,
+not zero. Cached historical usage must not appear as new attempt usage or new
+accounted expenditure. A successful HTTP outcome is not evidence that all trace
+events were persisted.
+
+No prompt, raw response, tool argument, credential, API key ID/digest, detected
+PII, arbitrary exception text, request body, cache key, or unbounded metadata
+may enter an event, log, label, or trace-store index. Display and repr methods
+must also avoid these values. Error categories come from existing normalized
+contracts; an unknown exception becomes a fixed `internal_error` category.
+
+## Queue, worker and persistence proposal
+
+Use one application-lifespan-owned bounded in-process `asyncio.Queue` per gateway
+process. `submit_nowait` validates an event and uses `put_nowait`; on full queue
+it drops the **new** event and increments a local bounded-cardinality drop
+counter. It never waits for space, spawns per-request tasks, or falls back to
+synchronous persistence. Queue depth, drops, persistence failures, and worker
+health must be visible through safe local operational counters/logs even when
+the trace store is unavailable. The capacity is a configurable bounded value
+chosen after memory testing; no capacity or throughput claim is made here.
+Bound both event count **and** serialized bytes. Enqueue immutable encoded bytes
+only after the per-event size check; cap aggregate queued bytes as well as count,
+and cap worker in-flight batch bytes. A count limit by itself does not bound
+memory: Python object overhead, encoding copies, producer temporaries, worker
+batches, and any storage-driver buffers add memory beyond `count × event_size`.
+Stage 6.4 must establish a tested per-process memory budget and reject an event
+before enqueue when either queue bound would be exceeded. The proposed 2,048-byte
+event cap is not a measured process-memory bound.
+
+One supervised worker per process batches bounded event counts and persists with
+a finite per-batch timeout. A malformed event is rejected without poisoning the
+whole queue. A failed batch has a bounded retry policy or is dropped with a
+counter and fixed diagnostic; it must never create an unbounded retry buffer.
+If the worker exits unexpectedly, the supervisor marks it unhealthy and drops
+new submissions until bounded restart or shutdown. Startup creates the worker
+only after its sink is configured. Shutdown stops admission, drains for a finite
+deadline, cancels and awaits the worker, closes owned storage, and reports
+undrained count. Cancellation of an HTTP request does not cancel the worker or
+accounting cleanup. Cancellation of the worker must close owned resources and
+propagate through lifespan. A process crash loses queued events and may leave
+persisted events without a request-final event. This is **best-effort telemetry**,
+not durable or exactly-once delivery.
+
+For zero-cost local development, SQLite with a bounded local file, WAL mode,
+single writer, schema version, indexed `(team_id, timestamp_utc, trace_id)`, and
+explicit retention is the preferred first persistence candidate. It works on
+Windows/Python 3.11 without another service, but is local to one process host,
+has writer and disk-capacity limits, and needs retention and tenant-scoped query
+tests. The lifespan must own one controlled writer connection and close it after
+the worker stops. Persist a bounded batch in one transaction with a unique
+`event_id`; an ambiguous retry must reuse that ID. Configure a finite SQLite
+busy timeout, handle lock contention and disk-full errors as telemetry failures,
+and bound the database file plus WAL and temporary files. Retention pruning must
+be bounded and transactionally safe; it is not an unbounded request-path job.
+Synchronous `sqlite3` calls inside an asyncio worker can block the event loop.
+Stage 6.5 must choose and test a bounded single-writer offload or suitable async
+database access; do not create unbounded threads or write tasks. An asyncio
+timeout does **not** stop an underlying SQLite call or thread. Verify a finite
+busy timeout, cooperative interruption and writer termination under lock/disk
+failure before claiming bounded shutdown. If that cannot be established, stop
+new submissions, report loss, and do not claim complete drain or a stopped
+writer. A JSONL file is simpler but weak for indexed tenant retrieval, retention,
+and crash recovery. Existing Redis could hold a bounded short-lived stream, but
+it shares capacity with mandatory RPM and financial state; Redis `noeviction`
+and AOF do not make telemetry exactly once or safely isolated. PostgreSQL is a
+later multi-host option already named in architecture documents, with greater
+operational cost. The original organizer storage requirements are unavailable;
+revisit this choice when they are supplied. Do not put a trace queue into the
+mandatory accounting Redis instance without capacity isolation and failure
+analysis. Retention duration, maximum database size, archival, and deletion
+policy require a deployment decision before production use.
+
+## Failure, privacy and financial independence
+
+Telemetry validation, queueing, worker, and storage errors are optional and
+cannot change authentication, RPM, input/output protection, provider eligibility,
+cache isolation, response commitment, or provider replay decisions. Mandatory
+accounting and usage reconciliation retain their fail-closed behavior. A trace
+write failure cannot release a reservation, reverse expenditure, or request a
+second provider invocation. The financial ledger remains the authoritative
+source; telemetry is a possibly incomplete projection of confirmed outcomes.
+Request cancellation must propagate; existing accounting uses bounded
+best-effort cleanup and conservatively retains IN_FLIGHT or UNCERTAIN liability
+when confirmation is unavailable. Cancellation does not promise completed
+settlement or a final trace event. An ambiguous Redis mutation is not resolved
+by telemetry. The independent worker can continue its bounded work after the
+request ends, but its own cancellation and shutdown remain lifespan-owned.
+
+Trace storage and retrieval must enforce authenticated team scoping at the query
+boundary, not through a client-supplied team ID alone. Internal operators need a
+separate explicit authorization path. No public retrieval API is proposed here.
+IDs should be opaque and unguessable but are correlation aids, not authorization
+tokens. Storage encryption, backup, retention and deletion requirements remain
+deployment decisions. Metric labels should be limited to fixed enums and a
+small controlled provider set; team, trace, request, attempt, model, prompt and
+cache IDs must not become labels.
+Restrict database files and backups to the service account and approved
+operators. Tenant filters must be applied before pagination, with cross-team
+tests; a trace ID alone grants no access. Administrative cross-team retrieval
+needs separate authorization and audit policy. Use only fixed sanitized
+diagnostic messages for storage errors, never SQL parameters or event payloads.
+
+## Proposed metric definitions
+
+All metrics below require an explicit observation window. Missing events and
+queue loss make persisted-event counts incomplete; in-process counters are also
+lost on restart. No latency or reliability benchmark has been measured.
+Persistence retries can duplicate events unless a stable `event_id` and unique
+store constraint are used. Deduplication reduces duplicate counts but cannot
+recover dropped events or missing terminal outcomes. Telemetry-derived totals,
+especially expenditure, are incomplete operational estimates and must not be
+reported as an authoritative invoice or financial ledger.
+
+| Metric | Numerator / unit and denominator or population |
+| --- | --- |
+| Total requests | One authenticated chat request at route admission; anonymous/auth failures are a separate ingress count. |
+| Successful requests | Request-final outcomes delivered successfully; success rate denominator is total admitted requests in the same window. |
+| Failed requests | Request-final failures, including protected rejection or terminal stream failure; failure rate uses total admitted requests. Cancellation/disconnection is a separate outcome, not silently success. |
+| Provider attempts | Actual adapter invocation starts only; per-request attempt average divides by admitted requests. Synthetic skips and circuit denials are excluded. |
+| Provider failures | Actual attempt outcomes normalized as provider failures; failure rate divides by completed actual attempts with known outcomes. Unknown/cancelled outcomes are reported separately. |
+| Retry count | Actual invocations with executor `retry=True`; divide by actual attempts or admitted requests only when the metric name states which. |
+| Fallback count | Actual invocations with executor `fallback=True`; same denominator rule as retry. |
+| Circuit outcomes | Counts of admitted, denied, probe, and completed permit decisions; denominator is circuit admission decisions, not provider attempts. |
+| Cache hits/misses | Eligible lookup outcomes; hit rate divides by eligible lookups. Bypasses and unavailable decisions are separate, not misses. |
+| Guardrail rejections | Requests rejected by each fixed input/output protection category; rate divides by requests reaching that specific guardrail boundary. |
+| Request latency | Monotonic ingress to final HTTP/SSE lifecycle outcome, including cache and protection; no duration is claimed for missing finals. |
+| Attempt latency | Monotonic actual adapter invocation start to its terminal outcome; excludes pre-invocation circuit and financial work. |
+| P50/P95 latency | Nearest-rank quantiles of known completed durations in the stated window and population; include sample count and distinguish request from attempt latency. |
+| Validated token usage | Sum of validated actual provider prompt/completion tokens from actual attempts; unknown usage contributes to unknown count, not zero. Cached historical usage is excluded. |
+| Accounted expenditure | Sum of confirmed ledger-settled incremental cost units in `10^-24` INR, from authoritative accounting evidence; held/uncertain liability is separate and must not be called expenditure. |
+| Unknown usage | Count of actual attempts requiring usage whose terminal validated usage is unavailable; divide by such attempts, not all requests. |
+| Queue depth | Current local enqueued event count and configured capacity per process; a gauge, not a rate. |
+| Dropped trace events | Local count by fixed reason: full, invalid, worker_unavailable, shutdown; divide by total submission attempts for drop rate. |
+| Persistence failures | Failed bounded write batches, with attempted batch count as denominator; count affected events separately to avoid treating a batch as one event. |
+
+## Proposed staged implementation roadmap
+
+Each stage preserves default-disabled accounting and guardrail bootstrap, adds
+deterministic tests, and distinguishes mocked integration from real Redis and
+live-provider evidence. Stage 6.1 is this architecture checkpoint only.
+
+| Stage | Dependency and acceptance target | Operational limit |
+| --- | --- | --- |
+| 6.2 Request correlation | Server-owned ingress/request/trace IDs, auth binding, SSE lifetime and cancellation tests; no trust in client IDs. | In-process context only. |
+| 6.3 Event contracts | Versioned immutable schema, enum and size validation, privacy and repr tests, executor evidence mapping. | No producer queue or persistence. |
+| 6.4 Bounded queue | Lifespan owner, nonblocking submission, full-queue drops, counter and shutdown tests. | Events remain volatile. |
+| 6.5 Persistence worker | Bounded batches/timeouts/drain, SQLite migration, retention and failure tests. | Local best-effort store; no multi-host durability. |
+| 6.6 Provider metrics | Trusted attempt/circuit/retry/fallback timing and denominator tests. | Static provider set; no performance claim. |
+| 6.7 Usage and expenditure | Validated usage and confirmed ledger outcome projection; unknown and cached semantics tests. | Ledger remains authoritative. |
+| 6.8 Cache and guardrail metrics | Fixed decision outcomes at protected boundaries and isolation tests. | No raw PII or cache keys. |
+| 6.9 Trace retrieval | Authenticated tenant filter, bounded pagination and retention tests. | Operator access and production storage policy unresolved. |
+| 6.10 Gateway integration | End-to-end JSON/SSE, cancellation, queue loss, worker failure, accounting independence and local Redis regression. | Live provider and deployment acceptance separate. |
+
+Before 6.2, obtain or confirm the original organizer statement, select retention
+and storage limits, and approve the exact event allowlist. None of the proposed
+contracts is a claim of completed Stage 6 functionality.
