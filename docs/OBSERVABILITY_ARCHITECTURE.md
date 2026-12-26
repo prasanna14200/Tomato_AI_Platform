@@ -4,11 +4,72 @@
 and a bounded queue. Stage 6.5 adds opt-in SQLite persistence and a worker;
 Stage 6.6 adds opt-in provider metrics and minimal provider event production.
 Stage 6.7 adds bounded provider token and modeled-expenditure telemetry.
+Stage 6.8 adds opt-in cache and guardrail decision metrics.
 No default runtime producer, public metrics endpoint or retrieval API exists.
 Stages 1–5 are accepted source-development checkpoints, not production evidence.
 The original hackathon problem statement and an authoritative Stage 6 substage
 roadmap were not found in this checkout. The sequence below is a project proposal,
 not an organizer requirement.
+
+## Stage 6.8 cache and guardrail decision metrics
+
+`DecisionMetrics` is an opt-in `create_app(decision_metrics=...)` dependency.
+Ordinary bootstrap does not activate it. One application lifespan claims an
+instance; a custom `ChatService` must carry that exact instance or `None` when
+disabled. Separate instances have independent counters. The gateway observes
+actual cache `get` calls, eligible `put` calls after revalidation, and actual
+topic, input PII, output PII and streaming-compatibility evaluations. Cache
+re-protection on a hit is an output guardrail observation. An input block stops
+before cache lookup and provider invocation. An eligible storage hit remains a
+lookup hit even if later output protection rejects the cached candidate.
+
+Cache operations are `lookup`, `write`, `invalidate` and `decision`. Lookup
+outcomes are `hit`, `miss`, `unsafe`, `error` and `cancelled`; write outcomes are
+`stored`, `error` and `cancelled`; invalidation outcomes are `invalidated`,
+`not_current`, `error` and `cancelled`. `decision/bypass` records an intentional
+absence of lookup, including ineligible, evaluation and streaming cases under
+an enabled gateway cache. Backend `unavailable` and uncertain mutations count
+as errors, not misses. The existing standalone invalidation method can be
+wrapped with `run_cache("invalidate", operation)`, but no gateway invalidation
+call exists yet. Thus gateway invalidation telemetry is currently inactive.
+
+Guardrail dimensions are `input_topic`, `input_pii`, `output_pii` and
+`streaming`. Fixed outcomes distinguish allowed, blocked, bypassed, error and
+cancelled; PII phases additionally distinguish redacted and count the number
+of validated findings. These count individual evaluations, so a request may
+create multiple observations. An evaluation error is distinct from a policy
+block. Aggregate metrics never use raw policy text or user-controlled labels.
+
+Cache hit rate is `lookup hits / (lookup hits + lookup misses)`, or `None` when
+the denominator is zero or either denominator counter reaches saturation.
+Bypass, unsafe evidence, errors and cancellations are separate and excluded.
+Bypass decisions do not create operation latency samples. P50/P95 operation
+latencies use nearest-rank order
+statistics over a count window of monotonic nanosecond observations, exposed
+in milliseconds. These are local observations, not performance benchmarks.
+The eight operation dimensions have 35 fixed outcome cells. Default bounds
+are 128 active operation leases, 128 retained latency samples per operation
+and 1024 total retained samples; configuration is bounded to 1024 active and
+2048 total retained samples. Counts saturate at signed 64-bit maximum.
+Snapshots are immutable. A one-use operation token rejects duplicate and
+foreign completion; invalid evidence does not consume valid ownership.
+Capacity exhaustion drops that observation and increments a bounded diagnostic.
+No historical token collection is retained after completion. This is not a
+permanent exactly-once delivery guarantee.
+
+Optional trace submission uses trusted bound correlation and existing version 1
+cache/guardrail event schemas with fixed sanitized outcomes. The guardrail
+schema adds fixed `redacted` and `bypassed` outcomes. Version 1 cache events do
+not distinguish write/invalidation or unsafe evidence. Those remain metric
+outcomes only; backend lookup errors map to `unavailable`. Cancellation is
+also metric-only because version 1 has no cancellation event outcome.
+Submission is
+nonblocking and independent of request behavior. It neither writes SQLite on
+the request path nor creates background tasks. Aggregate metrics have no team,
+request or trace labels. No prompt, completion, PII value, raw cache key or
+body, credential, tool argument or arbitrary exception string is retained.
+Cache hits generate no provider usage or expenditure, and financial savings
+are not inferred. Telemetry cannot change Redis accounting authority.
 
 ## Stage 6.4 bounded asynchronous trace queue
 

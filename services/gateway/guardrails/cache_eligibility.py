@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, Protocol
@@ -725,6 +725,8 @@ async def store_cache_population(
     population: CachePopulationEligibility,
     reuse: CacheReuseAssessment,
     resolver: CachePermissionResolver,
+    observer: Callable[[Callable[[], Awaitable[CacheWriteOutcome]]], Awaitable[CacheWriteOutcome]]
+    | None = None,
 ) -> CacheWriteOutcome:
     """Store only a population result issued by the standalone eligibility gate."""
     if (
@@ -743,12 +745,16 @@ async def store_cache_population(
         resolver=resolver,
     )
     try:
-        return await cache.put(
-            team=team,
-            identity=request_eligibility.identity,
-            target=request_eligibility.target,
-            entry=population.entry,
-        )
+
+        async def write() -> CacheWriteOutcome:
+            return await cache.put(
+                team=team,
+                identity=request_eligibility.identity,
+                target=request_eligibility.target,
+                entry=population.entry,
+            )
+
+        return await (observer(write) if observer is not None else write())
     except CacheStorageError:
         raise CacheEligibilityError("storage_failed") from None
 

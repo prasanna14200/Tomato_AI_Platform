@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import httpx
@@ -31,6 +32,9 @@ from services.gateway.guardrails.streaming_compatibility import (
     StreamingProtectionRequirement,
 )
 from services.gateway.main import create_app
+from services.gateway.observability.decision_metrics import DecisionMetrics
+from services.gateway.observability.events import parse_event
+from services.gateway.observability.queue import BoundedTraceQueue
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.models import RoutingPolicy
@@ -145,7 +149,9 @@ def integration(
     )
 
 
-async def app_and_key(integration_value, *, response_text="ok"):
+async def app_and_key(
+    integration_value, *, response_text="ok", decision_metrics=None, trace_queue=None
+):
     repository = InMemoryAuthRepository()
     await repository.create_team(TEAM)
     adapter = SyntheticAdapter(response_text=response_text)
@@ -160,6 +166,8 @@ async def app_and_key(integration_value, *, response_text="ok"):
         provider_registry=registry,
         team_defaults={TEAM.team_id: TARGET},
         guardrail_integration=integration_value,
+        decision_metrics=decision_metrics,
+        trace_queue=trace_queue,
     )
     return app, adapter, repository
 
@@ -186,6 +194,113 @@ async def test_blocked_input_prevents_provider_and_is_sanitized():
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "blocked_topic"
     assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_blocked_input_telemetry_precedes_cache_and_provider():
+    queue = BoundedTraceQueue()
+    metrics = DecisionMetrics(trace_queue=queue)
+    app, adapter, _ = await app_and_key(
+        integration(blocked_topics=("blocked synthetic phrase",)),
+        decision_metrics=metrics,
+        trace_queue=queue,
+    )
+    async with app.router.lifespan_context(app):
+        assert app.state.decision_metrics is metrics
+        issued = await app.state.auth_service.issue_key(TEAM.team_id)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {issued.reveal_for_delivery()}"},
+                json={
+                    "model": "gemini-model",
+                    "messages": [{"role": "user", "content": "blocked synthetic phrase"}],
+                },
+            )
+        lease = await asyncio.wait_for(queue.acquire(), timeout=1)
+        assert lease is not None
+        event = parse_event(lease.payload)
+        assert (event.event_type, event.phase, event.outcome) == (
+            "guardrail_decision",
+            "input",
+            "blocked_topic",
+        )
+        assert event.team_id == TEAM.team_id
+        assert event.request_id and event.trace_id
+        assert b"blocked synthetic phrase" not in lease.payload
+        assert queue.complete(lease)
+    assert response.status_code == 400
+    assert adapter.calls == []
+    snapshot = metrics.snapshot()
+    guardrail = {(kind, outcome): count for kind, outcome, count in snapshot.guardrail_outcomes}
+    assert guardrail[("input_topic", "blocked")] == 1
+    assert guardrail[("input_pii", "allowed")] == 0
+    assert all(count == 0 for _, _, count in snapshot.cache_outcomes)
+    assert app.state.decision_metrics is None
+
+
+@pytest.mark.asyncio
+async def test_input_and_output_redaction_telemetry_excludes_pii_values():
+    metrics = DecisionMetrics()
+    app, adapter, _ = await app_and_key(
+        integration(),
+        response_text="synthetic-output@example.test",
+        decision_metrics=metrics,
+    )
+    async with app.router.lifespan_context(app):
+        issued = await app.state.auth_service.issue_key(TEAM.team_id)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {issued.reveal_for_delivery()}"},
+                json={
+                    "model": "gemini-model",
+                    "messages": [{"role": "user", "content": "synthetic-input@example.test"}],
+                },
+            )
+    assert response.status_code == 200
+    assert len(adapter.calls) == 1
+    snapshot = metrics.snapshot()
+    guardrail = {(kind, outcome): count for kind, outcome, count in snapshot.guardrail_outcomes}
+    assert guardrail[("input_pii", "redacted")] == 1
+    assert guardrail[("output_pii", "redacted")] == 1
+    assert dict(snapshot.redaction_findings)["input_pii"] >= 1
+    assert dict(snapshot.redaction_findings)["output_pii"] >= 1
+    assert "synthetic-input@example.test" not in repr(snapshot)
+    assert "synthetic-output@example.test" not in repr(snapshot)
+
+
+@pytest.mark.asyncio
+async def test_output_rejection_telemetry_preserves_provider_expenditure_boundary():
+    metrics = DecisionMetrics()
+    app, adapter, _ = await app_and_key(
+        integration(pii_mode=PIIProtectionMode.REJECT),
+        response_text="synthetic-output@example.test",
+        decision_metrics=metrics,
+    )
+    async with app.router.lifespan_context(app):
+        issued = await app.state.auth_service.issue_key(TEAM.team_id)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {issued.reveal_for_delivery()}"},
+                json={
+                    "model": "gemini-model",
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+            )
+    assert response.status_code == 502
+    assert len(adapter.calls) == 1
+    guardrail = {
+        (kind, outcome): count for kind, outcome, count in metrics.snapshot().guardrail_outcomes
+    }
+    assert guardrail[("output_pii", "blocked")] == 1
 
 
 @pytest.mark.asyncio
@@ -366,6 +481,22 @@ async def test_custom_chat_service_cannot_bypass_enabled_integration():
             provider_registry=registry,
             chat_service=custom,
             guardrail_integration=integration(),
+        )
+
+
+def test_custom_chat_service_cannot_activate_unclaimed_decision_metrics():
+    registry = ProviderRegistry()
+    registry.register(SyntheticAdapter())
+    resolver = ModelResolver(registry, {TEAM.team_id: TARGET})
+    custom = ChatService(registry, resolver, decision_metrics=DecisionMetrics())
+    with pytest.raises(ValueError, match="application decision metrics"):
+        create_app(
+            settings=Settings(
+                _env_file=None,
+                api_key_pepper=SecretStr("synthetic-pepper-material-32-bytes-long"),
+            ),
+            provider_registry=registry,
+            chat_service=custom,
         )
 
 

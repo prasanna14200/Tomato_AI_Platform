@@ -252,9 +252,16 @@ class GuardrailDecisionEvent(TraceEventV1):
         _team(self.team_id, required=True)
         _check(type(self.phase) is str and self.phase in {"input", "output", "streaming"})
         allowed = {
-            "input": {"allowed", "blocked_topic", "pii_rejected", "unavailable"},
-            "output": {"allowed", "output_rejected", "unavailable"},
-            "streaming": {"allowed", "streaming_protection_unsupported", "unavailable"},
+            "input": {
+                "allowed",
+                "blocked_topic",
+                "pii_rejected",
+                "redacted",
+                "bypassed",
+                "unavailable",
+            },
+            "output": {"allowed", "output_rejected", "redacted", "bypassed", "unavailable"},
+            "streaming": {"allowed", "streaming_protection_unsupported", "bypassed", "unavailable"},
         }
         _check(type(self.outcome) is str and self.outcome in allowed[self.phase])
 

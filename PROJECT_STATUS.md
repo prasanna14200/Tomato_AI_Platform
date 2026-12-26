@@ -1,5 +1,30 @@
 # Project status
 
+## Stage 6.8 cache and guardrail telemetry (independent source review complete)
+- Added opt-in, application-owned `DecisionMetrics` at actual cache lookup/write
+  and input/output/streaming guardrail evaluation boundaries. Cache eligibility
+  bypasses are separate from misses. A cache hit records a storage lookup, even
+  when subsequent output re-protection rejects the cached candidate.
+- Added fixed outcome counters, bounded monotonic operation latency windows,
+  immutable snapshots and optional sanitized trace submission. No prompts,
+  completions, PII values, cache keys or arbitrary exception text are stored.
+- Independent review reproduced and corrected two metric interpretation defects:
+  bypass decisions no longer create synthetic operation latency, and a lookup
+  hit rate becomes unavailable when either denominator counter saturates.
+- Independent review also reproduced and closed a custom `ChatService`
+  composition gap that could activate an unclaimed metrics instance.
+- Unsafe cache evidence and cancellation are retained as distinct metric
+  outcomes rather than emitted as misleading version 1 `unavailable` traces.
+- `RedisCompletionCache.invalidate()` remains a standalone operation. The new
+  observer can wrap it, but the gateway has no invalidation call to instrument.
+  No public metrics endpoint, financial-savings estimate or Stage 6.9 behavior
+  is included. Focused decision, event, gateway, cache, guardrail, routing and
+  accounting tests passed 480/480; established Redis selectors passed 31/31
+  and cache/guardrail Redis selectors passed 19/19. The complete Redis-enabled
+  suite passed 1581 tests with one existing `StarletteDeprecationWarning`.
+  Redis `PING`, `pip check`, Ruff format
+  (250 files), Ruff lint and `git diff --check` passed.
+
 ## Stage 6.7 token and expenditure telemetry
 - Added opt-in process-local usage and modeled-expenditure telemetry to
   `ProviderMetrics`. Valid `TokenUsage` adds prompt/completion/total observations;

@@ -1,5 +1,35 @@
 # Architecture decisions
 
+## Stage 6.8 cache and guardrail telemetry
+
+- Observe actual cache `get`/`put` calls and actual topic, PII and streaming
+  evaluations. Count intentional bypasses separately. The cache hit-rate
+  denominator is storage hits plus misses; bypass, unsafe evidence and backend
+  errors are excluded. A zero denominator yields `None`.
+- Keep eight fixed operation dimensions and 35 fixed outcome cells. Retain at
+  most 128 active operations and 128 latency samples per operation by default;
+  total retained samples are at most 1024. Counters saturate at signed 64-bit
+  maximum. Duplicate, foreign and invalid completions cannot consume valid
+  operation ownership. Latency uses monotonic nanoseconds and nearest-rank
+  P50/P95 over the retained count window, not lifetime latency history. Bypass
+  decisions have no operation latency. The hit rate becomes unavailable if
+  either denominator counter reaches saturation.
+- Treat telemetry as optional. Classification, clock and queue failures do not
+  change cache/guardrail results or cancellation. Event submission requires
+  trusted bound team/request correlation, uses fixed sanitized outcomes and
+  does no synchronous SQLite I/O. Aggregate metrics have no tenant, request or
+  trace labels. This does not promise exactly-once telemetry or durable traces.
+- A custom `ChatService` must carry exactly the application's injected
+  `DecisionMetrics` instance, including the disabled `None` case. This prevents
+  an unclaimed metrics instance from entering an application through custom
+  service composition.
+- The gateway currently performs no cache invalidation. Its standalone cache
+  invalidation method may be wrapped by the observer; gateway invalidation
+  telemetry remains deferred until a real gateway invalidation path exists.
+  Version 1 traces omit unsafe cache evidence and cancellation rather than
+  calling either backend unavailability. Cache telemetry does not infer
+  financial savings or modify accounting.
+
 ## Stage 6.7 token and expenditure telemetry
 
 - Provider usage is accepted only as exact validated prompt, completion and

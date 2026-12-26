@@ -48,6 +48,11 @@ __all__ = [
     "ProviderMetricSeries",
     "ProviderMetricSnapshot",
     "ProviderMetrics",
+    "DecisionMetricConfig",
+    "DecisionMetricError",
+    "DecisionMetricSnapshot",
+    "DecisionMetrics",
+    "OperationLatencySnapshot",
     "UsageExpenditureSeries",
     "UsageExpenditureSnapshot",
     "UsageExpenditureSeries",
@@ -72,6 +77,16 @@ def __getattr__(name: str):
         from . import queue
 
         return getattr(queue, name)
+    if name in {
+        "DecisionMetricConfig",
+        "DecisionMetricError",
+        "DecisionMetricSnapshot",
+        "DecisionMetrics",
+        "OperationLatencySnapshot",
+    }:
+        from . import decision_metrics
+
+        return getattr(decision_metrics, name)
     if name in {
         "ProviderMetricConfig",
         "ProviderMetricError",

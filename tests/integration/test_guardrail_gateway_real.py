@@ -24,7 +24,7 @@ from services.gateway.guardrails.cache_eligibility import (
     StaticCachePermissionResolver,
 )
 from services.gateway.guardrails.cache_identity import PromptIdentity
-from services.gateway.guardrails.cache_storage import RedisCompletionCache
+from services.gateway.guardrails.cache_storage import CacheReadOutcome, RedisCompletionCache
 from services.gateway.guardrails.integration import (
     GuardrailGatewayIntegration,
     StaticCacheReuseResolver,
@@ -45,6 +45,7 @@ from services.gateway.guardrails.streaming_compatibility import (
 )
 from services.gateway.main import create_app
 from services.gateway.observability.correlation import current_correlation
+from services.gateway.observability.decision_metrics import DecisionMetrics
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.errors import ProviderServerError
 from services.gateway.providers.registry import ProviderRegistry
@@ -265,6 +266,7 @@ async def test_actual_redis_guardrail_cache_miss_then_hit():
     await repository.create_team(Team(TEAM.team_id, "Synthetic team"))
     resolver = ModelResolver(registry, {TEAM.team_id: TARGET})
     integration = _real_integration(foundation)
+    decision_metrics = DecisionMetrics()
     service = ChatService(
         registry,
         resolver,
@@ -274,6 +276,7 @@ async def test_actual_redis_guardrail_cache_miss_then_hit():
         auth_repository=repository,
         strict_routing=True,
         guardrail_integration=integration,
+        decision_metrics=decision_metrics,
     )
     request = ChatCompletionRequest.model_validate(
         {
@@ -290,6 +293,15 @@ async def test_actual_redis_guardrail_cache_miss_then_hit():
         second = await service.complete(request, team=TEAM)
         assert second.choices[0].message.content == "synthetic result"
         assert adapter.calls == 1
+        snapshot = decision_metrics.snapshot()
+        cache = {(kind, outcome): count for kind, outcome, count in snapshot.cache_outcomes}
+        assert (cache[("lookup", "miss")], cache[("lookup", "hit")]) == (1, 1)
+        assert cache[("write", "stored")] == 1
+        assert snapshot.cache_lookup_hit_rate == 0.5
+        guardrail = {(kind, outcome): count for kind, outcome, count in snapshot.guardrail_outcomes}
+        assert guardrail[("input_topic", "allowed")] == 2
+        assert guardrail[("input_pii", "allowed")] == 2
+        assert guardrail[("output_pii", "allowed")] == 2
     finally:
         await foundation.aclose()
 
@@ -316,6 +328,7 @@ async def _test_service(
     team=TEAM,
     integration=None,
     execution_policy=None,
+    decision_metrics=None,
 ):
     registry = ProviderRegistry()
     for adapter in adapters:
@@ -370,6 +383,7 @@ async def _test_service(
         auth_repository=repository,
         strict_routing=True,
         guardrail_integration=integration,
+        decision_metrics=decision_metrics,
     )
     return service, repository, budget, accounting, registry, policies, profiles, eligibility
 
@@ -682,11 +696,13 @@ async def test_actual_redis_evaluation_bypass_keeps_accounting():
     team = AuthenticatedTeam("team_eval", "Evaluation team", "key_eval")
     adapter = SyntheticAdapter()
     integration = _real_integration(foundation, team_id=team.team_id, reuse="evaluation")
+    decision_metrics = DecisionMetrics()
     service, _, budget, _, _, _, _, _ = await _test_service(
         foundation,
         adapters=[adapter],
         team=team,
         integration=integration,
+        decision_metrics=decision_metrics,
     )
     request = ChatCompletionRequest.model_validate(
         {
@@ -702,6 +718,12 @@ async def test_actual_redis_evaluation_bypass_keeps_accounting():
         assert state.held_units == 0
         assert state.settled_units > 0
         assert len([name for name in records if name.startswith("a:")]) == 1
+        cache_outcomes = {
+            (kind, outcome): count
+            for kind, outcome, count in decision_metrics.snapshot().cache_outcomes
+        }
+        assert cache_outcomes[("decision", "bypass")] == 1
+        assert cache_outcomes[("lookup", "miss")] == 0
     finally:
         await foundation.aclose()
 
@@ -720,11 +742,13 @@ async def test_actual_redis_compatible_streaming_keeps_accounting_and_bypasses_c
         team_id=team.team_id,
         streaming_output="not_required",
     )
+    decision_metrics = DecisionMetrics()
     service, _, budget, _, _, _, _, _ = await _test_service(
         foundation,
         adapters=[adapter],
         team=team,
         integration=integration,
+        decision_metrics=decision_metrics,
     )
     request = ChatCompletionRequest.model_validate(
         {
@@ -742,6 +766,17 @@ async def test_actual_redis_compatible_streaming_keeps_accounting_and_bypasses_c
         assert state.held_units == 0
         assert state.settled_units > 0
         assert len([name for name in records if name.startswith("a:")]) == 1
+        cache_outcomes = {
+            (kind, outcome): count
+            for kind, outcome, count in decision_metrics.snapshot().cache_outcomes
+        }
+        assert cache_outcomes[("decision", "bypass")] == 1
+        assert cache_outcomes[("lookup", "miss")] == 0
+        guardrail_outcomes = {
+            (kind, outcome): count
+            for kind, outcome, count in decision_metrics.snapshot().guardrail_outcomes
+        }
+        assert guardrail_outcomes[("streaming", "allowed")] == 1
     finally:
         await foundation.aclose()
 
@@ -755,6 +790,7 @@ async def test_actual_redis_cache_storage_failure_keeps_settlement(monkeypatch):
     await foundation.check_connectivity()
     team = AuthenticatedTeam("team_cache_failure", "Cache failure team", "key_cache_failure")
     adapter = SyntheticAdapter()
+    decision_metrics = DecisionMetrics()
     integration = _real_integration(foundation, team_id=team.team_id)
 
     async def uncertain_put(**_kwargs):
@@ -768,6 +804,7 @@ async def test_actual_redis_cache_storage_failure_keeps_settlement(monkeypatch):
         adapters=[adapter],
         team=team,
         integration=integration,
+        decision_metrics=decision_metrics,
     )
     request = ChatCompletionRequest.model_validate(
         {
@@ -783,6 +820,61 @@ async def test_actual_redis_cache_storage_failure_keeps_settlement(monkeypatch):
         assert state.held_units == 0
         assert state.settled_units > 0
         assert len([name for name in records if name.startswith("a:")]) == 1
+        outcomes = {
+            (kind, outcome): count
+            for kind, outcome, count in decision_metrics.snapshot().cache_outcomes
+        }
+        assert outcomes[("write", "error")] == 1
+        assert outcomes[("write", "stored")] == 0
+    finally:
+        await foundation.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "reason", "metric_outcome"),
+    [
+        ("unavailable", "redis_timeout", "error"),
+        ("unsafe", "invalid_entry", "unsafe"),
+    ],
+)
+async def test_cache_lookup_nonhits_keep_distinct_metrics_and_accounting(
+    monkeypatch, status, reason, metric_outcome
+):
+    if os.getenv("RUN_REDIS_INTEGRATION") != "1":
+        pytest.skip("actual Redis integration requires RUN_REDIS_INTEGRATION=1")
+    foundation = _test_foundation(f"tomato:test:v1:guardrail_nonhit_{uuid.uuid4().hex}")
+    await foundation.check_connectivity()
+    adapter = SyntheticAdapter()
+    decision_metrics = DecisionMetrics()
+    integration = _real_integration(foundation)
+
+    async def nonhit_get(_self, **_kwargs):
+        return CacheReadOutcome(status, reason, None)
+
+    monkeypatch.setattr(RedisCompletionCache, "get", nonhit_get)
+    service, _, budget, _, _, _, _, _ = await _test_service(
+        foundation,
+        adapters=[adapter],
+        integration=integration,
+        decision_metrics=decision_metrics,
+    )
+    request = ChatCompletionRequest.model_validate(
+        {"model": "gemini-model", "messages": [{"role": "user", "content": "synthetic request"}]}
+    )
+    try:
+        result = await service.complete(request, team=TEAM)
+        assert result.choices[0].message.content == "synthetic result"
+        assert adapter.calls == 1
+        outcomes = {
+            (kind, outcome): count
+            for kind, outcome, count in decision_metrics.snapshot().cache_outcomes
+        }
+        assert outcomes[("lookup", metric_outcome)] == 1
+        assert outcomes[("lookup", "miss")] == 0
+        assert decision_metrics.snapshot().cache_lookup_hit_rate is None
+        state, _ = await budget._read(TEAM.team_id)
+        assert state.settled_units > 0
     finally:
         await foundation.aclose()
 

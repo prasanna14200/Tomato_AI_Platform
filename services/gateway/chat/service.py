@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from decimal import Decimal
 
 from services.gateway.api.schemas import (
@@ -26,6 +26,7 @@ from services.gateway.guardrails.output import protect_response
 from services.gateway.guardrails.pii import StaticPIIProtectionPolicyResolver, protect_request
 from services.gateway.guardrails.policy import StaticGuardrailPolicyResolver
 from services.gateway.guardrails.streaming_compatibility import evaluate_streaming_compatibility
+from services.gateway.observability.decision_metrics import DecisionMetrics
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.chaos import ChaosDirective, ChaosEvidence
 from services.gateway.routing.estimator import estimate_tokens
@@ -67,6 +68,7 @@ class ChatService:
         auth_repository: AuthRepository | None = None,
         strict_routing: bool = False,
         guardrail_integration: GuardrailGatewayIntegration | None = None,
+        decision_metrics: DecisionMetrics | None = None,
     ) -> None:
         self._registry = registry
         self._resolver = resolver
@@ -76,6 +78,9 @@ class ChatService:
         self._auth_repository = auth_repository
         self._strict_routing = strict_routing
         self._guardrail_integration = guardrail_integration
+        if decision_metrics is not None and type(decision_metrics) is not DecisionMetrics:
+            raise ValueError("invalid decision metrics")
+        self._decision_metrics = decision_metrics
         if strict_routing and any(
             item is None for item in (policies, discovery, executor, auth_repository)
         ):
@@ -84,6 +89,30 @@ class ChatService:
             if not isinstance(guardrail_integration, GuardrailGatewayIntegration):
                 raise ValueError("invalid guardrail integration")
 
+    async def _observe_cache(self, kind: str, operation: Callable[[], Awaitable[object]]):
+        metrics = getattr(self, "_decision_metrics", None)
+        return await (metrics.run_cache(kind, operation) if metrics is not None else operation())
+
+    async def _observe_guardrail(self, kind: str, operation: Callable[[], Awaitable[object]]):
+        metrics = getattr(self, "_decision_metrics", None)
+        return await (
+            metrics.run_guardrail(kind, operation) if metrics is not None else operation()
+        )
+
+    def _cache_bypass(self) -> None:
+        if getattr(self, "_decision_metrics", None) is not None:
+            try:
+                self._decision_metrics.bypass_cache()
+            except Exception:
+                _logger.error("Cache telemetry failed; internal_error")
+
+    def _guardrail_bypass(self, kind: str) -> None:
+        if getattr(self, "_decision_metrics", None) is not None:
+            try:
+                self._decision_metrics.bypass_guardrail(kind)
+            except Exception:
+                _logger.error("Guardrail telemetry failed; internal_error")
+
     async def _prepare_effective_request(
         self,
         request: ChatCompletionRequest,
@@ -91,6 +120,8 @@ class ChatService:
     ) -> tuple[ChatCompletionRequest, object, object, object, object]:
         integration = self._guardrail_integration
         if integration is None:
+            self._guardrail_bypass("input_topic")
+            self._guardrail_bypass("input_pii")
             return request, None, None, None, None
 
         try:
@@ -109,10 +140,13 @@ class ChatService:
             raise GuardrailPolicyFailureError
 
         try:
-            guardrail_decision = await evaluate_input_guardrails(
-                team=team,
-                request=request,
-                resolver=StaticGuardrailPolicyResolver({team.team_id: guardrail_policy}),
+            guardrail_decision = await self._observe_guardrail(
+                "input_topic",
+                lambda: evaluate_input_guardrails(
+                    team=team,
+                    request=request,
+                    resolver=StaticGuardrailPolicyResolver({team.team_id: guardrail_policy}),
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -139,10 +173,13 @@ class ChatService:
             raise GuardrailPolicyFailureError
 
         try:
-            pii_result = await protect_request(
-                team=team,
-                request=request,
-                resolver=StaticPIIProtectionPolicyResolver({team.team_id: input_pii_policy}),
+            pii_result = await self._observe_guardrail(
+                "input_pii",
+                lambda: protect_request(
+                    team=team,
+                    request=request,
+                    resolver=StaticPIIProtectionPolicyResolver({team.team_id: input_pii_policy}),
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -241,12 +278,16 @@ class ChatService:
     ) -> object | None:
         integration = self._guardrail_integration
         if integration is None:
+            self._guardrail_bypass("streaming")
             return None
         try:
-            decision = await evaluate_streaming_compatibility(
-                team=team,
-                request=request,
-                resolver=integration.streaming_resolver,
+            decision = await self._observe_guardrail(
+                "streaming",
+                lambda: evaluate_streaming_compatibility(
+                    team=team,
+                    request=request,
+                    resolver=integration.streaming_resolver,
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -325,11 +366,14 @@ class ChatService:
         if integration is None or not integration.cache_enabled or eligibility is None:
             return None
         try:
-            read = await integration.cache.get(
-                team=team,
-                identity=eligibility.identity,
-                target=eligibility.target,
-                output_policy=eligibility.output_policy,
+            read = await self._observe_cache(
+                "lookup",
+                lambda: integration.cache.get(
+                    team=team,
+                    identity=eligibility.identity,
+                    target=eligibility.target,
+                    output_policy=eligibility.output_policy,
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -338,12 +382,15 @@ class ChatService:
         if type(read) is not CacheReadOutcome or read.status != "hit" or read.entry is None:
             return None
         try:
-            protected = await reprotect_cache_candidate(
-                team=team,
-                eligibility=eligibility,
-                reuse=reuse,
-                candidate=read.entry,
-                resolver=integration.cache_permission_resolver,
+            protected = await self._observe_guardrail(
+                "output_pii",
+                lambda: reprotect_cache_candidate(
+                    team=team,
+                    eligibility=eligibility,
+                    reuse=reuse,
+                    candidate=read.entry,
+                    resolver=integration.cache_permission_resolver,
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -407,6 +454,11 @@ class ChatService:
                 population=population,
                 reuse=reuse,
                 resolver=integration.cache_permission_resolver,
+                observer=(
+                    (lambda operation: self._observe_cache("write", operation))
+                    if getattr(self, "_decision_metrics", None) is not None
+                    else None
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -440,6 +492,7 @@ class ChatService:
 
         reuse = prompt = None
         eligibility = None
+        cache_lookup_attempted = False
         if prepared is not None and pii_result is not None:
             reuse, prompt = await self._cache_context(effective, team)
             if reuse is not None and prompt is not None:
@@ -458,6 +511,7 @@ class ChatService:
                         prompt=prompt,
                     )
                     if eligibility is not None:
+                        cache_lookup_attempted = True
                         cached = await self._try_cache_hit(
                             team=team,
                             eligibility=eligibility,
@@ -465,6 +519,13 @@ class ChatService:
                         )
                         if cached is not None:
                             return cached
+
+        if (
+            self._guardrail_integration is not None
+            and self._guardrail_integration.cache_enabled
+            and not cache_lookup_attempted
+        ):
+            self._cache_bypass()
 
         if prepared is not None:
             execution_request, plan = prepared
@@ -483,11 +544,16 @@ class ChatService:
                 on_execution(result.attempts, result.synthetic_failures)
             try:
                 protected = (
-                    await protect_response(
-                        team=team,
-                        request=effective,
-                        response=result.response,
-                        resolver=StaticPIIProtectionPolicyResolver({team.team_id: output_policy}),
+                    await self._observe_guardrail(
+                        "output_pii",
+                        lambda: protect_response(
+                            team=team,
+                            request=effective,
+                            response=result.response,
+                            resolver=StaticPIIProtectionPolicyResolver(
+                                {team.team_id: output_policy}
+                            ),
+                        ),
                     )
                     if output_policy is not None
                     else None
@@ -534,11 +600,14 @@ class ChatService:
         response = await adapter.complete(effective, model=target.model)
         if output_policy is not None:
             try:
-                protected = await protect_response(
-                    team=team,
-                    request=effective,
-                    response=response,
-                    resolver=StaticPIIProtectionPolicyResolver({team.team_id: output_policy}),
+                protected = await self._observe_guardrail(
+                    "output_pii",
+                    lambda: protect_response(
+                        team=team,
+                        request=effective,
+                        response=response,
+                        resolver=StaticPIIProtectionPolicyResolver({team.team_id: output_policy}),
+                    ),
                 )
             except asyncio.CancelledError:
                 raise
@@ -572,6 +641,9 @@ class ChatService:
             _output_policy,
             _guardrail_policy,
         ) = await self._prepare_effective_request(request, team)
+        if self._guardrail_integration is not None and self._guardrail_integration.cache_enabled:
+            self._cache_bypass()
+        self._guardrail_bypass("output_pii")
         await self._evaluate_streaming(effective, team)
         prepared = await self._plan(effective, team)
         if prepared is not None:

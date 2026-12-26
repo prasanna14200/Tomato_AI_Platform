@@ -39,6 +39,7 @@ from services.gateway.observability.correlation import (
     enter_correlation,
     exit_correlation,
 )
+from services.gateway.observability.decision_metrics import DecisionMetrics
 from services.gateway.observability.metrics import ProviderMetrics
 from services.gateway.observability.persistence import (
     SQLiteTraceStore,
@@ -180,6 +181,7 @@ def create_app(
     trace_store: SQLiteTraceStore | None = None,
     trace_persistence_worker: TracePersistenceWorker | None = None,
     provider_metrics: ProviderMetrics | None = None,
+    decision_metrics: DecisionMetrics | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -253,6 +255,14 @@ def create_app(
         raise ValueError("trace persistence worker must be a TracePersistenceWorker")
     if provider_metrics is not None and type(provider_metrics) is not ProviderMetrics:
         raise ValueError("provider metrics must be a trusted ProviderMetrics")
+    if decision_metrics is not None and type(decision_metrics) is not DecisionMetrics:
+        raise ValueError("decision metrics must be a trusted DecisionMetrics")
+    if (
+        decision_metrics is not None
+        and decision_metrics.trace_queue is not None
+        and decision_metrics.trace_queue is not trace_queue
+    ):
+        raise ValueError("decision metrics queue must match application trace queue")
     if (
         provider_metrics is not None
         and provider_metrics.trace_queue is not None
@@ -300,6 +310,8 @@ def create_app(
             getattr(chat_service._executor, "_provider_metrics", None) is not provider_metrics
         ):
             raise ValueError("custom ChatService must use the application provider metrics")
+        if getattr(chat_service, "_decision_metrics", None) is not decision_metrics:
+            raise ValueError("custom ChatService must use application decision metrics")
 
     trace_owner_token = object()
 
@@ -318,6 +330,8 @@ def create_app(
                 claimed_trace_queue = True
             if provider_metrics is not None:
                 provider_metrics.claim_application(trace_owner_token)
+            if decision_metrics is not None:
+                decision_metrics.claim_application(trace_owner_token)
             if client is None:
                 client = (client_factory or _new_client)()
             if not isinstance(client, httpx.AsyncClient):
@@ -434,6 +448,7 @@ def create_app(
                 auth_repository=repository,
                 strict_routing=strict_routing,
                 guardrail_integration=guardrail_integration,
+                decision_metrics=decision_metrics,
             )
             application.state.http_client = client
             application.state.auth_repository = repository
@@ -448,6 +463,7 @@ def create_app(
             application.state.circuit_breaker = breaker
             application.state.resilience_executor = executor
             application.state.provider_metrics = provider_metrics
+            application.state.decision_metrics = decision_metrics
             application.state.enable_eval_hooks = configuration.enable_eval_hooks
             application.state.evaluation_routing_policy = evaluation_routing_policy
             application.state.legacy_eval_compat = legacy_eval_compat
@@ -563,6 +579,7 @@ def create_app(
             application.state.trace_store = None
             application.state.trace_persistence_worker = None
             application.state.provider_metrics = None
+            application.state.decision_metrics = None
             application.state.redis_foundation = None
             if trace_queue is not None and claimed_trace_queue:
                 trace_queue.close()
