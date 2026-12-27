@@ -1,0 +1,37 @@
+services:
+  gateway:
+    build: .
+    image: tomato-stage10:${TOMATO_IMAGE_TAG:-local}
+    env_file:
+      - path: ${TOMATO_ENV_FILE:-.env}
+        required: true
+    environment:
+      ENABLE_EVAL_HOOKS: "false"
+      ENABLE_REDIS_FOUNDATION: "true"
+      REDIS_URL: redis://accounting-redis:6379/0
+    ports:
+      - "127.0.0.1:${TOMATO_HOST_PORT:-8000}:8000"
+    depends_on:
+      accounting-redis:
+        condition: service_healthy
+    init: true
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 128
+    stop_grace_period: 35s
+    restart: unless-stopped
+  accounting-redis:
+    image: redis:7.4.12-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 256m
+    pids_limit: 64
+    volumes:
+      - accounting_redis_data:/data
+    restart: unless-stopped
+volumes:
+  accounting_redis_data:

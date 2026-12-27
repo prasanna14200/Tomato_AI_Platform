@@ -1,0 +1,29 @@
+# Include inside nginx's http context after replacing domain, certificate paths and organizer IP.
+server {
+    listen 80;
+    server_name tomato.example;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name tomato.example;
+    ssl_certificate /etc/letsencrypt/live/tomato.example/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/tomato.example/privkey.pem;
+    client_max_body_size 1m;
+
+    location = /api/eval/team {
+        allow 192.0.2.10/32; # Replace with the trusted organizer source IP.
+        deny all;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;
+    }
+}
