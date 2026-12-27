@@ -28,7 +28,22 @@ from agents.refund.contracts import (
     validate_request_order,
 )
 from agents.refund.eligibility import evaluate_refund_eligibility
+from agents.refund.execution import (
+    MAX_REFUND_RECORDS,
+    ExecutionFailureCode,
+    RefundExecutionEngine,
+    RefundExecutionResult,
+    RefundExecutionStatus,
+    RefundExecutionView,
+    RefundInfrastructureError,
+)
 from agents.refund.fixtures import build_synthetic_order_fixtures
+from agents.refund.idempotency import (
+    MAX_IDEMPOTENCY_RECORDS,
+    IdempotencyCapacityError,
+    IdempotencyOutcome,
+    RefundIdempotencyStore,
+)
 from agents.refund.money import (
     CURRENCY_INR,
     MAX_PAISE,
@@ -37,6 +52,7 @@ from agents.refund.money import (
     RefundContractError,
     money_from_inr_decimal,
 )
+from agents.refund.orchestrator import RefundOrchestrator
 from agents.refund.repository import (
     MAX_ORDER_SNAPSHOTS,
     OrderRepositoryError,
@@ -56,11 +72,16 @@ __all__ = [
     "CustomerId",
     "DecisionOutcome",
     "DecisionReason",
+    "ExecutionFailureCode",
     "IDEMPOTENCY_KEY_MAX_LENGTH",
     "IDEMPOTENCY_KEY_MAX_UTF8_BYTES",
+    "MAX_IDEMPOTENCY_RECORDS",
     "IdempotencyKey",
+    "IdempotencyCapacityError",
+    "IdempotencyOutcome",
     "MAX_ORDER_SNAPSHOTS",
     "MAX_PAISE",
+    "MAX_REFUND_RECORDS",
     "Money",
     "OrderId",
     "OrderRepositoryError",
@@ -72,6 +93,13 @@ __all__ = [
     "PARTY_IDENTITY_MAX_UTF8_BYTES",
     "RefundContractError",
     "RefundDecision",
+    "RefundExecutionEngine",
+    "RefundExecutionResult",
+    "RefundExecutionStatus",
+    "RefundExecutionView",
+    "RefundInfrastructureError",
+    "RefundIdempotencyStore",
+    "RefundOrchestrator",
     "RefundId",
     "RefundRecord",
     "RefundRequest",
