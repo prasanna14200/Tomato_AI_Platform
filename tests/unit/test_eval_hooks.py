@@ -2,11 +2,13 @@
 
 import asyncio
 from dataclasses import FrozenInstanceError
+from decimal import Decimal
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
+from services.gateway.accounting.budget import BudgetAttemptAccounting
 from services.gateway.api.eval_hooks import (
     EvaluationPolicy,
     EvaluationPolicyStore,
@@ -19,11 +21,12 @@ from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.main import create_app
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.registry import ProviderRegistry
-from services.gateway.routing.models import RoutingPolicy
+from services.gateway.routing.models import ModelProfile, RoutingPolicy
 from shared.config import Settings
 from tests.support_redis import ProvisioningRedis
 
 PEPPER = SecretStr("synthetic-pepper-material-32-bytes-long")
+ADMIN_KEY = SecretStr("synthetic-admin-provisioning-key")
 MARKER = "synthetic-sensitive-evaluation-marker"
 
 
@@ -85,6 +88,9 @@ def setup(
     routed=False,
     redis_enabled=True,
     redis_instance=None,
+    admin_api_key=ADMIN_KEY,
+    accounting_enabled=False,
+    model_profiles=None,
 ):
     registry = ProviderRegistry()
     gemini = FakeAdapter("gemini", "gemini-model")
@@ -92,6 +98,22 @@ def setup(
     if providers:
         registry.register(groq)
         registry.register(gemini)
+    gemini_target = ResolvedTarget("gemini", "gemini-model")
+    if accounting_enabled and model_profiles is None:
+        model_profiles = {
+            gemini_target: ModelProfile(
+                gemini_target,
+                Decimal("1"),
+                Decimal("1"),
+                metadata_provenance="synthetic-accounting-test",
+            ),
+            ResolvedTarget("groq", "groq-model"): ModelProfile(
+                ResolvedTarget("groq", "groq-model"),
+                Decimal("1"),
+                Decimal("1"),
+                metadata_provenance="synthetic-accounting-test",
+            ),
+        }
     repository = repository if repository is not None else InMemoryAuthRepository()
     redis_client = (
         (redis_instance if redis_instance is not None else ProvisioningRedis())
@@ -103,7 +125,9 @@ def setup(
             _env_file=None,
             enable_eval_hooks=enabled,
             api_key_pepper=pepper,
+            admin_api_key=admin_api_key,
             enable_redis_foundation=redis_enabled,
+            enable_accounting_enforcement=accounting_enabled,
             redis_url=(SecretStr("redis://127.0.0.1:6379/0") if redis_enabled else None),
         ),
         redis_client=redis_client,
@@ -111,14 +135,83 @@ def setup(
         evaluation_routing_policy=RoutingPolicy("cheapest") if routed else None,
         auth_repository=repository,
         provider_registry=registry,
-        eval_default_target=ResolvedTarget("gemini", "gemini-model") if target else None,
+        eval_default_target=gemini_target if target else None,
+        model_profiles=model_profiles,
     )
     app.state.provisioning_redis = redis_client
     return app, repository, gemini, groq
 
 
-async def client_for(app):
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+async def client_for(app, *, admin_key=ADMIN_KEY):
+    headers = (
+        {"Authorization": f"Bearer {admin_key.get_secret_value()}"}
+        if isinstance(admin_key, SecretStr)
+        else None
+    )
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers
+    )
+
+
+@pytest.mark.asyncio
+async def test_evaluation_team_provisioning_rejects_missing_or_invalid_admin_bearer():
+    app, repository, _, _ = setup()
+    async with app.router.lifespan_context(app):
+        async with await client_for(app, admin_key=None) as client:
+            missing = await client.post("/api/eval/team", json={})
+            invalid = await client.post(
+                "/api/eval/team",
+                json={},
+                headers={"Authorization": "Bearer invalid-admin-key"},
+            )
+        assert missing.status_code == 401
+        assert invalid.status_code == 401
+        assert missing.headers["www-authenticate"] == "Bearer"
+        assert repository._teams == {}
+
+    unconfigured_app, unconfigured_repository, _, _ = setup(admin_api_key=None)
+    async with unconfigured_app.router.lifespan_context(unconfigured_app):
+        async with await client_for(unconfigured_app) as client:
+            response = await client.post("/api/eval/team", json={})
+        assert response.status_code == 401
+        assert unconfigured_repository._teams == {}
+
+
+@pytest.mark.asyncio
+async def test_evaluation_team_provisioning_accepts_admin_bearer():
+    app, repository, _, _ = setup()
+    async with app.router.lifespan_context(app):
+        async with await client_for(app) as client:
+            provisioned = await client.post("/api/eval/team", json={})
+        assert provisioned.status_code == 200
+        assert provisioned.headers["cache-control"] == "no-store"
+        assert provisioned.json()["api_key"].startswith("tomato_")
+        assert len(repository._teams) == 1
+
+
+@pytest.mark.asyncio
+async def test_environment_accounting_enforcement_wires_redis_budget_and_rpm():
+    app, _, _, _ = setup(accounting_enabled=True, routed=True)
+    async with app.router.lifespan_context(app):
+        assert app.state.accounting_enforcement_active is True
+        assert type(app.state.resilience_executor._accounting) is BudgetAttemptAccounting
+        assert app.state.accounting_eligibility(
+            ResolvedTarget("gemini", "gemini-model")
+        ) is True
+        assert app.state.rate_limit_service is not None
+        assert app.state.rpm_policy_resolver is None
+        assert type(app.state.eval_policy_store) is EvaluationPolicyStore
+
+
+def test_environment_accounting_rejects_missing_verified_price_profiles():
+    target = ResolvedTarget("gemini", "gemini-model")
+    with pytest.raises(ValueError, match="positive, provenance-backed prices"):
+        setup(
+            accounting_enabled=True,
+            model_profiles={
+                target: ModelProfile(target, metadata_provenance="synthetic-unpriced-test")
+            },
+        )
 
 
 @pytest.mark.asyncio
@@ -364,7 +457,11 @@ async def test_policy_store_failure_rolls_back_and_hides_sensitive_exception(mon
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
             base_url="http://test",
         ) as client:
-            result = await client.post("/api/eval/team", json={})
+            result = await client.post(
+                "/api/eval/team",
+                json={},
+                headers={"Authorization": f"Bearer {ADMIN_KEY.get_secret_value()}"},
+            )
         assert result.status_code == 500
         assert MARKER not in result.text and MARKER not in caplog.text
         assert all(not team.active for team in repository._teams.values())
@@ -569,7 +666,11 @@ async def test_rollback_failure_preserves_original_error_and_safe_log(monkeypatc
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
             base_url="http://test",
         ) as client:
-            result = await client.post("/api/eval/team", json={})
+            result = await client.post(
+                "/api/eval/team",
+                json={},
+                headers={"Authorization": f"Bearer {ADMIN_KEY.get_secret_value()}"},
+            )
         assert result.status_code == 500
         assert MARKER not in result.text and MARKER not in caplog.text
         assert "Evaluation team disable failed; internal_error" in caplog.text
@@ -634,7 +735,11 @@ async def test_known_undelivered_key_revoked_if_team_disable_fails(monkeypatch, 
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
             base_url="http://test",
         ) as client:
-            result = await client.post("/api/eval/team", json={})
+            result = await client.post(
+                "/api/eval/team",
+                json={},
+                headers={"Authorization": f"Bearer {ADMIN_KEY.get_secret_value()}"},
+            )
         assert result.status_code == 500
         assert MARKER not in result.text and MARKER not in caplog.text
         assert len(repository._keys) == 1
@@ -674,7 +779,10 @@ async def test_send_cancellation_before_credential_body_invalidates_team(routed)
         "raw_path": b"/api/eval/team",
         "query_string": b"",
         "root_path": "",
-        "headers": [(b"content-type", b"application/json")],
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"authorization", f"Bearer {ADMIN_KEY.get_secret_value()}".encode("ascii")),
+        ],
         "server": ("test", 80),
         "client": ("test", 123),
     }

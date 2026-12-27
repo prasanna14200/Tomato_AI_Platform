@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     redis_operation_timeout_seconds: str = "2"
     redis_max_connections: str = "16"
     redis_accounting_namespace: str = "tomato:m3:v1"
+    enable_accounting_enforcement: bool = False
     gemini_api_key: SecretStr | None = None
     gemini_model: str | None = None
     gemini_model_capabilities_json: str | None = None

@@ -1,16 +1,16 @@
 # M3 budget and rate-limiting architecture (Stage 4.1 proposal)
 
-**Status:** Stages 4.2–4.8 provide Redis infrastructure, per-key RPM admission, exact modeled attempt-cost arithmetic, team-budget and provider-attempt lifecycles, usage reconciliation, and executor-level streaming accounting. Stage 4.9 provisions evaluation policy and initializes team budget state before credential delivery. Stage 4.10 adds opt-in authenticated chat RPM admission and request-time budget enforcement; normal public enforcement remains disabled by default. This document retains historical Stage 4.1 proposal sections below.
+**Status:** Stages 4.2–4.8 provide Redis infrastructure, per-key RPM admission, exact modeled attempt-cost arithmetic, team-budget and provider-attempt lifecycles, usage reconciliation, and executor-level streaming accounting. Stage 4.9 provisions evaluation policy and initializes team budget state before credential delivery. Stage 4.10 wires the existing accounting path behind `ENABLE_ACCOUNTING_ENFORCEMENT=true`; default enforcement remains disabled and requires Redis, a trusted RPM policy source, and positive provenance-backed prices. This document retains historical Stage 4.1 proposal sections below.
 
 ## Stage 4.10 source integration boundary
 
-Stage 4.10 source integration composes the existing RPM, budget and attempt-accounting primitives with the authenticated chat route through trusted injected dependencies. It does not activate public enforcement by default: `accounting_enforcement_active=False` in the production bootstrap. No environment setting, normal-team policy field, provider/model acceptance field or automatic policy initialization is added.
+Stage 4.10 source integration composes the existing RPM, budget and attempt-accounting primitives with the authenticated chat route. The module-level bootstrap remains disabled by default; setting `ENABLE_ACCOUNTING_ENFORCEMENT=true` builds the existing Redis-backed attempt accountant from the lifespan-owned budget service and enables evaluation-policy RPM admission. It requires a trusted pricing profile for each routed model and a trusted RPM policy source.
 
 When enforcement is explicitly active in a trusted composed application, authentication precedes one RPM admission. The admission is scoped by the authenticated key ID and the injected or evaluation-derived trusted RPM policy. A denied admission returns `429/rpm_exceeded`; unavailable or missing policy returns `503/accounting_unavailable`. No accounting-free static chat fallback is permitted in this mode.
 
 Every routed actual provider invocation retains the existing `BudgetAttemptAccounting` boundary: independent reservation, confirmed IN_FLIGHT authorization, one-use receipt, exact usage reconciliation and conservative uncertain liability. Synthetic chaos and circuit-denied candidates remain non-financial. Retries and fallbacks receive independent accounting authorizations and do not consume another client RPM slot.
 
-This is source integration, not operational activation. Normal-team billing policy provisioning, durable accounting recovery, restricted-ingress verification, provider/model streaming usage acceptance and trusted pricing activation remain mandatory external gates.
+Normal-team policy provisioning and durable accounting recovery remain outside this deployment path. Provider/model usage compatibility and trusted pricing must be verified before enabling the flag.
 
 ## 1. Source contract and requirement map
 

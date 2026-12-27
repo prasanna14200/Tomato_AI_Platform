@@ -4,16 +4,57 @@ The candidate OpenAI-compatible endpoints are documented by [Google AI Studio](h
 
 | Provider | Candidate base URL | Selected model | Live outcome |
 | --- | --- | --- | --- |
-| Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | Unverified; configure `GEMINI_MODEL` | Not run |
-| Groq | `https://api.groq.com/openai/v1/` | Unverified; configure `GROQ_MODEL` | Not run |
+| Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.5-flash-lite` is listed as stable by Google AI Studio; live account/API access remains unverified | Not run |
+| Groq | `https://api.groq.com/openai/v1/` | `openai/gpt-oss-20b` is listed by Groq; live account/API access remains unverified | Not run |
 
 The utility checks chat, SSE content and finish reason, tool name and JSON arguments, assembly of streamed tool arguments, provider-reported token usage, and JSON output shape. Valid JSON alone receives `UNVERIFIED` for schema enforcement. HTTP 400/422 receives `UNSUPPORTED` as a provisional classification; model eligibility and request compatibility require inspection without exposing secrets.
 
 Stage 2.10 confirmed that the utility reports `chat`, `stream`, `tools`, `streamed_tools`, `usage`, and `json` separately for each selected provider and configured model. Results retain `PASS`, `FAIL`, `SKIPPED`, `UNSUPPORTED`, and `UNVERIFIED`. HTTP and transport failures use fixed diagnostics without provider bodies or credentials; there are no automatic retries. The `--execute` flag is required for a live request. No live check was run in Stage 2.10.
 
-Actual capability matrix: **all six checks for both providers are SKIPPED until explicitly executed with eligible account configuration**. No mock test is evidence of real-provider success. Account quotas, free-tier eligibility, usage format, streaming/tool behavior, structured-output mode, and pricing remain unresolved.
+Capability environment values must be JSON objects with exactly these eight boolean fields. This JSON Schema describes the shape; it is **not** a value to put in an environment variable:
 
-Run `python -m scripts.provider_smoke --provider both --capability all --execute` only after private credentials and chosen models are configured. The utility makes at most six requests per provider, with finite timeouts and no retries. Record dated real outcomes here after review.
+```json
+{
+  "type": "object",
+  "required": [
+    "text_chat",
+    "streaming",
+    "function_tools",
+    "streamed_tool_calls",
+    "json_object_output",
+    "json_schema_output",
+    "token_usage_reporting",
+    "streaming_usage_reporting"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "text_chat": {"type": "boolean"},
+    "streaming": {"type": "boolean"},
+    "function_tools": {"type": "boolean"},
+    "streamed_tool_calls": {"type": "boolean"},
+    "json_object_output": {"type": "boolean"},
+    "json_schema_output": {"type": "boolean"},
+    "token_usage_reporting": {"type": "boolean"},
+    "streaming_usage_reporting": {"type": "boolean"}
+  }
+}
+```
+
+No provider capability values are asserted here. Set each boolean from evidence for the exact provider/model; leave a capability false unless it has passed a relevant check. The existing helper covers chat, SSE completion, tools, streamed tool arguments, ordinary token usage and JSON-object mode. It does not verify JSON Schema output or usage chunks in streams; do not mark those true based on this helper.
+
+The fastest single prompt check for both configured providers is:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.provider_smoke --provider both --capability chat --execute
+```
+
+For the helper's supported checks, run:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.provider_smoke --provider both --capability all --execute
+```
+
+That makes up to six bounded requests per configured provider, without retries. Only run it after confirming each provider account is eligible for free-tier calls and billing is disabled; requests are live and may consume quota. Current capability matrix: **all checks remain unrun**. No mock test establishes real-provider success. Account quotas, free-tier eligibility, usage semantics, streaming/tool behavior and prices require separate operator verification.
 
 ## Stage 2.3 Gemini adapter
 

@@ -46,6 +46,8 @@ def test_complete_provider_passes_release_profile(tmp_path):
     errors = validate_release_env(path, evaluation=True)
     assert any("EVAL_DEFAULT_PROVIDER" in error for error in errors)
     assert any("routing-config.local.json" in error for error in errors)
+    assert any("ADMIN_API_KEY" in error for error in errors)
+    assert any("ENABLE_ACCOUNTING_ENFORCEMENT" in error for error in errors)
 
 
 def test_invalid_capabilities_do_not_count_as_configured(tmp_path):
@@ -69,7 +71,8 @@ def test_evaluation_profile_accepts_matching_policy_and_target(tmp_path):
         + "\nGEMINI_API_KEY=secret-marker\nGEMINI_MODEL=test-model\n"
         + "GEMINI_MODEL_CAPABILITIES_JSON="
         + json.dumps(CAPABILITIES)
-        + "\nEVAL_DEFAULT_PROVIDER=gemini\nEVAL_DEFAULT_MODEL=test-model\n",
+        + "\nEVAL_DEFAULT_PROVIDER=gemini\nEVAL_DEFAULT_MODEL=test-model\n"
+        + "ADMIN_API_KEY=synthetic-admin-marker\nENABLE_ACCOUNTING_ENFORCEMENT=true\n",
         encoding="utf-8",
     )
     example = json.loads(
@@ -80,5 +83,8 @@ def test_evaluation_profile_accepts_matching_policy_and_target(tmp_path):
     example["evaluation_policy"]["allowed_providers"] = ["gemini"]
     example["profiles"] = [example["profiles"][0]]
     example["profiles"][0]["model"] = "test-model"
+    example["profiles"][0]["input_inr_per_million_tokens"] = "1"
+    example["profiles"][0]["output_inr_per_million_tokens"] = "1"
+    example["profiles"][0]["metadata_provenance"] = "synthetic-validator-test"
     (tmp_path / "routing-config.local.json").write_text(json.dumps(example), encoding="utf-8")
     assert validate_release_env(path, evaluation=True) == []

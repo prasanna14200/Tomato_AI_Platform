@@ -7,6 +7,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
+from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.providers.base import ModelCapabilities
 from services.gateway.routing.configuration import (
     RoutingConfigurationError,
@@ -57,6 +58,10 @@ def validate_release_env(path: Path, *, evaluation: bool = False) -> list[str]:
         errors.append("Configure at least one complete Gemini or Groq provider.")
 
     if evaluation:
+        if not (values.get("ADMIN_API_KEY") or "").strip():
+            errors.append("ADMIN_API_KEY is required for authenticated evaluation provisioning.")
+        if (values.get("ENABLE_ACCOUNTING_ENFORCEMENT") or "").casefold() != "true":
+            errors.append("ENABLE_ACCOUNTING_ENFORCEMENT must be true for evaluation.")
         default_provider = values.get("EVAL_DEFAULT_PROVIDER") or ""
         default_model = values.get("EVAL_DEFAULT_MODEL") or ""
         if default_provider not in configured or configured.get(default_provider) != default_model:
@@ -66,11 +71,33 @@ def validate_release_env(path: Path, *, evaluation: bool = False) -> list[str]:
             errors.append("Missing routing-config.local.json for evaluation.")
         else:
             try:
-                _, _, policy = load_routing_configuration(str(routing_path), enable_eval_hooks=True)
+                _, profiles, policy = load_routing_configuration(
+                    str(routing_path), enable_eval_hooks=True
+                )
                 if policy is None or not policy.allowed_providers:
                     errors.append("Evaluation routing policy must allow a registered provider.")
                 elif not policy.allowed_providers.issubset(configured):
                     errors.append("Evaluation routing policy names an unconfigured provider.")
+                if policy is not None:
+                    for provider in policy.allowed_providers or ():
+                        model = configured.get(provider)
+                        profile = (
+                            profiles.get(ResolvedTarget(provider, model))
+                            if model is not None
+                            else None
+                        )
+                        if (
+                            profile is None
+                            or profile.input_inr_per_million_tokens is None
+                            or profile.input_inr_per_million_tokens <= 0
+                            or profile.output_inr_per_million_tokens is None
+                            or profile.output_inr_per_million_tokens <= 0
+                            or not profile.metadata_provenance
+                        ):
+                            errors.append(
+                                "Each allowed provider needs positive, provenance-backed "
+                                "INR prices."
+                            )
             except RoutingConfigurationError:
                 errors.append("Invalid routing-config.local.json for evaluation.")
     return errors

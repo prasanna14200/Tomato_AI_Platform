@@ -43,12 +43,14 @@ _CAPS = json.dumps(
         "streaming_usage_reporting": True,
     }
 )
+_ADMIN_HEADERS = {"Authorization": "Bearer synthetic-admin-provisioning-key"}
 
 
 def settings(*, evaluation: bool = False) -> Settings:
     return Settings(
         _env_file=None,
         api_key_pepper=SecretStr("synthetic-test-pepper-32-bytes-long"),
+        admin_api_key=SecretStr("synthetic-admin-provisioning-key"),
         gemini_api_key=SecretStr("synthetic-gemini-key"),
         gemini_model="gemini-model",
         gemini_model_capabilities_json=_CAPS,
@@ -207,6 +209,7 @@ async def test_documented_environment_activation_routes_evaluation_team(
     path.write_text(json.dumps(config), encoding="utf-8")
     values = {
         "API_KEY_PEPPER": "synthetic-test-pepper-32-bytes-long",
+        "ADMIN_API_KEY": "synthetic-admin-provisioning-key",
         "GEMINI_API_KEY": "synthetic-gemini-key",
         "GEMINI_MODEL": "gemini-model",
         "GEMINI_MODEL_CAPABILITIES_JSON": _CAPS,
@@ -231,7 +234,7 @@ async def test_documented_environment_activation_routes_evaluation_team(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                issued = await client.post("/api/eval/team", json={})
+                issued = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
                 assert issued.status_code == 200
                 headers = {"Authorization": f"Bearer {issued.json()['api_key']}"}
                 result = await client.post("/v1/chat/completions", headers=headers, json=payload())
@@ -256,15 +259,16 @@ def test_module_level_app_activates_routing_from_operator_environment():
     environment.update(
         {
             "API_KEY_PEPPER": "synthetic-test-pepper-32-bytes-long",
+            "ADMIN_API_KEY": "synthetic-admin-provisioning-key",
             "GEMINI_API_KEY": "synthetic-gemini-key",
-            "GEMINI_MODEL": "gemini-model",
+            "GEMINI_MODEL": "gemini-3.5-flash-lite",
             "GEMINI_MODEL_CAPABILITIES_JSON": _CAPS,
             "GROQ_API_KEY": "synthetic-groq-key",
-            "GROQ_MODEL": "groq-model",
+            "GROQ_MODEL": "openai/gpt-oss-20b",
             "GROQ_MODEL_CAPABILITIES_JSON": _CAPS,
             "ENABLE_EVAL_HOOKS": "true",
             "EVAL_DEFAULT_PROVIDER": "gemini",
-            "EVAL_DEFAULT_MODEL": "gemini-model",
+            "EVAL_DEFAULT_MODEL": "gemini-3.5-flash-lite",
             "ROUTING_CONFIG_FILE": str(root / "docs" / "routing-config.example.json"),
         }
     )
@@ -307,7 +311,7 @@ async def test_eval_hooks_without_routing_file_remain_legacy_and_chaos_fails_clo
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                issued = await client.post("/api/eval/team", json={})
+                issued = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
                 headers = {"Authorization": f"Bearer {issued.json()['api_key']}"}
                 normal = await client.post("/v1/chat/completions", headers=headers, json=payload())
                 chaos = await client.post(
@@ -330,7 +334,7 @@ async def test_default_evaluation_provisioning_requires_trusted_routing_configur
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                result = await client.post("/api/eval/team", json={})
+                result = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
     assert result.status_code == 503
     assert result.json()["error"]["code"] == "chat_unavailable"
     assert requests == []
@@ -701,7 +705,7 @@ async def test_public_chaos_fallback_and_streaming_use_trusted_evaluation_identi
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                issued = await client.post("/api/eval/team", json={})
+                issued = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
                 assert issued.status_code == 200
                 headers = {
                     "Authorization": f"Bearer {issued.json()['api_key']}",
@@ -769,7 +773,7 @@ async def test_concurrent_public_chaos_does_not_affect_ordinary_request_or_forwa
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                issued = await client.post("/api/eval/team", json={})
+                issued = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
                 eval_headers = {
                     "Authorization": f"Bearer {issued.json()['api_key']}",
                     "X-Tomato-Chaos": "fail-provider=gemini",
@@ -1119,7 +1123,7 @@ async def test_public_chaos_reverse_absent_and_explicit_model_semantics():
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                issued = await client.post("/api/eval/team", json={})
+                issued = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
                 key = issued.json()["api_key"]
                 auth = {"Authorization": f"Bearer {key}"}
                 reverse = await client.post(
@@ -1171,7 +1175,7 @@ async def test_eval_routing_policy_is_removed_on_credential_issue_failure(monkey
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                result = await client.post("/api/eval/team", json={})
+                result = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
             assert result.status_code == 503
             assert requests == []
             for team_id, team in app.state.auth_repository._teams.items():
@@ -1194,7 +1198,7 @@ async def test_eval_provisioning_preserves_unrelated_existing_routing_policy(mon
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                result = await client.post("/api/eval/team", json={})
+                result = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
             assert result.status_code == 503
             assert await app.state.routing_repository.get(team_id) == RoutingPolicy("quality")
             assert not (await app.state.auth_repository.get_team(team_id)).active
@@ -1219,7 +1223,7 @@ async def test_partial_routing_store_failure_compensates_without_exposing_error(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                result = await client.post("/api/eval/team", json={})
+                result = await client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
             assert result.status_code == 500
             assert "synthetic-sensitive-marker" not in result.text
             assert "synthetic-sensitive-marker" not in caplog.text
@@ -1251,7 +1255,9 @@ async def test_cancellation_during_routing_installation_compensates_in_same_task
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                task = asyncio.create_task(client.post("/api/eval/team", json={}))
+                task = asyncio.create_task(
+                    client.post("/api/eval/team", json={}, headers=_ADMIN_HEADERS)
+                )
                 await asyncio.wait_for(entered.wait(), 2)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):

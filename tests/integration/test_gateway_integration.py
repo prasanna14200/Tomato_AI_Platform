@@ -17,6 +17,7 @@ from shared.config import Settings
 from tests.support_redis import ProvisioningRedis
 
 PEPPER = SecretStr("synthetic-pepper-material-32-bytes-long")
+ADMIN_HEADERS = {"Authorization": "Bearer synthetic-admin-provisioning-key"}
 CAPABILITIES = json.dumps(
     {
         "text_chat": True,
@@ -52,6 +53,7 @@ CALL = {
 def settings(**changes):
     values = {
         "api_key_pepper": PEPPER,
+        "admin_api_key": SecretStr("synthetic-admin-provisioning-key"),
         "gemini_api_key": SecretStr("synthetic-gemini-provider-key"),
         "gemini_model": "gemini-model",
         "gemini_model_capabilities_json": CAPABILITIES,
@@ -166,8 +168,10 @@ async def test_configured_gateway_full_mock_workflow():
                 assert (await client.get("/api/eval/providers")).json() == {
                     "providers": ["gemini", "groq"]
                 }
-                first = await client.post("/api/eval/team", json={})
-                second = await client.post("/api/eval/team", json={"rpm": 2})
+                first = await client.post("/api/eval/team", json={}, headers=ADMIN_HEADERS)
+                second = await client.post(
+                    "/api/eval/team", json={"rpm": 2}, headers=ADMIN_HEADERS
+                )
                 assert first.status_code == second.status_code == 200
                 assert first.headers["cache-control"] == "no-store"
                 keys = [first.json()["api_key"], second.json()["api_key"]]
@@ -280,7 +284,9 @@ async def test_invalid_operator_capabilities_fail_closed_without_network(bad, ca
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
                 assert (await client.get("/api/eval/providers")).json() == {"providers": []}
-                assert (await client.post("/api/eval/team", json={})).status_code == 503
+                assert (
+                    await client.post("/api/eval/team", json={}, headers=ADMIN_HEADERS)
+                ).status_code == 503
             assert requests == []
     assert "synthetic-sensitive-capability-marker" not in caplog.text
 
@@ -295,7 +301,9 @@ async def test_invalid_configured_model_preserves_bootstrap(bad_model):
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             assert (await client.get("/health/ready")).status_code == 200
-            assert (await client.post("/api/eval/team", json={})).status_code == 503
+            assert (
+                await client.post("/api/eval/team", json={}, headers=ADMIN_HEADERS)
+            ).status_code == 503
 
 
 @pytest.mark.asyncio
@@ -321,13 +329,16 @@ async def test_unregistered_evaluation_default_is_not_retained_in_app_state(over
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            assert (await client.post("/api/eval/team", json={})).status_code == 503
+            assert (
+                await client.post("/api/eval/team", json={}, headers=ADMIN_HEADERS)
+            ).status_code == 503
 
 
 @pytest.mark.asyncio
 async def test_default_factory_reads_trusted_environment_without_startup_network(monkeypatch):
     values = {
         "API_KEY_PEPPER": "synthetic-pepper-material-32-bytes-long",
+        "ADMIN_API_KEY": "synthetic-admin-provisioning-key",
         "GEMINI_API_KEY": "synthetic-gemini-provider-key",
         "GEMINI_MODEL": "gemini-model",
         "GEMINI_MODEL_CAPABILITIES_JSON": CAPABILITIES,
@@ -351,7 +362,9 @@ async def test_default_factory_reads_trusted_environment_without_startup_network
             assert (await client.get("/api/eval/providers")).json() == {
                 "providers": ["gemini", "groq"]
             }
-            assert (await client.post("/api/eval/team", json={})).status_code == 503
+            assert (
+                await client.post("/api/eval/team", json={}, headers=ADMIN_HEADERS)
+            ).status_code == 503
     assert app.state.http_client.is_closed
 
 
@@ -437,7 +450,7 @@ async def test_local_uvicorn_socket_streams_incrementally_and_closes_owned_clien
             assert (await client.get("/api/eval/providers")).json() == {
                 "providers": ["gemini", "groq"]
             }
-            issued = await client.post("/api/eval/team", json={})
+            issued = await client.post("/api/eval/team", json={}, headers=ADMIN_HEADERS)
             assert issued.status_code == 200
             key = issued.json()["api_key"]
             headers = {"Authorization": f"Bearer {key}"}

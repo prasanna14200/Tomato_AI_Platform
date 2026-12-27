@@ -1,6 +1,7 @@
 """Restricted, environment-gated organizer evaluation hooks."""
 
 import asyncio
+import hmac
 import json
 import logging
 import math
@@ -301,6 +302,27 @@ async def create_evaluation_team(
     payload: EvaluationTeamRequest, http_request: Request
 ) -> JSONResponse:
     state = http_request.app.state
+    configured_admin_key = getattr(state, "admin_api_key", None)
+    authorization = http_request.headers.get("authorization", "")
+    scheme, separator, supplied_key = authorization.partition(" ")
+    if (
+        not isinstance(configured_admin_key, SecretStr)
+        or not configured_admin_key.get_secret_value().strip()
+        or not separator
+        or scheme.casefold() != "bearer"
+        or not supplied_key
+        or supplied_key != supplied_key.strip()
+        or " " in supplied_key
+        or not hmac.compare_digest(
+            supplied_key.encode("utf-8"),
+            configured_admin_key.get_secret_value().encode("utf-8"),
+        )
+    ):
+        return JSONResponse(
+            status_code=401,
+            content={"error": "unauthorized"},
+            headers={"Cache-Control": "no-store", "WWW-Authenticate": "Bearer"},
+        )
     repository = getattr(state, "auth_repository", None)
     service = getattr(state, "auth_service", None)
     registry = getattr(state, "provider_registry", None)

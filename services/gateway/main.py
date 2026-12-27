@@ -19,6 +19,7 @@ from services.control_plane.prompt_registry import PromptRegistry
 from services.control_plane.repository import ControlPlaneRepository
 from services.evaluation.persistence import EvaluationPersistenceStore
 from services.gateway.accounting.budget import (
+    BudgetAttemptAccounting,
     BudgetReservationService,
     ProviderAttemptAccounting,
 )
@@ -205,6 +206,18 @@ def _configured_capabilities(raw: str | None, model: str | None) -> dict[str, Mo
         return {}
 
 
+def _has_accounting_profile(profile: ModelProfile | None) -> bool:
+    return (
+        isinstance(profile, ModelProfile)
+        and profile.input_inr_per_million_tokens is not None
+        and profile.input_inr_per_million_tokens > 0
+        and profile.output_inr_per_million_tokens is not None
+        and profile.output_inr_per_million_tokens > 0
+        and isinstance(profile.metadata_provenance, str)
+        and bool(profile.metadata_provenance.strip())
+    )
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -290,6 +303,26 @@ def create_app(
         type(evaluation_routing_policy) is not RoutingPolicy or not configuration.enable_eval_hooks
     ):
         raise ValueError("evaluation routing requires enabled hooks and a valid policy")
+    deployment_accounting_enabled = configuration.enable_accounting_enforcement
+    if deployment_accounting_enabled:
+        if not configuration.enable_redis_foundation:
+            raise ValueError("accounting enforcement requires enabled Redis")
+        if not (
+            configuration.enable_eval_hooks
+            or control_plane is not None
+            or rpm_policy_resolver is not None
+        ):
+            raise ValueError("accounting enforcement requires a trusted RPM policy source")
+        if not model_profiles or any(
+            not _has_accounting_profile(profile) for profile in model_profiles.values()
+        ):
+            raise ValueError("accounting enforcement requires positive, provenance-backed prices")
+        accounting_enforcement_active = True
+        if accounting_eligibility is None:
+            def configured_accounting_eligibility(target: ResolvedTarget) -> bool:
+                return _has_accounting_profile(model_profiles.get(target))
+
+            accounting_eligibility = configured_accounting_eligibility
     if type(legacy_eval_compat) is not bool:
         raise ValueError("legacy evaluation compatibility must be boolean")
     if execution_policy is not None and type(execution_policy) is not ExecutionPolicy:
@@ -356,7 +389,10 @@ def create_app(
         or trace_persistence_worker is not None
     ) and trace_queue is None:
         raise ValueError("trace persistence requires an application trace queue")
-    if accounting_enforcement_active and (accounting is None or accounting_eligibility is None):
+    if accounting_enforcement_active and (
+        (accounting is None and not deployment_accounting_enabled)
+        or accounting_eligibility is None
+    ):
         raise ValueError("active accounting requires accounting and eligibility dependencies")
     if not accounting_enforcement_active and (
         accounting is not None or accounting_eligibility is not None
@@ -372,6 +408,8 @@ def create_app(
     if accounting_enforcement_active and executor_factory is not None:
         raise ValueError("active accounting requires the application-owned executor")
     if chat_service is not None:
+        if deployment_accounting_enabled:
+            raise ValueError("deployment accounting requires the application-owned ChatService")
         if not isinstance(chat_service, ChatService):
             raise ValueError("chat service must be a trusted ChatService")
         if control_plane is not None:
@@ -412,6 +450,8 @@ def create_app(
         client = http_client
         owns_client = client is None
         redis_foundation = None
+        budget_reservation_service = None
+        runtime_accounting = accounting
         persistence_store = None
         persistence_worker = None
         trace_reader = None
@@ -496,6 +536,18 @@ def create_app(
             for team_id, policy in (routing_policies or {}).items():
                 await policies.set(team_id, policy)
             discovery = CandidateDiscovery(registry, policies, model_profiles)
+            if redis_options is not None:
+                redis_foundation = (
+                    RedisFoundation(redis_options, redis_client, owns_client=False)
+                    if redis_client is not None
+                    else RedisFoundation.create(redis_options)
+                )
+                await redis_foundation.check_connectivity()
+                budget_reservation_service = BudgetReservationService(redis_foundation)
+            if deployment_accounting_enabled and runtime_accounting is None:
+                if budget_reservation_service is None:
+                    raise ValueError("accounting enforcement requires its Redis budget service")
+                runtime_accounting = BudgetAttemptAccounting(budget_reservation_service)
             breaker = InMemoryCircuitBreaker(registry)
             if provider_metrics is not None:
                 for target in provider_metrics.config.targets:
@@ -512,7 +564,7 @@ def create_app(
                     registry,
                     breaker,
                     execution_policy,
-                    accounting=accounting,
+                    accounting=runtime_accounting,
                     accounting_enforcement_active=accounting_enforcement_active,
                     accounting_eligibility=accounting_eligibility,
                     provider_metrics=provider_metrics,
@@ -605,17 +657,8 @@ def create_app(
                         _logger.error("Unregistered evaluation default; provisioning unavailable")
                         configured_target = None
                 application.state.eval_default_target = configured_target
-            if redis_options is not None:
-                redis_foundation = (
-                    RedisFoundation(redis_options, redis_client, owns_client=False)
-                    if redis_client is not None
-                    else RedisFoundation.create(redis_options)
-                )
-                await redis_foundation.check_connectivity()
             application.state.redis_foundation = redis_foundation
-            application.state.budget_reservation_service = (
-                BudgetReservationService(redis_foundation) if redis_foundation is not None else None
-            )
+            application.state.budget_reservation_service = budget_reservation_service
             application.state.rate_limit_service = (
                 rate_limit_service
                 if rate_limit_service is not None
@@ -744,6 +787,7 @@ def create_app(
                 raise reader_cancellation
 
     application = GatewayApplication(title="Tomato AI Gateway", lifespan=lifespan)
+    application.state.admin_api_key = configuration.admin_api_key
     install_auth_error_handler(application)
     install_chat_error_handlers(application)
     application.include_router(chat_router)

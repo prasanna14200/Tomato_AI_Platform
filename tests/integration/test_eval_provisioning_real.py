@@ -317,6 +317,7 @@ async def test_real_redis_evaluation_budget_exists_before_credential_delivery():
         redis_url=SecretStr(url),
         redis_accounting_namespace=namespace,
         api_key_pepper=SecretStr("synthetic-evaluation-pepper-32-bytes"),
+        admin_api_key=SecretStr("synthetic-admin-provisioning-key"),
     )
     registry = ProviderRegistry()
     registry.register(ProvisioningAdapter())
@@ -342,7 +343,11 @@ async def test_real_redis_evaluation_budget_exists_before_credential_delivery():
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            response = await client.post("/api/eval/team", json={"budget_inr": "12.34"})
+            response = await client.post(
+                "/api/eval/team",
+                json={"budget_inr": "12.34"},
+                headers={"Authorization": "Bearer synthetic-admin-provisioning-key"},
+            )
         assert response.status_code == 200
         credential = response.json()["api_key"]
         identity = await app.state.auth_service.authenticate(credential)
@@ -469,6 +474,7 @@ async def test_real_redis_evaluation_admission_precedes_provider_and_denies_seco
         redis_url=SecretStr(url),
         redis_accounting_namespace=namespace,
         api_key_pepper=SecretStr("synthetic-evaluation-pepper-32-bytes"),
+        admin_api_key=SecretStr("synthetic-admin-provisioning-key"),
     )
     registry = ProviderRegistry()
     registry.register(ProvisioningAdapter())
@@ -500,7 +506,9 @@ async def test_real_redis_evaluation_admission_precedes_provider_and_denies_seco
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             provisioned = await client.post(
-                "/api/eval/team", json={"rpm": 1, "budget_inr": "12.34"}
+                "/api/eval/team",
+                json={"rpm": 1, "budget_inr": "12.34"},
+                headers={"Authorization": "Bearer synthetic-admin-provisioning-key"},
             )
             assert provisioned.status_code == 200
             credential = provisioned.json()["api_key"]

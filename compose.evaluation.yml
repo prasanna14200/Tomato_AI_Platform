@@ -3,6 +3,7 @@ services:
   gateway:
     environment:
       ENABLE_EVAL_HOOKS: "true"
+      ENABLE_ACCOUNTING_ENFORCEMENT: "true"
       ROUTING_CONFIG_FILE: /app/routing-config.local.json
     volumes:
       - ./routing-config.local.json:/app/routing-config.local.json:ro

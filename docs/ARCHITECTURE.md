@@ -142,7 +142,7 @@ Streaming prefetch may retry or fall back only while the supplied commitment cal
 | Contract | Required future behavior |
 | --- | --- |
 | `POST /v1/chat/completions` | Text-only OpenAI-compatible subset with JSON and SSE responses. Bearer team API key required. Tools are transported but not executed. Unknown models use a configured team default. Full team policy is pending. |
-| `POST /api/eval/team` | Environment-gated; optional `rpm`, `budget_inr`, `blocked_topics`; returns `api_key`. |
+| `POST /api/eval/team` | Environment-gated; requires `ADMIN_API_KEY` bearer auth; optional `rpm`, `budget_inr`, `blocked_topics`; returns `api_key` once with no-store. |
 | `GET /api/eval/providers` | Environment-gated discovery; names match chaos identifiers. |
 | `X-Tomato-Chaos: fail-provider=provider_name` | Request-scoped simulated provider failure. |
 
