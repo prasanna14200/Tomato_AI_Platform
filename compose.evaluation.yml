@@ -1,0 +1,8 @@
+# Local or restricted-ingress evaluation overlay. Never expose provisioning publicly.
+services:
+  gateway:
+    environment:
+      ENABLE_EVAL_HOOKS: "true"
+      ROUTING_CONFIG_FILE: /app/routing-config.local.json
+    volumes:
+      - ./routing-config.local.json:/app/routing-config.local.json:ro

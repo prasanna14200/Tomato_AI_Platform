@@ -12,6 +12,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 
 from services.control_plane.prompt_registry import PromptRegistry
@@ -727,6 +728,13 @@ def create_app(
     application.include_router(traces_router)
     if configuration.enable_eval_hooks:
         application.include_router(eval_router)
+    dashboard_path = Path(__file__).resolve().parents[2] / "web"
+    if not dashboard_path.is_dir():
+        dashboard_path = Path.cwd() / "web"
+    if dashboard_path.is_dir():
+        application.mount(
+            "/dashboard", StaticFiles(directory=dashboard_path, html=True), name="dashboard"
+        )
 
     @application.get("/health/live")
     def live() -> dict[str, str]:

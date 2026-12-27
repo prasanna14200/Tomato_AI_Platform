@@ -1,5 +1,30 @@
 # Tomato AI Platform
 
+## Release preview (Stage 10)
+
+Tomato addresses the work of using multiple LLM providers from one team-facing interface: authentication, trusted routing, resilience, optional controls and observation. The current gateway supports an OpenAI-compatible chat subset for configured Gemini and Groq models. Stages 1–7, 8.1–8.3 and 9.1–9.4 are the accepted baseline; remaining Stage 8 and 9 integration is pending. No production deployment or benchmark result is claimed.
+
+```text
+Team client / same-origin dashboard
+          ↓
+FastAPI gateway → bearer authentication → trusted routing → Gemini / Groq
+          ↘ optional Redis accounting/cache and SQLite traces
+```
+
+The [architecture](docs/ARCHITECTURE.md) covers contracts and trust boundaries. `services/gateway` contains HTTP, routing, providers, accounting and observability; `services/control_plane` contains trusted configuration; `services/evaluation` contains evaluation contracts; `agents/refund` contains the refund agent; `shared` contains settings and Redis infrastructure; `web` contains the dependency-free dashboard; `tests` contains unit and integration checks.
+
+For local setup, install Python 3.11 dependencies with `python -m pip install -e '.[dev]'`, copy `.env.example` to private `.env`, and run `python -m uvicorn services.gateway.main:app --host 127.0.0.1 --port 8000`. Open `http://127.0.0.1:8000/dashboard/`. `API_KEY_PEPPER` needs at least 32 protected bytes; provider keys, model IDs and all eight capability booleans are required for each registered provider. A team key must be provisioned by a trusted operator. No default key exists.
+
+`GET /health/live` and `GET /health/ready` check liveness and bootstrap readiness. Authenticated `POST /v1/chat/completions` accepts a documented OpenAI-compatible subset; authenticated `GET /v1/traces/{trace_id}` requires opt-in trace storage. `GET /api/eval/providers` exists only with `ENABLE_EVAL_HOOKS=true`; enabling that flag also exposes an unauthenticated provisioning route that requires restricted ingress. Example non-streaming request:
+
+```powershell
+$headers = @{ Authorization = 'Bearer <trusted-team-key>' }
+$body = @{ model = '<registered-model-id>'; messages = @(@{ role = 'user'; content = 'Hello' }); stream = $false } | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Uri http://127.0.0.1:8000/v1/chat/completions -Method Post -Headers $headers -ContentType 'application/json' -Body $body
+```
+
+Run focused checks with `python -m ruff check services/gateway/main.py tests/unit/test_dashboard.py` and `python -m pytest -q tests/unit/test_dashboard.py tests/unit/test_bootstrap.py`. CI runs full lint and tests. For containers, use `docker compose -f compose.release.yml up --build -d`; see [deployment preparation](docs/STAGE10_DEPLOYMENT.md) for Redis persistence, health scope, shutdown, security, hosting restrictions and the restricted organizer evaluation overlay. Container dependency versions are constrained in `container-constraints.txt`. The [submission draft](docs/STAGE10_SUBMISSION.md) contains demo scripts and a readiness checklist. Evaluation scores, refund execution, usage summaries, production tenant persistence and live provider-health reporting are not available through this dashboard.
+
 An internal multi-provider LLM gateway planned for about 40 product teams. The current gateway has team-key authentication, Gemini and Groq provider adapters, and an OpenAI-compatible Chat Completions subset with JSON and SSE responses. Stages 3–5 add trusted routing and resilience, optional accounting integration, and optional guardrail/cache integration. Normal public accounting and guardrail enforcement remain disabled by default. Production persistence and live provider compatibility remain pending. Stage 6.1 documents the proposed [observability architecture](docs/OBSERVABILITY_ARCHITECTURE.md); Stage 6.2 adds internal request correlation identity; Stage 6.3 adds structural event schemas and executor-owned actual-attempt identity; Stage 6.4 adds an opt-in bounded in-memory trace queue. Stage 6.5 adds opt-in SQLite storage and a supervised worker with bounded batches/retries. Stage 6.6 adds opt-in bounded provider attempt metrics and owner-specific provider trace events. Stage 6.7 adds bounded token and modeled-expenditure telemetry, not provider billing or public Redis settlement changes. Stage 6.8 adds opt-in bounded cache and guardrail decision metrics at actual operation boundaries. Stage 6.9 adds opt-in authenticated, tenant-scoped trace retrieval. No public metrics endpoint exists.
 
 Stage 6.10 connects opt-in request, provider, circuit, accounting, cache and

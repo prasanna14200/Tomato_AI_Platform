@@ -1,0 +1,32 @@
+services:
+  gateway:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ENABLE_EVAL_HOOKS: "false"
+      ENABLE_REDIS_FOUNDATION: "true"
+      REDIS_URL: redis://accounting-redis:6379/0
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      accounting-redis:
+        condition: service_healthy
+    init: true
+    stop_grace_period: 35s
+    restart: unless-stopped
+  accounting-redis:
+    image: redis:7.4.12-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 256m
+    volumes:
+      - accounting_redis_data:/data
+    restart: unless-stopped
+volumes:
+  accounting_redis_data:
