@@ -70,6 +70,7 @@ class OwnedStreamingResponse(StreamingResponse):
         self._first_finished = first_finished
         self._close_task: asyncio.Task[None] | None = None
         self._close_complete = False
+        self._trace_outcome: str | None = None
         super().__init__(
             self._events(),
             media_type="text/event-stream",
@@ -138,8 +139,10 @@ class OwnedStreamingResponse(StreamingResponse):
             if not finished:
                 raise ProviderProtocolError("gateway")
             await self.aclose()
+            self._trace_outcome = "complete"
             yield b"data: [DONE]\n\n"
         except Exception as exc:
+            self._trace_outcome = "failed"
             yield _terminal_error(exc)
         finally:
             try:
@@ -150,13 +153,23 @@ class OwnedStreamingResponse(StreamingResponse):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
+        except asyncio.CancelledError:
+            self._trace_outcome = "cancelled"
+            try:
+                await self.aclose()
+            except Exception:
+                _logger.error("Streaming cleanup failed; internal_error")
+            raise
         except BaseException:
+            self._trace_outcome = "failed"
             try:
                 await self.aclose()
             except Exception:
                 _logger.error("Streaming cleanup failed; internal_error")
             raise
         else:
+            if self._trace_outcome is None:
+                self._trace_outcome = "disconnected"
             await self.aclose()
 
 

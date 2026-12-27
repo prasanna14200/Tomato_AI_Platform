@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import uuid
 from decimal import Decimal
 
@@ -24,6 +25,10 @@ from services.gateway.auth.models import Team
 from services.gateway.auth.repository import InMemoryAuthRepository
 from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.main import create_app
+from services.gateway.observability.metrics import ProviderMetricConfig, ProviderMetrics
+from services.gateway.observability.persistence import PersistenceResult, TracePersistenceConfig
+from services.gateway.observability.queue import BoundedTraceQueue
+from services.gateway.observability.retrieval import TraceRetrievalConfig
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.errors import ProviderServerError
 from services.gateway.providers.registry import ProviderRegistry
@@ -604,7 +609,10 @@ async def test_real_redis_http_reconciliation_failure_blocks_replay_and_retains_
 
 
 @pytest.mark.asyncio
-async def test_real_redis_http_exact_settlement_before_provider_mutation():
+@pytest.mark.parametrize("persistence_failure", [False, True])
+async def test_real_redis_http_exact_settlement_before_provider_mutation(
+    tmp_path, persistence_failure
+):
     if os.getenv("RUN_REDIS_INTEGRATION") != "1":
         pytest.skip("real Redis test requires RUN_REDIS_INTEGRATION=1")
     url = os.getenv("REDIS_TEST_URL")
@@ -636,6 +644,8 @@ async def test_real_redis_http_exact_settlement_before_provider_mutation():
         Decimal("1"),
         metadata_provenance="synthetic-http-test",
     )
+    queue = BoundedTraceQueue()
+    database = str(tmp_path / "traces.sqlite3")
 
     settings = Settings(
         _env_file=None,
@@ -657,10 +667,20 @@ async def test_real_redis_http_exact_settlement_before_provider_mutation():
         accounting=accounting,
         accounting_enforcement_active=True,
         accounting_eligibility=lambda resolved: resolved == target,
+        trace_queue=queue,
+        trace_persistence=TracePersistenceConfig.for_path(database),
+        trace_retrieval=TraceRetrievalConfig(database),
+        provider_metrics=ProviderMetrics(ProviderMetricConfig((target,)), trace_queue=queue),
     )
 
     try:
         async with app.router.lifespan_context(app):
+            if persistence_failure:
+
+                async def failed_sqlite_write(payloads):
+                    return tuple(PersistenceResult("permanent") for _ in payloads)
+
+                app.state.trace_store.write_batch_async = failed_sqlite_write
             await budget.initialize("team_a", 10**30, provisioning_authorized=True)
             issued = await app.state.auth_service.issue_key("team_a")
             async with httpx.AsyncClient(
@@ -681,6 +701,82 @@ async def test_real_redis_http_exact_settlement_before_provider_mutation():
             assert state[0].held_units == 0
             assert state[0].settled_units > 0
             assert state[0].reservation_count == 1
+
+            def failed_trace_submission(_event):
+                raise ValueError("synthetic-sensitive-marker")
+
+            queue.submit = failed_trace_submission
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                repeated = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "gemini-model",
+                        "messages": [{"role": "user", "content": "Hi"}],
+                    },
+                    headers={"Authorization": f"Bearer {issued.reveal_for_delivery()}"},
+                )
+            assert repeated.status_code == 200
+            assert len(adapter.calls) == 2
+            later = await budget._read("team_a")
+            assert later is not None
+            assert later[0].settled_units > state[0].settled_units
+            assert later[0].held_units == 0
+            assert await asyncio.wait_for(app.state.trace_persistence_worker.shutdown(), timeout=3)
+            if persistence_failure:
+                worker = app.state.trace_persistence_worker.snapshot()
+                leases = queue.snapshot()
+                assert worker.failed_transactions > 0
+                assert worker.persisted_events == 0
+                assert worker.discarded_events > 0
+                assert leases.inflight_events == leases.queued_events == 0
+                assert worker.outstanding_writes == 0
+                with sqlite3.connect(database) as connection:
+                    assert connection.execute("SELECT COUNT(*) FROM trace_events").fetchone() == (
+                        0,
+                    )
+                return
+            with sqlite3.connect(database) as connection:
+                trace_ids = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT DISTINCT trace_id FROM trace_events WHERE team_id='team_a'"
+                    )
+                }
+            assert len(trace_ids) == 1
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                retrieved = await client.get(
+                    f"/v1/traces/{trace_ids.pop()}?limit=50",
+                    headers={"Authorization": f"Bearer {issued.reveal_for_delivery()}"},
+                )
+            assert retrieved.status_code == 200
+            events = retrieved.json()["events"]
+            outcomes = [
+                event["outcome"] for event in events if event["event_type"] == "accounting_outcome"
+            ]
+            assert outcomes == ["authorized", "settled"]
+            assert {event["event_type"] for event in events} >= {
+                "authentication",
+                "rpm_admission",
+                "actual_attempt",
+                "request_finished",
+            }
+            settled = next(event for event in events if event.get("outcome") == "settled")
+            assert int(settled["accounted_cost"]) == state[0].settled_units
+            actual = [
+                event
+                for event in events
+                if event["event_type"] == "actual_attempt" and event["outcome"] == "success"
+            ]
+            assert len(actual) == 1
+            assert actual[0]["usage"] == {
+                "prompt_tokens": 2,
+                "completion_tokens": 1,
+                "total_tokens": 3,
+            }
     finally:
         key = RedisKeys(namespace).team_accounting("team_a")
         await foundation._client.delete(key.value)

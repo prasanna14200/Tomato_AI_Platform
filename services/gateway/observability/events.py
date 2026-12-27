@@ -259,9 +259,23 @@ class GuardrailDecisionEvent(TraceEventV1):
                 "redacted",
                 "bypassed",
                 "unavailable",
+                "cancelled",
             },
-            "output": {"allowed", "output_rejected", "redacted", "bypassed", "unavailable"},
-            "streaming": {"allowed", "streaming_protection_unsupported", "bypassed", "unavailable"},
+            "output": {
+                "allowed",
+                "output_rejected",
+                "redacted",
+                "bypassed",
+                "unavailable",
+                "cancelled",
+            },
+            "streaming": {
+                "allowed",
+                "streaming_protection_unsupported",
+                "bypassed",
+                "unavailable",
+                "cancelled",
+            },
         }
         _check(type(self.outcome) is str and self.outcome in allowed[self.phase])
 
@@ -275,8 +289,48 @@ class CacheDecisionEvent(TraceEventV1):
         TraceEventV1.__post_init__(self)
         _team(self.team_id, required=True)
         _check(
-            type(self.outcome) is str and self.outcome in {"hit", "miss", "bypass", "unavailable"}
+            type(self.outcome) is str
+            and self.outcome
+            in {
+                "hit",
+                "miss",
+                "bypass",
+                "unavailable",
+                "unsafe",
+                "write_stored",
+                "write_failed",
+                "cancelled",
+            }
         )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, init=False)
+class RoutingDecisionEvent(TraceEventV1):
+    EVENT_TYPE: ClassVar[str] = "routing_decision"
+    strategy: str
+    outcome: str
+    estimated_input_tokens: int
+    output_token_limit: int
+    provider: str | None = None
+    model: str | None = None
+
+    def __post_init__(self) -> None:
+        TraceEventV1.__post_init__(self)
+        _team(self.team_id, required=True)
+        _check(type(self.strategy) is str and self.strategy in {"cheapest", "fastest", "quality"})
+        _check(type(self.outcome) is str and self.outcome in {"ranked", "empty"})
+        from services.gateway.routing.estimator import MAX_ESTIMATED_TOKENS
+
+        _check(
+            type(self.estimated_input_tokens) is int
+            and type(self.output_token_limit) is int
+            and 0 <= self.estimated_input_tokens <= MAX_ESTIMATED_TOKENS
+            and 0 <= self.output_token_limit <= MAX_ESTIMATED_TOKENS
+        )
+        _check((self.provider is not None) == (self.model is not None))
+        _check((self.provider is None) == (self.outcome == "empty"))
+        if self.provider is not None:
+            _target(self.provider, self.model)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, init=False)
@@ -456,6 +510,7 @@ _EVENT_TYPES = {
         RPMAdmissionEvent,
         GuardrailDecisionEvent,
         CacheDecisionEvent,
+        RoutingDecisionEvent,
         ActualAttemptEvent,
         SyntheticDecisionEvent,
         CircuitDecisionEvent,

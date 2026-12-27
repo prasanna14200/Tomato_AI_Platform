@@ -634,6 +634,7 @@ async def test_retry_and_fallback_count_only_actual_invocations():
     second.actions = [ProviderTimeoutError("groq"), response("model-b")]
     result = await complete(executor, candidates)
     assert len(result.attempts) == 4
+    assert len({item.actual_attempt.attempt_id for item in result.attempts}) == 4
     gemini, groq = metrics.snapshot().series
     assert (gemini.attempts, gemini.failures, gemini.retries, gemini.fallbacks) == (2, 2, 1, 0)
     assert gemini.initial_invocations == 1

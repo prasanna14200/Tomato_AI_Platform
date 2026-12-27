@@ -2,11 +2,20 @@
 
 The monorepo will contain independently runnable gateway, control plane, trace worker, evaluation worker, refund agent, and React admin frontend. Gateway bootstrap, provider adapters, internal team-key authentication, and a chat endpoint with JSON and SSE responses exist. Stage 3.10 integrates trusted routing and resilience; Stages 4.10 and 5.10 add opt-in accounting and guardrail/cache integration. Normal public enforcement is disabled by default. Durable production state and live provider verification remain pending. Future locations may include `services/control_plane/`, `workers/trace/`, `workers/evaluation/`, `agents/refund/`, and `frontend/`; no empty modules are generated for them now.
 
-Stage 6.1 proposes [observability architecture and contracts](OBSERVABILITY_ARCHITECTURE.md). Stage 6.7 adds bounded token and modeled-expenditure observation without modifying Redis financial authority or public endpoints. Stage 6.8 adds opt-in bounded cache and guardrail operation metrics; gateway invalidation telemetry awaits an actual gateway invalidation path. Stage 6.9 adds authenticated tenant-scoped retrieval from the existing trace database. Stage 6.2–6.4 add correlation, event schemas, actual-attempt identity and an opt-in bounded in-memory trace queue. Stage 6.5 adds opt-in SQLite persistence and a bounded supervised worker. Stage 6.6 adds opt-in provider attempt metrics and minimal trusted provider trace-event production. No complete gateway event producer or public metrics endpoint is implemented. The original organizer statement and an authoritative Stage 6 substage roadmap are not available in this checkout.
+Stage 6.1 proposes [observability architecture and contracts](OBSERVABILITY_ARCHITECTURE.md). Stage 6.7 adds bounded token and modeled-expenditure observation without modifying Redis financial authority or public endpoints. Stage 6.8 adds opt-in bounded cache and guardrail operation metrics; gateway invalidation telemetry awaits an actual gateway invalidation path. Stage 6.9 adds authenticated tenant-scoped retrieval from the existing trace database. Stage 6.2–6.4 add correlation, event schemas, actual-attempt identity and an opt-in bounded in-memory trace queue. Stage 6.5 adds opt-in SQLite persistence and a bounded supervised worker. Stage 6.6 adds opt-in provider attempt metrics and minimal trusted provider trace-event production. Stage 6.10 connects opted-in gateway event producers to the queue, worker and retrieval path. No public metrics endpoint exists. The original organizer statement and an authoritative Stage 6 substage roadmap are not available in this checkout.
 
 Stage 6.2 adds server-owned request and trace UUID4 identities at the outer HTTP ASGI boundary. Trusted authentication binds the team; request-local `ContextVar` and ASGI state carry the immutable context across JSON and SSE execution, with token reset after owned-stream cleanup. Stage 6.3 adds separate executor-owned actual-attempt identity and version 1 structural trace-event schemas. RPM admission and financial reservations retain separate identities. No runtime event producer, queue, worker, storage, metrics, or retrieval is added.
 
 Stage 4.1 proposes the separate [M3 budget and rate-limiting architecture](BUDGET_ARCHITECTURE.md). Stage 4.2 adds optional application-scoped Redis connectivity, versioned key builders and bounded trusted Lua execution. Stage 4.3 adds atomic per-key RPM admission. Stage 4.4 adds exact modeled and actual INR cost arithmetic. Stages 4.5–4.8 add Redis-backed reservation, attempt authorization, settlement, uncertain liability and streaming accounting. Stage 4.9 provisions evaluation policy and budget state; Stage 4.10 connects optional authenticated chat RPM and financial enforcement. Normal public enforcement is still disabled by default.
+
+Stage 6.10 integrates explicitly opted-in chat traces across outer ASGI
+correlation, trusted auth and RPM admission, cache and guardrail operations,
+actual provider attempts, circuit decisions, confirmed accounting outcomes,
+stream completion, the bounded queue, SQLite persistence and authenticated
+tenant retrieval. Optional telemetry failure does not change provider or Redis
+financial decisions. Version-1 event fields remain fixed; the cache and
+guardrail outcome vocabulary grows additively. Trace persistence remains best
+effort, with no complete-ledger or exactly-once guarantee.
 
 ## Boundaries and communication
 
@@ -23,7 +32,7 @@ PostgreSQL with pgvector is planned for durable records and vectors; Redis for o
 
 ## Future full request lifecycle
 
-Authenticate team key; apply optional RPM admission; check original input topics and protect input; resolve trusted routing and streaming compatibility; check eligible team-isolated cache; on miss or bypass, execute bounded provider attempts with circuit and financial authorization, then reconcile usage; protect output before delivery and populate eligible cache entries. A cache hit receives current output protection but no new provider expenditure. Stages 4.10 and 5.10 implement this composition only when trusted dependencies explicitly enable it. Sanitized trace submission, background persistence and metrics remain proposed Stage 6 work.
+Authenticate team key; apply optional RPM admission; check original input topics and protect input; resolve trusted routing and streaming compatibility; check eligible team-isolated cache; on miss or bypass, execute bounded provider attempts with circuit and financial authorization, then reconcile usage; protect output before delivery and populate eligible cache entries. A cache hit receives current output protection but no new provider expenditure. Stages 4.10 and 5.10 implement this composition only when trusted dependencies explicitly enable it. Stage 6.10 observes this flow only when the application explicitly composes trace persistence.
 
 ## Stage 3.1 routing contracts and candidate boundary
 

@@ -2,6 +2,17 @@
 
 An internal multi-provider LLM gateway planned for about 40 product teams. The current gateway has team-key authentication, Gemini and Groq provider adapters, and an OpenAI-compatible Chat Completions subset with JSON and SSE responses. Stages 3–5 add trusted routing and resilience, optional accounting integration, and optional guardrail/cache integration. Normal public accounting and guardrail enforcement remain disabled by default. Production persistence and live provider compatibility remain pending. Stage 6.1 documents the proposed [observability architecture](docs/OBSERVABILITY_ARCHITECTURE.md); Stage 6.2 adds internal request correlation identity; Stage 6.3 adds structural event schemas and executor-owned actual-attempt identity; Stage 6.4 adds an opt-in bounded in-memory trace queue. Stage 6.5 adds opt-in SQLite storage and a supervised worker with bounded batches/retries. Stage 6.6 adds opt-in bounded provider attempt metrics and owner-specific provider trace events. Stage 6.7 adds bounded token and modeled-expenditure telemetry, not provider billing or public Redis settlement changes. Stage 6.8 adds opt-in bounded cache and guardrail decision metrics at actual operation boundaries. Stage 6.9 adds opt-in authenticated, tenant-scoped trace retrieval. No public metrics endpoint exists.
 
+Stage 6.10 connects opt-in request, provider, circuit, accounting, cache and
+guardrail events to the bounded queue, SQLite worker and authenticated trace
+endpoint. Configure a trace queue and SQLite persistence explicitly in
+`create_app`; the module-level bootstrap remains unchanged. Trace delivery is
+best effort and Redis remains the financial authority. The trace endpoint
+returns only events bound to the authenticated team; unbound ingress and failed
+authentication events are not tenant-retrievable. There is no public metrics
+endpoint or live-provider certification.
+The [Stage 6.10 acceptance matrix](docs/M6_OBSERVABILITY_ACCEPTANCE.md) records
+source and regression evidence for all 60 requested scenarios.
+
 ## Local setup (Python 3.11)
 
 ```powershell

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import fields
@@ -42,6 +43,12 @@ from services.gateway.observability.correlation import (
     exit_correlation,
 )
 from services.gateway.observability.decision_metrics import DecisionMetrics
+from services.gateway.observability.events import (
+    MAX_ELAPSED_MS,
+    RequestCompletionEvent,
+    RequestIngressEvent,
+    StreamingLifecycleEvent,
+)
 from services.gateway.observability.metrics import ProviderMetrics
 from services.gateway.observability.persistence import (
     SQLiteTraceStore,
@@ -50,6 +57,7 @@ from services.gateway.observability.persistence import (
 )
 from services.gateway.observability.queue import BoundedTraceQueue
 from services.gateway.observability.retrieval import SQLiteTraceReader, TraceRetrievalConfig
+from services.gateway.observability.submission import submit_request_event
 from services.gateway.providers.base import ModelCapabilities
 from services.gateway.providers.gemini import GeminiAdapter
 from services.gateway.providers.groq import GroqAdapter
@@ -91,18 +99,31 @@ class GatewayApplication(FastAPI):
             return
 
         response_started = False
+        response_done = False
+        response_status = None
+        request_failed = False
+        trace_chat = scope.get("method") == "POST" and scope.get("path") == "/v1/chat/completions"
+        started_ns = time.monotonic_ns() if trace_chat else None
+        if trace_chat:
+            # FastAPI sets this in super().__call__, after this outer ingress boundary.
+            scope["app"] = self
+            submit_request_event(scope, RequestIngressEvent, outcome="started")
 
         async def tracked_send(message):
-            nonlocal response_started
+            nonlocal response_started, response_done, response_status
             if message["type"] == "http.response.start":
                 response_started = True
+                response_status = message.get("status")
                 scope["_tomato_response_committed"] = True
             await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                response_done = True
 
         try:
             try:
                 await super().__call__(scope, receive, tracked_send)
             except Exception:
+                request_failed = True
                 # Starlette sends the safe 500 response, then re-raises the
                 # original exception. Do not pass its traceback to Uvicorn.
                 _logger.error("Unhandled gateway request; internal_error")
@@ -112,12 +133,40 @@ class GatewayApplication(FastAPI):
         finally:
             try:
                 owned_stream = scope.get("state", {}).pop(STREAM_STATE_KEY, None)
+                stream_outcome = getattr(owned_stream, "_trace_outcome", None)
                 if owned_stream is not None:
                     try:
                         await owned_stream.aclose()
                     except Exception:
                         _logger.error("Streaming cleanup failed; internal_error")
             finally:
+                if trace_chat and started_ns is not None:
+                    elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
+                    if 0 <= elapsed_ms <= MAX_ELAPSED_MS:
+                        cancellation = isinstance(sys.exc_info()[1], asyncio.CancelledError)
+                        if stream_outcome in {"complete", "failed", "cancelled", "disconnected"}:
+                            submit_request_event(
+                                scope,
+                                StreamingLifecycleEvent,
+                                outcome=stream_outcome,
+                                elapsed_ms=elapsed_ms,
+                            )
+                        outcome = (
+                            "cancelled"
+                            if cancellation
+                            else "disconnected"
+                            if stream_outcome == "disconnected"
+                            else "failed"
+                            if request_failed
+                            or stream_outcome in {"failed", "cancelled"}
+                            or response_status is None
+                            or response_status >= 400
+                            or not response_done
+                            else "success"
+                        )
+                        submit_request_event(
+                            scope, RequestCompletionEvent, outcome=outcome, elapsed_ms=elapsed_ms
+                        )
                 try:
                     exit_correlation(scope, correlation_token)
                 except CorrelationError:
@@ -299,6 +348,13 @@ def create_app(
         accounting is not None or accounting_eligibility is not None
     ):
         raise ValueError("disabled accounting cannot configure accounting dependencies")
+    request_trace_queue = (
+        trace_queue
+        if trace_persistence is not None
+        or trace_store is not None
+        or trace_persistence_worker is not None
+        else None
+    )
     if accounting_enforcement_active and executor_factory is not None:
         raise ValueError("active accounting requires the application-owned executor")
     if chat_service is not None:
@@ -330,6 +386,8 @@ def create_app(
             raise ValueError("custom ChatService must use the application provider metrics")
         if getattr(chat_service, "_decision_metrics", None) is not decision_metrics:
             raise ValueError("custom ChatService must use application decision metrics")
+        if getattr(chat_service, "_trace_queue", None) is not request_trace_queue:
+            raise ValueError("custom ChatService must use application request trace queue")
 
     trace_owner_token = object()
 
@@ -432,6 +490,7 @@ def create_app(
                     accounting_enforcement_active=accounting_enforcement_active,
                     accounting_eligibility=accounting_eligibility,
                     provider_metrics=provider_metrics,
+                    trace_queue=request_trace_queue,
                 )
             )
             if not isinstance(executor, ResilienceExecutor):
@@ -468,6 +527,7 @@ def create_app(
                 strict_routing=strict_routing,
                 guardrail_integration=guardrail_integration,
                 decision_metrics=decision_metrics,
+                trace_queue=request_trace_queue,
             )
             application.state.http_client = client
             application.state.auth_repository = repository
@@ -575,6 +635,7 @@ def create_app(
             if trace_retrieval is not None:
                 trace_reader = SQLiteTraceReader(trace_retrieval)
             application.state.trace_reader = trace_reader
+            application.state.trace_request_events = persistence_worker is not None
             yield
         finally:
             reader_cancellation = None
@@ -610,6 +671,7 @@ def create_app(
             application.state.trace_store = None
             application.state.trace_persistence_worker = None
             application.state.trace_reader = None
+            application.state.trace_request_events = False
             application.state.provider_metrics = None
             application.state.decision_metrics = None
             application.state.redis_foundation = None

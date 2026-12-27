@@ -1,5 +1,37 @@
 # Project status
 
+## Stage 6.10 end-to-end observability integration (ready for independent review)
+
+- Explicit SQLite trace-persistence composition now emits bounded request ingress,
+  trusted authentication, applicable RPM admission, stream lifecycle and one
+  terminal chat event alongside existing actual-attempt and decision events.
+  A partial SSE failure is recorded as failed even after an HTTP 200 start.
+  Unbound ingress and failed authentication are excluded from tenant retrieval.
+- The executor optionally emits circuit and financial outcomes. Actual-attempt
+  IDs appear only after invocation identity exists. Financial denial and
+  circuit-open skips have no fabricated attempt ID. Authorized held cost comes
+  from the issued reservation; settled cost comes from a confirmed accounting
+  record. Redis retains financial authority.
+- Additive version-1 cache outcomes distinguish unsafe evidence, write success,
+  write failure and cancellation from backend unavailability. Guardrail
+  cancellation is distinct. Existing version-1 fields and old outcomes remain
+  valid; no stored event is reinterpreted. A new fixed `routing_decision` type
+  records the first ranked target or an empty plan; it does not claim actual
+  invocation or provider success.
+- An offline gateway request was enqueued, written by the SQLite worker and
+  retrieved through the authenticated route with correlated request, trace and
+  actual-attempt identities. A real-Redis HTTP settlement test also verifies
+  the retrieved confirmed monetary record. Telemetry rejection and partial
+  streaming failure have focused regressions.
+- Queue and SQLite delivery remain best effort. No public metrics endpoint,
+  normal production bootstrap activation, live-provider verification, global
+  retention policy or exactly-once delivery is claimed.
+- The source-grounded 60-scenario matrix is in
+  `docs/M6_OBSERVABILITY_ACCEPTANCE.md` (58 DIRECT, 2 INDIRECT). The complete
+  Redis-enabled regression passed 1614 tests with one existing
+  `StarletteDeprecationWarning`; Ruff format (256 files), lint, `pip check`,
+  and `git diff --check` passed. No live provider calls were made.
+
 ## Stage 6.9 authenticated trace retrieval (ready for independent review)
 - Added opt-in `GET /v1/traces/{trace_id}` using the existing bearer-key
   dependency. Team identity comes from authentication; SQL filters by indexed

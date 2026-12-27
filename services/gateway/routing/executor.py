@@ -11,11 +11,13 @@ import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, TypeVar
 
 import anyio
 from pydantic import BaseModel
 
+from services.gateway.accounting.money import AttemptCost
 from services.gateway.api.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
@@ -42,6 +44,7 @@ from services.gateway.providers.transport import build_payload
 if TYPE_CHECKING:
     from services.gateway.accounting.budget import ProviderAttemptAccounting
     from services.gateway.accounting.pricing import PricingSnapshot
+    from services.gateway.observability.queue import BoundedTraceQueue
 
 from .backoff import RetryPolicy, schedule_retry
 from .chaos import ChaosDirective, ChaosEvidence
@@ -512,6 +515,7 @@ class ResilienceExecutor:
         accounting_enforcement_active: bool = False,
         accounting_eligibility: Callable[[ResolvedTarget], bool] | None = None,
         provider_metrics: ProviderMetrics | None = None,
+        trace_queue: BoundedTraceQueue | None = None,
     ) -> None:
         if not isinstance(registry, ProviderRegistry) or not isinstance(
             breaker, InMemoryCircuitBreaker
@@ -529,6 +533,10 @@ class ResilienceExecutor:
             raise TypeError("accounting eligibility must be callable")
         if provider_metrics is not None and type(provider_metrics) is not ProviderMetrics:
             raise TypeError("provider metrics must be application-owned")
+        from services.gateway.observability.queue import BoundedTraceQueue
+
+        if trace_queue is not None and type(trace_queue) is not BoundedTraceQueue:
+            raise TypeError("trace queue must be application-owned")
         if accounting_enforcement_active and accounting is None:
             raise ExecutionAccountingError
         if accounting_enforcement_active and accounting_eligibility is None:
@@ -544,7 +552,66 @@ class ResilienceExecutor:
         self._accounting_enforcement_active = accounting_enforcement_active
         self._accounting_eligibility = accounting_eligibility
         self._provider_metrics = provider_metrics
+        self._trace_queue = trace_queue
         self._last_time: float | None = None
+
+    def _trace_accounting(
+        self,
+        outcome: str,
+        *,
+        team: AuthenticatedTeam | None = None,
+        evidence: ActualAttemptEvidence | None = None,
+        cost: AttemptCost | None = None,
+    ) -> None:
+        if self._trace_queue is None:
+            return
+        correlation = current_correlation()
+        if correlation is None or correlation.team_id is None:
+            return
+        if team is not None and (
+            type(team) is not AuthenticatedTeam or team.team_id != correlation.team_id
+        ):
+            return
+        if evidence is not None and (
+            type(evidence) is not ActualAttemptEvidence
+            or evidence.team_id != correlation.team_id
+            or evidence.request_id != correlation.request_id
+            or evidence.trace_id != correlation.trace_id
+        ):
+            return
+        try:
+            from services.gateway.observability.events import AccountingOutcomeEvent
+
+            event = AccountingOutcomeEvent.from_correlation(
+                correlation,
+                timestamp_utc=datetime.now(UTC),
+                outcome=outcome,
+                attempt_id=evidence.attempt_id if evidence is not None else None,
+                accounted_cost=cost if outcome == "settled" else None,
+                held_cost=cost if outcome in {"authorized", "uncertain"} else None,
+            )
+            self._trace_queue.submit(event)
+        except Exception:
+            _logger.error("Accounting trace submission failed; internal_error")
+
+    def _trace_circuit(self, provider: str, outcome: str) -> None:
+        if self._trace_queue is None:
+            return
+        correlation = current_correlation()
+        if correlation is None or correlation.team_id is None:
+            return
+        try:
+            from services.gateway.observability.events import CircuitDecisionEvent
+
+            event = CircuitDecisionEvent.from_correlation(
+                correlation,
+                timestamp_utc=datetime.now(UTC),
+                provider=provider,
+                outcome=outcome,
+            )
+            self._trace_queue.submit(event)
+        except Exception:
+            _logger.error("Circuit trace submission failed; internal_error")
 
     def _metric_begin(self, evidence: ActualAttemptEvidence) -> object | None:
         if self._provider_metrics is None:
@@ -691,7 +758,16 @@ class ResilienceExecutor:
             return await self._breaker.abandon(permit)
 
         try:
-            await self._cleanup(operation)
+            changed = await self._cleanup(operation)
+            if changed:
+                self._trace_circuit(
+                    permit.provider,
+                    "success"
+                    if kind == "success"
+                    else "failure"
+                    if kind == "failure"
+                    else "abandoned",
+                )
         except asyncio.CancelledError:
             raise
         except BaseException:
@@ -856,7 +932,11 @@ class ResilienceExecutor:
         except TimeoutError:
             raise ExecutionDeadlineError from None
         if not admission.admitted:
+            self._trace_circuit(target.provider, "denied")
             return None
+        self._trace_circuit(
+            target.provider, "probe" if admission.permit.recovery_probe else "admitted"
+        )
         accounting_authorization = None
         try:
             self._remaining(deadline)
@@ -890,6 +970,7 @@ class ResilienceExecutor:
                     raise ExecutionAccountingError from None
                 status = getattr(accounting, "status", None)
                 if status == "INSUFFICIENT":
+                    self._trace_accounting("denied", team=team)
                     raise ExecutionInsufficientBudgetError
                 if status != "AUTHORIZED" or not getattr(accounting, "newly_authorized", False):
                     raise ExecutionAccountingError
@@ -920,6 +1001,7 @@ class ResilienceExecutor:
         self,
         accounting_authorization: object | None,
         usage: object | None,
+        actual_attempt: ActualAttemptEvidence | None = None,
     ) -> None:
         if accounting_authorization is None:
             return
@@ -946,11 +1028,36 @@ class ResilienceExecutor:
         status = getattr(decision, "status", None)
         if status not in accepted:
             raise ExecutionAccountingError
+        if status == "SETTLED" and actual_attempt is not None:
+            try:
+                from services.gateway.accounting.budget import ReservationRecord
+
+                record = decision.record
+                if type(record) is ReservationRecord and record.status == "SETTLED":
+                    self._trace_accounting(
+                        "settled",
+                        evidence=actual_attempt,
+                        cost=AttemptCost(record.actual_cost_units),
+                    )
+            except Exception:
+                _logger.error("Accounting trace submission failed; internal_error")
+        elif status == "UNCERTAIN" and actual_attempt is not None:
+            try:
+                from services.gateway.accounting.budget import ReservationRecord
+
+                record = decision.record
+                if type(record) is ReservationRecord and record.status == "UNCERTAIN":
+                    self._trace_accounting(
+                        "uncertain", evidence=actual_attempt, cost=record.request.amount
+                    )
+            except Exception:
+                _logger.error("Accounting trace submission failed; internal_error")
 
     async def _reconcile_uncertain(
         self,
         accounting_authorization: object | None,
         reason: str,
+        actual_attempt: ActualAttemptEvidence | None = None,
     ) -> tuple[bool, bool]:
         if accounting_authorization is None or self._accounting is None:
             return False, True
@@ -967,6 +1074,17 @@ class ResilienceExecutor:
         if status not in {"UNCERTAIN", "EXISTING"}:
             _logger.error("Attempt reconciliation remained uncertain; internal_error")
             return False, False
+        if status == "UNCERTAIN" and actual_attempt is not None:
+            try:
+                from services.gateway.accounting.budget import ReservationRecord
+
+                record = decision.record
+                if type(record) is ReservationRecord and record.status == "UNCERTAIN":
+                    self._trace_accounting(
+                        "uncertain", evidence=actual_attempt, cost=record.request.amount
+                    )
+            except Exception:
+                _logger.error("Accounting trace submission failed; internal_error")
         return False, True
 
     async def _retry_wait(
@@ -1144,6 +1262,7 @@ class ResilienceExecutor:
                     attempt_sequence: int = sequence,
                     retry_attempt: bool = local > 1,
                     fallback_attempt: bool = bool(records) and local == 1,
+                    authorization: object | None = accounting_authorization,
                 ) -> ChatCompletionResponse:
                     nonlocal attempt_request_fingerprint, actual_attempt, initiated, metric_token
                     provider_request = request
@@ -1171,6 +1290,12 @@ class ResilienceExecutor:
                         team=team,
                     )
                     initiated = True
+                    if authorization is not None:
+                        self._trace_accounting(
+                            "authorized",
+                            evidence=actual_attempt,
+                            cost=authorization.record.request.amount,
+                        )
                     metric_token = self._metric_begin(actual_attempt)
                     try:
                         result = await adapter.complete(provider_request, model=target.model)
@@ -1223,6 +1348,7 @@ class ResilienceExecutor:
                     cleanup_cancelled, reconciled = await self._reconcile_uncertain(
                         accounting_authorization,
                         reason,
+                        actual_attempt,
                     )
                     await self._settle(permit, "failure", classification, primary=error)
                     if cleanup_cancelled:
@@ -1266,6 +1392,7 @@ class ResilienceExecutor:
                         else "provider_timeout"
                         if isinstance(error, ExecutionDeadlineError)
                         else "accounting_failure",
+                        actual_attempt,
                     )
                     await self._settle(permit, "abandon", primary=error)
                     if cleanup_cancelled and not isinstance(error, asyncio.CancelledError):
@@ -1290,17 +1417,19 @@ class ResilienceExecutor:
                         await self._reconcile_success(
                             accounting_authorization,
                             response.usage,
+                            actual_attempt,
                         )
                     except asyncio.CancelledError as cancellation:
                         await self._reconcile_uncertain(
                             accounting_authorization,
                             "cancellation",
+                            actual_attempt,
                         )
                         await self._settle(permit, "abandon", primary=cancellation)
                         raise
                     except BaseException as accounting_error:
                         cleanup_cancelled, _ = await self._reconcile_uncertain(
-                            accounting_authorization, "accounting_failure"
+                            accounting_authorization, "accounting_failure", actual_attempt
                         )
                         await self._settle(permit, "abandon", primary=accounting_error)
                         if cleanup_cancelled:
@@ -1484,6 +1613,7 @@ class ResilienceExecutor:
                         attempt_sequence: int = sequence,
                         retry_attempt: bool = local > 1,
                         fallback_attempt: bool = bool(records) and local == 1,
+                        authorization: object | None = accounting_authorization,
                     ) -> ChatCompletionChunk:
                         nonlocal actual_attempt, metric_token
                         actual_attempt = ActualAttemptEvidence.new(
@@ -1494,6 +1624,12 @@ class ResilienceExecutor:
                             correlation=current_correlation(),
                             team=team,
                         )
+                        if authorization is not None:
+                            self._trace_accounting(
+                                "authorized",
+                                evidence=actual_attempt,
+                                cost=authorization.record.request.amount,
+                            )
                         metric_token = self._metric_begin(actual_attempt)
                         return await anext(chunks)
 
@@ -1553,6 +1689,7 @@ class ResilienceExecutor:
                     await self._reconcile_success(
                         accounting_authorization,
                         object() if invalid_usage else usage,
+                        actual_attempt,
                     )
                     await self._settle(permit, "success")
                     records.append(
@@ -1589,7 +1726,7 @@ class ResilienceExecutor:
                         else "provider_error"
                     )
                     reconciliation_cancelled, reconciled = await self._reconcile_uncertain(
-                        accounting_authorization, reason
+                        accounting_authorization, reason, actual_attempt
                     )
                     await self._settle(permit, "failure", classification, primary=error)
                     records.append(
@@ -1652,7 +1789,7 @@ class ResilienceExecutor:
                         else "accounting_failure"
                     )
                     reconciliation_cancelled, _ = await self._reconcile_uncertain(
-                        accounting_authorization, reason
+                        accounting_authorization, reason, actual_attempt
                     )
                     await self._settle(permit, "abandon", primary=error)
                     records.append(

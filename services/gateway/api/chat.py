@@ -21,6 +21,8 @@ from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.chat.dependencies import get_chat_service
 from services.gateway.chat.errors import ChatConfigurationError
 from services.gateway.chat.service import ChatService
+from services.gateway.observability.events import RPMAdmissionEvent, SyntheticDecisionEvent
+from services.gateway.observability.submission import submit_request_event
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.executor import ExecutionAccountingError
 
@@ -30,6 +32,7 @@ router = APIRouter()
 async def _admit_authenticated_request(
     application_state,
     team: AuthenticatedTeam,
+    scope,
 ) -> None:
     if not getattr(application_state, "accounting_enforcement_active", False):
         return
@@ -59,13 +62,17 @@ async def _admit_authenticated_request(
     except asyncio.CancelledError:
         raise
     except BaseException:
+        submit_request_event(scope, RPMAdmissionEvent, outcome="unavailable")
         raise RateLimitUnavailableError from None
     if type(decision.admitted) is not bool:
         raise RateLimitUnavailableError
     if not decision.admitted:
         if decision.retry_after_seconds is None:
+            submit_request_event(scope, RPMAdmissionEvent, outcome="unavailable")
             raise RateLimitUnavailableError
+        submit_request_event(scope, RPMAdmissionEvent, outcome="denied")
         raise RateLimitDeniedError(decision.retry_after_seconds)
+    submit_request_event(scope, RPMAdmissionEvent, outcome="admitted")
 
 
 @router.post("/v1/chat/completions", response_model=ChatCompletionResponse)
@@ -97,7 +104,7 @@ async def create_chat_completion(
     if getattr(application_state, "accounting_enforcement_active", False):
         if not isinstance(service, ChatService) or not service._strict_routing:
             raise ExecutionAccountingError
-    await _admit_authenticated_request(application_state, team)
+    await _admit_authenticated_request(application_state, team, http_request.scope)
     execution_kwargs = None
     if isinstance(service, ChatService) and service._strict_routing:
         state["_tomato_execution_evidence"] = {"attempts": [], "synthetic": []}
@@ -105,6 +112,15 @@ async def create_chat_completion(
         def record_execution(attempts, synthetic):
             state["_tomato_execution_evidence"]["attempts"] = attempts
             state["_tomato_execution_evidence"]["synthetic"] = list(synthetic)
+
+        def record_synthetic(evidence):
+            state["_tomato_execution_evidence"]["synthetic"].append(evidence)
+            submit_request_event(
+                http_request.scope,
+                SyntheticDecisionEvent,
+                provider=evidence.provider,
+                outcome=evidence.outcome,
+            )
 
         execution_kwargs = {
             "chaos": chaos,
@@ -115,7 +131,7 @@ async def create_chat_completion(
                 else True
             ),
             "on_execution": record_execution,
-            "on_synthetic": state["_tomato_execution_evidence"]["synthetic"].append,
+            "on_synthetic": record_synthetic,
         }
     elif chaos is not None:
         raise ChatConfigurationError

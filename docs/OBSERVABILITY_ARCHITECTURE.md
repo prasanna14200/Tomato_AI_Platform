@@ -1,5 +1,45 @@
 # Observability architecture and contracts (Stage 6.1 proposal)
 
+## Stage 6.10 integrated flow and compatibility
+
+An explicitly configured queue plus SQLite worker enables chat request
+lifecycle events. The ASGI owner creates unbound ingress correlation and emits
+one terminal outcome after response and stream cleanup. Authentication binds
+the trusted team; applicable RPM admission emits its actual decision. Cache
+and guardrail observers emit sanitized events at real operations. The executor
+creates one unique actual-attempt ID at each adapter invocation and optionally
+emits circuit and financial decisions. The bounded queue performs no SQLite
+I/O on the request path. A worker writes canonical events, and the authenticated
+read-only endpoint filters by team and trace.
+
+Request and attempt outcomes are distinct. An SSE terminal error after an HTTP
+200 start is a failed request. Circuit-open and synthetic skips, cache hits and
+financial denials create no actual-attempt ID. Financial authorization and
+settlement remain Redis decisions: held cost comes from the issued reservation,
+settled cost from a confirmed settlement record, and uncertain liability keeps
+its held amount. Provider usage is never inferred to be settled expenditure.
+
+Version 1 retains its field sets and canonical parser. Fixed cache outcomes
+`unsafe`, `write_stored`, `write_failed` and `cancelled`, plus guardrail
+`cancelled`, are additive allowed values. Previously stored version-1 events
+retain their meanings. A fixed additive `routing_decision` event identifies
+the first ranked target or an empty plan; it also records the heuristic input
+estimate and output estimation limit. Neither is validated provider usage or a
+guaranteed context-window bound. The target is not actual execution evidence.
+No arbitrary metadata or raw payload field was added.
+Current readers accept representative pre-Stage-6.10 canonical authentication
+and cache-miss payloads. Compatibility is backward readability in the updated
+reader; older strict readers reject the new event type and outcome values.
+Unbound ingress and failed-authentication rows cannot be retrieved by a tenant.
+The gateway has no invalidation call to emit.
+
+Submission and worker persistence are best effort; no trace is a complete or
+durable financial ledger. Event, queue, batch, SQLite read/write, metrics,
+response and shutdown bounds from Stages 6.3–6.9 remain in force. Blocked
+SQLite threads cannot be forcibly terminated. No public metrics endpoint,
+production retention policy, normal bootstrap activation or live-provider
+certification is included.
+
 **Status:** Stages 6.1–6.4 provide architecture, correlation, event contracts
 and a bounded queue. Stage 6.5 adds opt-in SQLite persistence and a worker;
 Stage 6.6 adds opt-in provider metrics and minimal provider event production.
@@ -63,8 +103,8 @@ corruption response; raw database content and paths are never returned.
 Tenant isolation relies on the trusted Stage 6.5 writer and authenticated team
 identity, not possession of a trace ID or cursor. This is a local, best-effort
 trace store, not a distributed or financial ledger. Retention and operator
-access policy remain deployment work. Stage 6.10 may extend trace production
-and event outcome distinctions; this stage adds no sensitive event fields.
+access policy remain deployment work. Stage 6.10 extends trace production
+and fixed event outcomes without adding sensitive event fields.
 
 ## Stage 6.8 cache and guardrail decision metrics
 

@@ -13,6 +13,8 @@ from services.gateway.observability.correlation import (
     bind_authenticated_team,
     current_correlation,
 )
+from services.gateway.observability.events import AuthenticationEvent
+from services.gateway.observability.submission import submit_request_event
 
 from .errors import AuthenticationError, AuthenticationUnavailableError
 from .keys import validate_credential
@@ -27,7 +29,12 @@ class AuthHTTPError(Exception):
         self.status_code = status_code
 
 
-async def auth_http_error_handler(_request: Request, exc: AuthHTTPError) -> JSONResponse:
+async def auth_http_error_handler(request: Request, exc: AuthHTTPError) -> JSONResponse:
+    submit_request_event(
+        request.scope,
+        AuthenticationEvent,
+        outcome="failed" if exc.status_code == 401 else "unavailable",
+    )
     if exc.status_code == 401:
         error = ErrorDetail(
             message="Invalid API key.", type="authentication_error", code="invalid_api_key"
@@ -82,6 +89,7 @@ async def get_authenticated_team(
             isinstance(state, dict) and CORRELATION_STATE_KEY in state
         ):
             bind_authenticated_team(request.scope, team)
+        submit_request_event(request.scope, AuthenticationEvent, outcome="succeeded")
         return team
     except AuthenticationError:
         raise AuthHTTPError(401) from None

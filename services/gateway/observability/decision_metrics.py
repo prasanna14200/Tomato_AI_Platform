@@ -185,15 +185,22 @@ class DecisionMetrics:
             correlation = current_correlation()
             if correlation is None or correlation.team_id is None:
                 return
-            if outcome == "cancelled":
-                return  # Version 1 has no cancellation outcome.
             now = datetime.now(UTC)
             if kind in _CACHE_KINDS:
-                if kind not in {"lookup", "decision"}:
-                    return  # Version 1 has no write or invalidation event outcome.
-                if outcome == "unsafe":
-                    return  # Unsafe evidence is distinct from backend unavailability.
-                mapped = outcome if outcome in {"hit", "miss", "bypass"} else "unavailable"
+                if kind == "invalidate":
+                    return  # No gateway invalidation operation exists.
+                if kind == "write":
+                    mapped = {
+                        "stored": "write_stored",
+                        "error": "write_failed",
+                        "cancelled": "cancelled",
+                    }[outcome]
+                else:
+                    mapped = (
+                        outcome
+                        if outcome in {"hit", "miss", "bypass", "unsafe", "cancelled"}
+                        else "unavailable"
+                    )
                 event = CacheDecisionEvent.from_correlation(
                     correlation, timestamp_utc=now, outcome=mapped
                 )
@@ -214,7 +221,8 @@ class DecisionMetrics:
                         "blocked": "streaming_protection_unsupported",
                     },
                 }[kind].get(
-                    outcome, outcome if outcome in {"redacted", "bypassed"} else "unavailable"
+                    outcome,
+                    outcome if outcome in {"redacted", "bypassed", "cancelled"} else "unavailable",
                 )
                 event = GuardrailDecisionEvent.from_correlation(
                     correlation, timestamp_utc=now, phase=phase, outcome=mapped

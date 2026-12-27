@@ -37,6 +37,8 @@ from services.gateway.observability.correlation import (
     enter_correlation,
     exit_correlation,
 )
+from services.gateway.observability.events import parse_event
+from services.gateway.observability.queue import BoundedTraceQueue
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.errors import (
     ProviderAuthenticationError,
@@ -180,7 +182,7 @@ def chunk(model, *, finish=None, usage=None):
     return ChatCompletionChunk.model_validate(data)
 
 
-def setup(*, policy=None, breaker_policy=None, accounting=None):
+def setup(*, policy=None, breaker_policy=None, accounting=None, trace_queue=None):
     registry = ProviderRegistry()
     first = Adapter("gemini", "model-a")
     second = Adapter("groq", "model-b")
@@ -204,12 +206,144 @@ def setup(*, policy=None, breaker_policy=None, accounting=None):
         sleeper=sleep,
         jitter=lambda: 1.0,
         accounting=accounting,
+        trace_queue=trace_queue,
     )
     candidates = {}
     for adapter in (first, second):
         target = ResolvedTarget(adapter.name, adapter.model)
         candidates[adapter.name] = RoutingCandidate(ModelProfile(target), CAPS)
     return executor, breaker, clock, waits, first, second, candidates
+
+
+@pytest.mark.asyncio
+async def test_accounting_trace_uses_confirmed_authorization_and_settlement_evidence():
+    queue = BoundedTraceQueue()
+    accounting = TrackingAccounting()
+    executor, _, _, _, first, _, candidates = setup(accounting=accounting, trace_queue=queue)
+    first.actions = [response("model-a")]
+    scope = {"type": "http", "state": {}}
+    token = enter_correlation(scope)
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    try:
+        bind_authenticated_team(scope, team)
+        result = await executor.complete(
+            request(),
+            priced_plan(candidates, "gemini"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+            team=team,
+        )
+        leases = []
+        while (item := queue.acquire_nowait()) is not None:
+            leases.append(item)
+        events = [
+            event
+            for item in leases
+            if (event := parse_event(item.payload)).event_type == "accounting_outcome"
+        ]
+        assert [event.outcome for event in events] == ["authorized", "settled"]
+        assert {event.attempt_id for event in events} == {
+            result.attempts[0].actual_attempt.attempt_id
+        }
+        assert events[0].held_cost.units > 0
+        assert events[1].accounted_cost.units == 0
+        assert all(queue.complete(item) for item in leases)
+    finally:
+        exit_correlation(scope, token)
+
+
+@pytest.mark.asyncio
+async def test_accounting_trace_preserves_uncertain_and_pre_invocation_denial():
+    team = AuthenticatedTeam("team_a", "Team A", "key_a")
+    for status in ("AUTHORIZED", "INSUFFICIENT"):
+        queue = BoundedTraceQueue()
+        accounting = TrackingAccounting() if status == "AUTHORIZED" else Accounting(status)
+        executor, _, _, _, first, _, candidates = setup(accounting=accounting, trace_queue=queue)
+        first.actions = [response("model-a").model_copy(update={"usage": None})]
+        scope = {"type": "http", "state": {}}
+        token = enter_correlation(scope)
+        try:
+            bind_authenticated_team(scope, team)
+            if status == "INSUFFICIENT":
+                with pytest.raises(ExecutionAccountingError):
+                    await executor.complete(
+                        request(),
+                        priced_plan(candidates, "gemini"),
+                        authorize=allow,
+                        committed=uncommitted,
+                        replay_permitted=True,
+                        team=team,
+                    )
+                assert first.calls == 0
+            else:
+                result = await executor.complete(
+                    request(),
+                    priced_plan(candidates, "gemini"),
+                    authorize=allow,
+                    committed=uncommitted,
+                    replay_permitted=True,
+                    team=team,
+                )
+                assert result.attempts[0].actual_attempt is not None
+            leases = []
+            while (item := queue.acquire_nowait()) is not None:
+                leases.append(item)
+            events = [
+                event
+                for item in leases
+                if (event := parse_event(item.payload)).event_type == "accounting_outcome"
+            ]
+            if status == "INSUFFICIENT":
+                assert [event.outcome for event in events] == ["denied"]
+                assert events[0].attempt_id is None
+            else:
+                assert [event.outcome for event in events] == ["authorized", "uncertain"]
+                assert events[1].held_cost == events[0].held_cost
+                assert events[1].accounted_cost is None
+            assert all(queue.complete(item) for item in leases)
+        finally:
+            exit_correlation(scope, token)
+
+
+@pytest.mark.asyncio
+async def test_circuit_open_trace_skips_provider_without_actual_attempt_identity():
+    queue = BoundedTraceQueue()
+    executor, breaker, _, _, first, second, candidates = setup(
+        breaker_policy=CircuitBreakerPolicy(1, 5), trace_queue=queue
+    )
+    permit = (await breaker.acquire("gemini")).permit
+    await breaker.record_failure(permit, classify_failure(ProviderTimeoutError("gemini")))
+    second.actions = [response("model-b")]
+    scope = {"type": "http", "state": {}}
+    token = enter_correlation(scope)
+    try:
+        bind_authenticated_team(scope, AuthenticatedTeam("team_a", "Team A", "key_a"))
+        result = await executor.complete(
+            request(),
+            plan(candidates, "gemini", "groq"),
+            authorize=allow,
+            committed=uncommitted,
+            replay_permitted=True,
+        )
+        leases = []
+        while (item := queue.acquire_nowait()) is not None:
+            leases.append(item)
+        circuit = [
+            event
+            for item in leases
+            if (event := parse_event(item.payload)).event_type == "circuit_decision"
+        ]
+        assert [(event.provider, event.outcome) for event in circuit] == [
+            ("gemini", "denied"),
+            ("groq", "admitted"),
+            ("groq", "success"),
+        ]
+        assert first.calls == 0 and second.calls == 1
+        assert len(result.attempts) == 1 and result.attempts[0].provider == "groq"
+        assert all(queue.complete(item) for item in leases)
+    finally:
+        exit_correlation(scope, token)
 
 
 def plan(candidates, *ordered):

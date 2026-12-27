@@ -1,5 +1,30 @@
 # Architecture decisions
 
+## Stage 6.10 integrated trace ownership
+
+- Keep ordinary bootstrap unchanged. Request-level events activate only when
+  a bounded trace queue and its SQLite worker are explicitly composed. The
+  outer ASGI owner emits ingress and one terminal chat outcome; trusted auth
+  and RPM boundaries emit their decisions. The streaming response distinguishes
+  completion from post-start error and disconnection. HTTP 200 alone is not
+  streaming success.
+- The executor emits financial events only from confirmed accounting decisions.
+  Optional trace submission cannot authorize, settle or release a reservation.
+  Issued held amounts and confirmed settlement records supply exact `10^-24`
+  INR units; missing or ambiguous evidence is not inferred from provider usage.
+  Circuit decisions and synthetic skips remain separate from adapter attempts.
+- Extend only the permitted outcome vocabulary of version-1 cache and guardrail
+  events. Preserve existing field sets and meanings for stored events. Unsafe
+  cache evidence is distinct from backend unavailability; write success,
+  write failure and cancellation have fixed outcomes. Gateway cache invalidation
+  remains absent because the gateway has no invalidation operation. Add a
+  fixed version-1 `routing_decision` event type for a trusted ranked plan.
+  Its first target and heuristic token estimate are planning results, never
+  proof of adapter invocation or validated provider usage.
+- Bounded queue offers and worker persistence are best effort. Queue rejection,
+  process crash and SQLite failure can leave incomplete traces. Tenant retrieval
+  excludes unbound ingress and failed-authentication events.
+
 ## Stage 6.9 tenant-scoped trace retrieval
 
 - `GET /v1/traces/{trace_id}` uses the existing authenticated team-key

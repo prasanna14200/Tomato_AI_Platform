@@ -330,6 +330,30 @@ async def test_guardrail_redaction_event_serializes_with_fixed_sanitized_fields(
         exit_correlation(scope, token)
 
 
+@pytest.mark.asyncio
+async def test_guardrail_block_and_failure_trace_outcomes_are_fixed():
+    queue = BoundedTraceQueue()
+    metrics = DecisionMetrics(trace_queue=queue)
+    scope = {"type": "http", "state": {}}
+    token = enter_correlation(scope)
+    try:
+        bind_authenticated_team(scope, AuthenticatedTeam("team_a", "Synthetic team", "key_a"))
+        blocked = metrics.begin("input_topic")
+        failed = metrics.begin("input_pii")
+        assert metrics.finish(blocked, "input_topic", "blocked")
+        assert metrics.finish(failed, "input_pii", "error")
+        leases = [await queue.acquire(), await queue.acquire()]
+        assert all(lease is not None for lease in leases)
+        events = [parse_event(lease.payload) for lease in leases]
+        assert [(event.phase, event.outcome) for event in events] == [
+            ("input", "blocked_topic"),
+            ("input", "unavailable"),
+        ]
+        assert all(queue.complete(lease) for lease in leases)
+    finally:
+        exit_correlation(scope, token)
+
+
 def test_trace_submission_failure_preserves_completed_measurement():
     queue = BoundedTraceQueue()
     metrics = DecisionMetrics(trace_queue=queue)
@@ -351,7 +375,7 @@ def test_trace_submission_failure_preserves_completed_measurement():
         exit_correlation(scope, token)
 
 
-def test_unsafe_cache_lookup_does_not_claim_backend_unavailable_trace():
+def test_unsafe_cache_lookup_and_backend_failure_have_distinct_trace_outcomes():
     queue = BoundedTraceQueue()
     metrics = DecisionMetrics(trace_queue=queue)
     scope = {"type": "http", "state": {}}
@@ -360,11 +384,48 @@ def test_unsafe_cache_lookup_does_not_claim_backend_unavailable_trace():
         bind_authenticated_team(scope, AuthenticatedTeam("team_a", "Synthetic team", "key_a"))
         unsafe = metrics.begin("lookup")
         assert metrics.finish(unsafe, "lookup", "unsafe")
-        assert queue.snapshot().queued_events == 0
+        assert queue.snapshot().queued_events == 1
         error = metrics.begin("lookup")
         assert metrics.finish(error, "lookup", "error")
-        assert queue.snapshot().queued_events == 1
+        assert queue.snapshot().queued_events == 2
+        first = queue.acquire_nowait()
+        second = queue.acquire_nowait()
+        assert first is not None and second is not None
+        assert [parse_event(item.payload).outcome for item in (first, second)] == [
+            "unsafe",
+            "unavailable",
+        ]
+        assert queue.complete(first) and queue.complete(second)
         assert counts(metrics.snapshot())[("lookup", "unsafe")] == 1
+    finally:
+        exit_correlation(scope, token)
+
+
+def test_cache_write_and_guardrail_cancellation_have_sanitized_trace_outcomes():
+    queue = BoundedTraceQueue()
+    metrics = DecisionMetrics(trace_queue=queue)
+    scope = {"type": "http", "state": {}}
+    token = enter_correlation(scope)
+    try:
+        bind_authenticated_team(scope, AuthenticatedTeam("team_a", "Synthetic team", "key_a"))
+        for kind, outcome in (
+            ("write", "stored"),
+            ("write", "error"),
+            ("input_pii", "cancelled"),
+        ):
+            owner = metrics.begin(kind)
+            assert metrics.finish(owner, kind, outcome)
+        leases = [queue.acquire_nowait() for _ in range(3)]
+        assert all(item is not None for item in leases)
+        assert [
+            (parse_event(item.payload).event_type, parse_event(item.payload).outcome)
+            for item in leases
+        ] == [
+            ("cache_decision", "write_stored"),
+            ("cache_decision", "write_failed"),
+            ("guardrail_decision", "cancelled"),
+        ]
+        assert all(queue.complete(item) for item in leases)
     finally:
         exit_correlation(scope, token)
 

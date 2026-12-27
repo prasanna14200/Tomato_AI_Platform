@@ -1,9 +1,13 @@
 """Authenticated chat orchestration over static compatibility or trusted routing."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from services.gateway.api.schemas import (
     ChatCompletionChunk,
@@ -26,6 +30,7 @@ from services.gateway.guardrails.output import protect_response
 from services.gateway.guardrails.pii import StaticPIIProtectionPolicyResolver, protect_request
 from services.gateway.guardrails.policy import StaticGuardrailPolicyResolver
 from services.gateway.guardrails.streaming_compatibility import evaluate_streaming_compatibility
+from services.gateway.observability.correlation import current_correlation
 from services.gateway.observability.decision_metrics import DecisionMetrics
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.chaos import ChaosDirective, ChaosEvidence
@@ -55,6 +60,9 @@ from .resolver import ModelResolver, ResolvedTarget
 _logger = logging.getLogger("tomato.gateway")
 ExecutionObserver = Callable[[tuple[AttemptRecord, ...], tuple[ChaosEvidence, ...]], None]
 
+if TYPE_CHECKING:
+    from services.gateway.observability.queue import BoundedTraceQueue
+
 
 class ChatService:
     def __init__(
@@ -69,6 +77,7 @@ class ChatService:
         strict_routing: bool = False,
         guardrail_integration: GuardrailGatewayIntegration | None = None,
         decision_metrics: DecisionMetrics | None = None,
+        trace_queue: BoundedTraceQueue | None = None,
     ) -> None:
         self._registry = registry
         self._resolver = resolver
@@ -81,6 +90,12 @@ class ChatService:
         if decision_metrics is not None and type(decision_metrics) is not DecisionMetrics:
             raise ValueError("invalid decision metrics")
         self._decision_metrics = decision_metrics
+        if trace_queue is not None:
+            from services.gateway.observability.queue import BoundedTraceQueue
+
+            if type(trace_queue) is not BoundedTraceQueue:
+                raise ValueError("invalid request trace queue")
+        self._trace_queue = trace_queue
         if strict_routing and any(
             item is None for item in (policies, discovery, executor, auth_repository)
         ):
@@ -257,6 +272,30 @@ class ChatService:
             "quality": rank_quality,
         }[policy.strategy]
         return execution_request, ranking(discovered, estimate)
+
+    def _emit_routing(self, plan: RankedPlan) -> None:
+        if self._trace_queue is None:
+            return
+        correlation = current_correlation()
+        if correlation is None or correlation.team_id is None:
+            return
+        try:
+            from services.gateway.observability.events import RoutingDecisionEvent
+
+            first = plan.candidates[0].target if plan.candidates else None
+            event = RoutingDecisionEvent.from_correlation(
+                correlation,
+                timestamp_utc=datetime.now(UTC),
+                strategy=plan.discovery_plan.policy.strategy,
+                outcome="ranked" if first is not None else "empty",
+                estimated_input_tokens=plan.token_estimate.input_tokens,
+                output_token_limit=plan.token_estimate.output_token_limit,
+                provider=first.provider if first is not None else None,
+                model=first.model if first is not None else None,
+            )
+            self._trace_queue.submit(event)
+        except Exception:
+            _logger.error("Routing trace submission failed; internal_error")
 
     def _authorize_attempt(self, team: AuthenticatedTeam, plan: RankedPlan):
         allowed = {item.target for item in plan.candidates}
@@ -489,6 +528,8 @@ class ChatService:
         ) = await self._prepare_effective_request(request, team)
         await self._evaluate_streaming(effective, team)
         prepared = await self._plan(effective, team)
+        if prepared is not None:
+            self._emit_routing(prepared[1])
 
         reuse = prompt = None
         eligibility = None
@@ -646,6 +687,8 @@ class ChatService:
         self._guardrail_bypass("output_pii")
         await self._evaluate_streaming(effective, team)
         prepared = await self._plan(effective, team)
+        if prepared is not None:
+            self._emit_routing(prepared[1])
         if prepared is not None:
             execution_request, plan = prepared
             upstream = self._executor.stream(

@@ -24,6 +24,7 @@ from services.gateway.observability.events import (
     EventId,
     RequestCompletionEvent,
     RequestIngressEvent,
+    RoutingDecisionEvent,
     TraceEventError,
     UsageSnapshot,
     parse_event,
@@ -81,6 +82,85 @@ def test_roundtrip_preserves_identity_and_rejects_unsupported_wire_shapes():
     ):
         with pytest.raises(TraceEventError):
             parse_event(malformed)
+
+
+def test_additive_v1_cache_outcomes_keep_legacy_payload_shape():
+    for outcome in (
+        "hit",
+        "miss",
+        "bypass",
+        "unavailable",
+        "unsafe",
+        "write_stored",
+        "write_failed",
+        "cancelled",
+    ):
+        event = CacheDecisionEvent.from_correlation(bound(), timestamp_utc=NOW, outcome=outcome)
+        raw = serialize_event(event)
+        document = json.loads(raw)
+        assert document["schema_version"] == 1
+        assert set(document) == {
+            "schema_version",
+            "event_type",
+            "scope",
+            "event_id",
+            "request_id",
+            "trace_id",
+            "timestamp_utc",
+            "team_id",
+            "outcome",
+        }
+        assert parse_event(raw) == event
+    with pytest.raises(TraceEventError):
+        CacheDecisionEvent.from_correlation(bound(), timestamp_utc=NOW, outcome="unknown")
+
+
+def test_routing_plan_event_does_not_claim_actual_provider_execution():
+    ranked = RoutingDecisionEvent.from_correlation(
+        bound(),
+        timestamp_utc=NOW,
+        strategy="cheapest",
+        outcome="ranked",
+        estimated_input_tokens=7,
+        output_token_limit=256,
+        provider="gemini",
+        model="model-a",
+    )
+    empty = RoutingDecisionEvent.from_correlation(
+        bound(),
+        timestamp_utc=NOW,
+        strategy="fastest",
+        outcome="empty",
+        estimated_input_tokens=7,
+        output_token_limit=256,
+    )
+    assert parse_event(serialize_event(ranked)) == ranked
+    assert parse_event(serialize_event(empty)) == empty
+    assert empty.provider is None and empty.model is None
+    for fields in (
+        {
+            "strategy": "cheapest",
+            "outcome": "ranked",
+            "estimated_input_tokens": 7,
+            "output_token_limit": 256,
+        },
+        {
+            "strategy": "quality",
+            "outcome": "empty",
+            "provider": "gemini",
+            "model": "model-a",
+            "estimated_input_tokens": 7,
+            "output_token_limit": 256,
+        },
+        {
+            "strategy": "unknown",
+            "outcome": "empty",
+            "estimated_input_tokens": 7,
+            "output_token_limit": 256,
+        },
+    ):
+        with pytest.raises(TraceEventError):
+            RoutingDecisionEvent.from_correlation(bound(), timestamp_utc=NOW, **fields)
 
 
 def test_ownership_and_event_specific_contradictions():
