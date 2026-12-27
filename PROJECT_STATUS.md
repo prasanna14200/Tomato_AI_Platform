@@ -1,8 +1,36 @@
 # Project status
 
+## Stage 9 final closure (current workspace)
+
+- Baseline is `main` at `b3d78cd26af3a0de3dc203ce3d1aaa566cc75ada`; the Stage 8
+  acceptance checkpoint recorded below predates this checkout.
+- Focused refund, evaluation, gateway and Redis integration selectors passed
+  **452 tests**. Redis PING and imports through the project interpreter passed.
+- The eight-case synthetic refund evaluation executed through the authenticated
+  gateway and pinned `refund-agent:v1` prompt. Six cases scored 10,000 basis
+  points; provider timeout and Redis-backed budget denial were recorded as
+  infrastructure errors. All eight actual result records and the summary were
+  persisted and loaded through the Stage 8 SQLite evaluation store.
+- Redis-backed budget denial prevented provider invocation, reservation, and
+  synthetic refund execution. The demo completed and verified idempotent replay
+  plus prompt identity in the correlated trace.
+- The one full Redis-enabled run completed with **2,435 passed, 2 failed,
+  0 skipped**, one existing Starlette deprecation warning, duration 106.68
+  seconds, and exit code 1. Both failures are dashboard-route tests in the
+  concurrently present untracked Stage 10 workspace additions; `/dashboard/`
+  returned 404. Dashboard work is out of Stage 9 scope.
+- All seven Stage 9 Python files pass `ruff format --check`; repository-wide
+  Ruff lint, `pip check`, and `git diff --check` pass. Repository-wide Ruff
+  formatting reports one unformatted, concurrently present untracked Stage 10
+  file, `scripts/benchmark_gateway.py`; it was left unchanged.
+- Live-provider compatibility, deployment readiness, dashboard integration,
+  and production readiness are not claimed. Git checkpoint remains an
+  operator action.
+
 ## Stage 8 final verification
 
-- Main HEAD remains `d31c3177f46eceacb21491742582a4f0fc19214e`.
+- At the Stage 8 acceptance checkpoint, main HEAD was
+  `d31c3177f46eceacb21491742582a4f0fc19214e`.
 - Stage 8.4 execution, Stage 8.5 scoring, Stage 8.6 persistence/comparison,
   Stage 8.7 authenticated run API and Stage 8.8 synthetic gate are integrated.
 - The mandatory Redis-enabled full suite passed **2413 tests** with no failures

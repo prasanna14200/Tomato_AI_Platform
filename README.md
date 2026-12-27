@@ -334,7 +334,7 @@ Stage 3.8 adds a resilience executor over an authorized ranked plan. It checks c
 
 Stage 3.9 adds a request-local chaos directive. The exact organizer header `X-Tomato-Chaos: fail-provider=gemini` can be parsed only for a registered provider and requires enabled evaluation configuration plus an authenticated team present in the trusted evaluation policy store. The executor skips that provider without making a provider call or changing shared circuit health, then may use an already authorized alternative. Synthetic evidence stays separate from real attempt records; explicit model requests never gain a substitute. Stage 3.10 connects the trusted header and identity boundary to HTTP execution.
 
-Production PostgreSQL authentication and routing-policy persistence, distributed revocation and circuit state, real model metadata, health filtering, normal-team policy provisioning, default-on budget/RPM and guardrail enforcement, durable observability, workers, frontend, and deployment remain future work. Stage 4.10 implements opt-in accounting integration and Stage 5.10 implements opt-in guardrail and cache integration; neither is universally active. The complete M1 and M2 milestones require live provider and deployed verification.
+Production PostgreSQL authentication and routing-policy persistence, distributed revocation and circuit state, real model metadata, health filtering, normal-team policy provisioning, default-on budget/RPM and guardrail enforcement, durable observability, and workers remain future work. Stage 10 adds a same-origin dashboard and local container deployment preparation; remote production deployment and live provider verification are not complete. Stage 4.10 implements opt-in accounting integration and Stage 5.10 implements opt-in guardrail and cache integration; neither is universally active. The complete M1 and M2 milestones require live provider and deployed verification.
 
 ## Stage 8 evaluation execution and persistence
 
@@ -354,3 +354,62 @@ The evaluation SQLite store is separate from trace persistence. It stores
 bounded case and summary metadata, exact decimal-string accounting values above
 SQLite integer bounds, and mixed/homogeneous configuration evidence. Raw
 prompts, assistant output, tool arguments and credentials are excluded.
+
+## Stage 10 dashboard and local deployment
+
+The dependency-free, same-origin dashboard is served at `/dashboard/`. It
+provides a chat playground, bootstrap status, gated provider discovery,
+tenant-scoped trace lookup, and authenticated evaluation run creation,
+retrieval, and cancellation. Evaluation actions require `ENABLE_EVAL_HOOKS=true`
+and a trusted evaluation team. The refund section is informational only: the
+synthetic refund agent is not exposed through a dashboard gateway endpoint.
+The dashboard does not provide a usage summary or live provider-health API.
+
+For a local container deployment, configure a private `.env` with a protected
+`API_KEY_PEPPER` and at least one operator-verified provider/model declaration.
+Run `python -m scripts.validate_release_env`, then
+`docker compose -f compose.release.yml up --build -d`. The gateway is bound to
+localhost; Redis uses a private Compose network and a persistent AOF volume.
+The readiness endpoint reports bootstrap status only. See the
+[Stage 10 deployment guide](docs/STAGE10_DEPLOYMENT.md) for resource limits,
+recovery procedures, the optional evaluation profile, and restricted ingress.
+
+The evaluation overlay enables an unauthenticated team-provisioning route.
+Keep it local or place it behind approved TLS ingress restricted to trusted
+organizer addresses; do not expose Redis. The
+[submission draft](docs/STAGE10_SUBMISSION.md) and
+[engineering backlog](docs/STAGE10_ENGINEERING_BACKLOG.md) document demo
+readiness and remaining work. The included gateway benchmark is synthetic and
+does not certify provider performance or a remote deployment.
+
+## Stage 9 synthetic refund-agent integration
+
+The reference refund agent uses an authenticated OpenAI-compatible gateway
+request, the explicitly registered `refund-agent:v1` prompt, and the existing
+synthetic order, ownership, eligibility, deterministic decision, idempotency,
+and bounded tool-execution contracts. Provider output proposes a tool call;
+only the deterministic refund engine authorizes a synthetic refund. No real
+payments are executed. The agent has no provider credentials or direct Gemini
+or Groq SDK integration. Its gateway adapter verifies trusted team and
+correlation identity and carries prompt identity in trusted execution evidence.
+
+The eight-case synthetic refund evaluation uses the existing authenticated
+`EvaluationRunner`, scoring adapter, summary and `EvaluationPersistenceStore`.
+The Redis-backed verification executed all eight gateway cases: six scored
+10,000 basis points, while the controlled provider-timeout and budget-denial
+cases were recorded as infrastructure errors. The resulting eight-case run
+and summary were saved and read back through the Stage 8 store. Evaluation
+evidence is sanitized and is not financial authorization.
+
+Run the reproducible in-process synthetic demo from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.refund_demo
+```
+
+Verified output reported `first: executed`, `replay: replayed`,
+`prompt: refund-agent:v1`, and `trace_prompt_verified: true`. This controlled
+synthetic-provider demo does not certify live provider compatibility or
+production readiness. The Redis-enabled full-suite run on the current dirty
+workspace reported 2,435 passed and two dashboard-route failures (exit code 1);
+the dashboard checks are outside Stage 9 and remain for the Stage 10 work.

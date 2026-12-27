@@ -13,6 +13,11 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from agents.refund.contracts import CustomerId, TenantId, TrustedContext
+from agents.refund.evaluation import build_refund_evaluation_dataset
+from agents.refund.execution import RefundExecutionEngine
+from agents.refund.fixtures import build_synthetic_order_fixtures
+from agents.refund.gateway import REFUND_PROMPT, REFUND_PROMPT_CONTENT
 from services.control_plane.contracts import (
     BudgetPolicySpec,
     ControlPlaneSnapshot,
@@ -27,7 +32,16 @@ from services.control_plane.prompt_versioning import (
     PromptVersionManager,
 )
 from services.control_plane.repository import ControlPlaneRepository
+from services.evaluation.contracts import EvaluationRunConfig, RunId
+from services.evaluation.integration import adapt_run_result
+from services.evaluation.persistence import (
+    EvaluationPersistenceStore,
+    PersistedEvaluationCase,
+    PersistedEvaluationRun,
+)
+from services.evaluation.runner import EvaluationRunner
 from services.gateway.accounting.budget import BudgetAttemptAccounting, BudgetReservationService
+from services.gateway.api.eval_hooks import EvaluationPolicy
 from services.gateway.api.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
@@ -98,11 +112,13 @@ class SyntheticGatewayAdapter(ProviderAdapter):
         *,
         price: Decimal = Decimal("1"),
         failures: int = 0,
+        refund_evaluation: bool = False,
     ) -> None:
         self._name = name
         self._model = model
         self.price = price
         self.failures = failures
+        self.refund_evaluation = refund_evaluation
         self.calls: list[tuple[str, object]] = []
 
     @property
@@ -115,6 +131,41 @@ class SyntheticGatewayAdapter(ProviderAdapter):
 
     async def complete(self, request, *, model):
         self.calls.append(("complete", request))
+        if self.refund_evaluation:
+            user_text = request.messages[-1].content or ""
+            scenarios = (
+                ("ineligible synthetic refund", "ineligible"),
+                ("eligible synthetic refund", "eligible"),
+                ("unknown synthetic order", "unknown-order"),
+                ("unauthorized synthetic order", "unauthorized-order"),
+                ("duplicate synthetic refund", "duplicate-refund"),
+                ("invalid synthetic tool arguments", "invalid-tool-arguments"),
+            )
+            if "provider timeout" in user_text:
+                raise ProviderTimeoutError(self.name)
+            answer = next((label for prompt, label in scenarios if prompt in user_text), None)
+            if answer is None:
+                raise AssertionError("budget denial must happen before provider invocation")
+            return ChatCompletionResponse.model_validate(
+                {
+                    "id": "synthetic-refund-evaluation",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": answer},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 2,
+                        "completion_tokens": 1,
+                        "total_tokens": 3,
+                    },
+                }
+            )
         if self.failures:
             self.failures -= 1
             raise ProviderTimeoutError(self.name)
@@ -219,6 +270,8 @@ async def _make_app(
     guardrail_integration: GuardrailGatewayIntegration | None = None,
     trace_queue: BoundedTraceQueue | None = None,
     trace_persistence: TracePersistenceConfig | None = None,
+    enable_eval_hooks: bool = False,
+    evaluation_database_path: str = "evaluation.sqlite3",
 ):
     team = Team(team_id, "Synthetic control-plane team")
     budget_policy = BudgetPolicySpec.from_inr(
@@ -278,6 +331,8 @@ async def _make_app(
     settings = Settings(
         _env_file=None,
         api_key_pepper=_PEPPER,
+        enable_eval_hooks=enable_eval_hooks,
+        evaluation_database_path=evaluation_database_path,
         enable_redis_foundation=True,
         redis_url=foundation.options.url,
         redis_accounting_namespace=foundation.options.namespace,
@@ -374,6 +429,7 @@ async def test_real_gateway_budget_denial_prevents_provider_invocation_and_reser
     foundation, keys = _configured()
     team_id = f"team_{uuid.uuid4().hex}"
     adapter = SyntheticGatewayAdapter()
+    refund_engine = RefundExecutionEngine(build_synthetic_order_fixtures())
     (
         app,
         team,
@@ -405,10 +461,146 @@ async def test_real_gateway_budget_denial_prevents_provider_invocation_and_reser
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "accounting_unavailable"
         assert adapter.calls == []
+        assert (
+            refund_engine.refund_records(
+                TrustedContext(TenantId(team_id), CustomerId("customer-a"))
+            )
+            == ()
+        )
         assert found is not None
         assert found[0].reservation_count == 0
         assert found[0].held_units == 0
         assert len(found[1]) == 7
+    finally:
+        await _cleanup(foundation, keys, team_id, key_id)
+
+
+@pytest.mark.asyncio
+async def test_refund_evaluation_runs_all_cases_through_gateway_and_persists_actual_evidence(
+    tmp_path,
+) -> None:
+    foundation, keys = _configured()
+    team_id = f"team_{uuid.uuid4().hex}"
+    adapter = SyntheticGatewayAdapter(refund_evaluation=True)
+    evaluation_database = str(tmp_path / "refund-evaluation-hooks.sqlite3")
+    app, team, _team_record, _providers, budget_policy, _repository = await _make_app(
+        foundation,
+        team_id,
+        (adapter,),
+        budget_inr="0.01",
+        prompt_identity=REFUND_PROMPT,
+        prompt_definitions=(PromptDefinition(REFUND_PROMPT, REFUND_PROMPT_CONTENT),),
+        enable_eval_hooks=True,
+        evaluation_database_path=evaluation_database,
+    )
+    service = BudgetReservationService(foundation)
+    key_id = None
+    try:
+        await foundation.check_connectivity()
+        await service.initialize(
+            team_id,
+            budget_policy.initial_budget_units,
+            provisioning_authorized=True,
+        )
+        async with app.router.lifespan_context(app):
+            app.state.eval_policy_store.store(team_id, EvaluationPolicy(100, 1, ()))
+            issued = await app.state.auth_service.issue_key(team_id)
+            key_id = issued.record.key_id
+            evaluation_target = ResolvedTarget(adapter.name, next(iter(adapter.model_capabilities)))
+            dataset = build_refund_evaluation_dataset(model=evaluation_target.model)
+            config = EvaluationRunConfig(
+                RunId.new(),
+                AuthenticatedTeam(team_id, team.name, issued.record.key_id),
+                dataset.dataset_id,
+                dataset.version,
+                dataset.digest,
+                requested_target=evaluation_target,
+                requested_prompt=REFUND_PROMPT,
+                cache_mode="evaluation_bypass",
+                concurrency=1,
+            )
+
+            runner = EvaluationRunner(
+                config,
+                dataset,
+                gateway_origin="http://127.0.0.1:8080",
+                credential=SecretStr(issued.reveal_for_delivery()),
+                allow_insecure_local_origin=True,
+                transport=httpx.ASGITransport(app=app),
+            )
+            run_result = await runner.run()
+            results, summary = adapt_run_result(config, dataset, run_result)
+            persisted = PersistedEvaluationRun(
+                config.run_id,
+                dataset.dataset_id,
+                dataset.version,
+                dataset.digest,
+                run_result.status,
+                config.cache_mode,
+                tuple(
+                    PersistedEvaluationCase(
+                        order,
+                        case_result,
+                        (
+                            execution.record.receipt.financial.status
+                            if execution.record.receipt is not None
+                            else "unknown"
+                        ),
+                    )
+                    for order, (case_result, execution) in enumerate(
+                        zip(results, run_result.cases, strict=True),
+                        start=1,
+                    )
+                ),
+                team_id,
+                summary,
+            )
+            with EvaluationPersistenceStore(
+                str(tmp_path / "refund-evaluation-results.sqlite3")
+            ) as evaluation_store:
+                evaluation_store.save_run(team_id, persisted, summary)
+                loaded = evaluation_store.get_run(team_id, config.run_id)
+                loaded_summary = evaluation_store.get_run_summary(team_id, config.run_id)
+
+        assert run_result.status == "completed"
+        assert len(run_result.cases) == 8
+        assert [case.record.case_id for case in run_result.cases] == [
+            case.case_id.value for case in dataset.cases
+        ]
+        assert all(case.record.receipt is not None for case in run_result.cases), [
+            (
+                case.record.case_id,
+                case.record.outcome,
+                case.record.failure_category,
+                case.record.receipt is not None,
+            )
+            for case in run_result.cases
+        ]
+        assert all(
+            case.record.receipt.evidence.resolved_prompt == REFUND_PROMPT
+            for case in run_result.cases
+            if case.record.receipt is not None
+        )
+        assert [result.score_basis_points for result in results[:6]] == [10_000] * 6
+        assert [result.outcome.value for result in results[6:]] == [
+            "infrastructure_error",
+            "infrastructure_error",
+        ]
+        assert [run_result.cases[index].record.failure_category for index in (6, 7)] == [
+            "provider",
+            "accounting",
+        ]
+        assert summary.passed_cases == 6
+        assert summary.infrastructure_errors == 2
+        assert len(loaded.cases) == 8
+        assert loaded_summary.passed_cases == 6
+        assert loaded_summary.infrastructure_errors == 2
+        assert (
+            sum(
+                1 for _, request in adapter.calls if request.messages[-1].content == "budget denial"
+            )
+            == 0
+        )
     finally:
         await _cleanup(foundation, keys, team_id, key_id)
 

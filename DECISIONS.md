@@ -721,3 +721,24 @@ Final review also reproduced invalid direct `RedisOptions` construction, malform
 - Active runs are process-local and bounded. Cancellation cancels local
   runner tasks only. It does not claim remote provider or ledger cancellation.
 
+## Stage 9 synthetic refund-agent integration
+
+- The refund reference agent calls providers only through the authenticated
+  OpenAI-compatible gateway. It pins the registered `refund-agent:v1` prompt;
+  it does not carry provider credentials or call provider SDKs directly.
+- The LLM proposes tool arguments but never authorizes a financial action.
+  Existing tenant/order ownership checks, strict tool validation,
+  deterministic eligibility and decision logic, duplicate prevention,
+  idempotency, and bounded execution remain authoritative. Refunds are
+  synthetic only.
+- Gateway execution and trusted trace evidence retain request/team correlation,
+  routing attempt and prompt identity without exposing credentials or raw tool
+  arguments. Optional telemetry remains observational and best effort.
+- Synthetic evaluation uses the existing authenticated Stage 8 runner, scoring
+  and summary contracts, and SQLite persistence. Only sanitized evaluated
+  evidence is persisted; it cannot authorize a refund.
+- The local controlled-provider demo and Redis-backed evaluation are verified.
+  Live provider compatibility, production deployment, public refund endpoints,
+  dashboard integration, and production readiness remain unverified or out of
+  scope.
+

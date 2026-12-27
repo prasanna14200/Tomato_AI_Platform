@@ -28,6 +28,7 @@ from agents.refund.contracts import (
     validate_request_order,
 )
 from agents.refund.eligibility import evaluate_refund_eligibility
+from agents.refund.evaluation import build_refund_evaluation_dataset
 from agents.refund.execution import (
     MAX_REFUND_RECORDS,
     ExecutionFailureCode,
@@ -38,6 +39,15 @@ from agents.refund.execution import (
     RefundInfrastructureError,
 )
 from agents.refund.fixtures import build_synthetic_order_fixtures
+from agents.refund.gateway import (
+    REFUND_PROMPT,
+    REFUND_TOOLS,
+    RefundGatewayError,
+    RefundGatewayExecutor,
+    RefundGatewayRequest,
+    RefundGatewayResult,
+    register_refund_prompt,
+)
 from agents.refund.idempotency import (
     MAX_IDEMPOTENCY_RECORDS,
     IdempotencyCapacityError,
@@ -115,6 +125,14 @@ __all__ = [
     "check_refund_eligibility_tool",
     "evaluate_refund_eligibility",
     "lookup_order_tool",
+    "REFUND_PROMPT",
+    "REFUND_TOOLS",
+    "RefundGatewayError",
+    "RefundGatewayExecutor",
+    "RefundGatewayRequest",
+    "RefundGatewayResult",
+    "register_refund_prompt",
+    "build_refund_evaluation_dataset",
     "money_from_inr_decimal",
     "validate_context_order",
     "validate_request_order",

@@ -451,7 +451,17 @@ async def create_chat_completion(
                 "X-Trace-ID": receipt.evidence.trace_id.value,
             },
         )
+    headers = {}
+    correlation = current_correlation()
+    if correlation is not None:
+        headers["X-Request-ID"] = correlation.request_id.value
+        headers["X-Trace-ID"] = correlation.trace_id.value
+    headers["X-Tomato-Team-ID"] = team.team_id
+    if control_plane_context is not None and control_plane_context.prompt_identity is not None:
+        headers["X-Prompt-ID"] = control_plane_context.prompt_identity.prompt_id
+        headers["X-Prompt-Version"] = control_plane_context.prompt_identity.version
     return JSONResponse(
         status_code=200,
         content=response.model_dump(mode="json", by_alias=True, exclude_unset=True),
+        headers=headers,
     )
