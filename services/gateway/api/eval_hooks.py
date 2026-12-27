@@ -644,6 +644,82 @@ async def get_evaluation_run(
             "mixed_configuration_revisions": summary.mixed_configuration_revisions,
             "homogeneous_benchmark": summary.homogeneous_benchmark,
         }
+    content["cases"] = [
+        {
+            "case_id": item.result.case_id.value,
+            "evaluator": {
+                "id": item.result.evaluator_id.value,
+                "version": item.result.evaluator_version.value,
+            },
+            "outcome": item.result.outcome.value,
+            "score_basis_points": item.result.score_basis_points,
+            "failure_category": item.result.failure_category,
+            "financial_status": item.financial_status,
+            "metrics": (
+                {
+                    "request_duration_ms": item.result.metrics.request_duration_ms,
+                    "input_tokens": item.result.metrics.input_tokens,
+                    "output_tokens": item.result.metrics.output_tokens,
+                    "total_tokens": item.result.metrics.total_tokens,
+                    "actual_attempt_count": item.result.metrics.actual_attempt_count,
+                    "retry_count": item.result.metrics.retry_count,
+                    "fallback_count": item.result.metrics.fallback_count,
+                    "settled_expenditure_units": item.result.metrics.settled_expenditure_units,
+                    "pending_liability_units": item.result.metrics.pending_liability_units,
+                    "usage_provenance": item.result.metrics.usage_provenance,
+                }
+                if item.result.metrics is not None
+                else None
+            ),
+            "evidence": (
+                {
+                    "actual_successful_target": (
+                        {
+                            "provider": item.result.evidence.actual_successful_target.provider,
+                            "model": item.result.evidence.actual_successful_target.model,
+                        }
+                        if item.result.evidence.actual_successful_target is not None
+                        else None
+                    ),
+                    "attempts": (
+                        [
+                            {
+                                "provider": attempt.target.provider,
+                                "model": attempt.target.model,
+                                "sequence": attempt.sequence,
+                                "retry": attempt.retry,
+                                "fallback": attempt.fallback,
+                            }
+                            for attempt in item.result.evidence.attempts
+                        ]
+                        if item.result.evidence.attempts is not None
+                        else None
+                    ),
+                    "prompt": (
+                        {
+                            "prompt_id": item.result.evidence.resolved_prompt.prompt_id,
+                            "version": item.result.evidence.resolved_prompt.version,
+                        }
+                        if item.result.evidence.resolved_prompt is not None
+                        else None
+                    ),
+                    "request_id": (
+                        item.result.evidence.request_id.value
+                        if item.result.evidence.request_id is not None
+                        else None
+                    ),
+                    "trace_id": (
+                        item.result.evidence.trace_id.value
+                        if item.result.evidence.trace_id is not None
+                        else None
+                    ),
+                }
+                if item.result.evidence is not None
+                else None
+            ),
+        }
+        for item in persisted.cases
+    ]
     return JSONResponse(
         status_code=200,
         content=content,

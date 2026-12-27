@@ -261,6 +261,32 @@ class TeamBudgetState:
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderBudgetUsage:
+    provider: str
+    model: str
+    attempt_count: int
+    settled_attempts: int
+    uncertain_attempts: int
+    settled_units: int
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    usage_complete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TeamBudgetUsage:
+    state: TeamBudgetState
+    reservation_count: int
+    status_counts: tuple[tuple[str, int], ...]
+    settled_prompt_tokens: int | None
+    settled_completion_tokens: int | None
+    settled_total_tokens: int | None
+    usage_complete: bool
+    providers: tuple[ProviderBudgetUsage, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class BudgetLedgerIdentity:
     """Captured immutable identity of one provisioned team ledger."""
 
@@ -1327,6 +1353,90 @@ class BudgetReservationService:
         if raw[0] == 2:
             raise BudgetContractError from None
         return _state(raw[1], team_id)
+
+    async def usage_summary(self, team_id: str) -> TeamBudgetUsage | None:
+        """Return sanitized exact aggregates for one authenticated team's ledger."""
+        found = await self._read(team_id)
+        if found is None:
+            return None
+        state, data = found
+        records = [json.loads(value) for name, value in data.items() if name.startswith("a:")]
+        statuses = {
+            name: 0 for name in ("RESERVED", "IN_FLIGHT", "RELEASED", "SETTLED", "UNCERTAIN")
+        }
+        prompt_tokens = 0
+        completion_tokens = 0
+        total_tokens = 0
+        usage_complete = True
+        providers: dict[str, dict[str, object]] = {}
+        for record in records:
+            status = record["status"]
+            statuses[status] += 1
+            if status not in {"SETTLED", "RELEASED"}:
+                usage_complete = False
+            provider_key = json.dumps(
+                [record["provider"], record["model"]],
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+            provider = providers.setdefault(
+                provider_key,
+                {
+                    "provider": record["provider"],
+                    "model": record["model"],
+                    "attempt_count": 0,
+                    "settled_attempts": 0,
+                    "uncertain_attempts": 0,
+                    "settled_units": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "usage_complete": True,
+                },
+            )
+            if status in {"IN_FLIGHT", "SETTLED", "UNCERTAIN"}:
+                provider["attempt_count"] += 1
+            if status == "SETTLED":
+                provider["settled_attempts"] += 1
+                provider["settled_units"] += int(record["actual_cost"])
+                record_prompt = int(record["prompt_tokens"])
+                record_completion = int(record["completion_tokens"])
+                record_total = int(record["total_tokens"])
+                prompt_tokens += record_prompt
+                completion_tokens += record_completion
+                total_tokens += record_total
+                provider["prompt_tokens"] += record_prompt
+                provider["completion_tokens"] += record_completion
+                provider["total_tokens"] += record_total
+            elif status == "UNCERTAIN":
+                provider["uncertain_attempts"] += 1
+            if status not in {"SETTLED", "RELEASED"}:
+                provider["usage_complete"] = False
+        provider_rows = tuple(
+            ProviderBudgetUsage(
+                provider=item["provider"],
+                model=item["model"],
+                attempt_count=item["attempt_count"],
+                settled_attempts=item["settled_attempts"],
+                uncertain_attempts=item["uncertain_attempts"],
+                settled_units=item["settled_units"],
+                prompt_tokens=item["prompt_tokens"] if item["usage_complete"] else None,
+                completion_tokens=(item["completion_tokens"] if item["usage_complete"] else None),
+                total_tokens=item["total_tokens"] if item["usage_complete"] else None,
+                usage_complete=item["usage_complete"],
+            )
+            for _, item in sorted(providers.items())
+        )
+        return TeamBudgetUsage(
+            state=state,
+            reservation_count=state.reservation_count,
+            status_counts=tuple(sorted(statuses.items())),
+            settled_prompt_tokens=prompt_tokens if usage_complete else None,
+            settled_completion_tokens=completion_tokens if usage_complete else None,
+            settled_total_tokens=total_tokens if usage_complete else None,
+            usage_complete=usage_complete,
+            providers=provider_rows,
+        )
 
     async def reconcile_limit(
         self, team_id: str, expected_limit_units: int

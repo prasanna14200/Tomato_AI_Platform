@@ -358,12 +358,19 @@ prompts, assistant output, tool arguments and credentials are excluded.
 ## Stage 10 dashboard and local deployment
 
 The dependency-free, same-origin dashboard is served at `/dashboard/`. It
-provides a chat playground, bootstrap status, gated provider discovery,
-tenant-scoped trace lookup, and authenticated evaluation run creation,
-retrieval, and cancellation. Evaluation actions require `ENABLE_EVAL_HOOKS=true`
-and a trusted evaluation team. The refund section is informational only: the
-synthetic refund agent is not exposed through a dashboard gateway endpoint.
-The dashboard does not provide a usage summary or live provider-health API.
+provides a chat playground, bootstrap status, authenticated team-scoped provider
+discovery and control-plane configuration, an authenticated usage summary,
+tenant-scoped trace lookup, evaluation run creation/retrieval/cancellation, and
+the fixed synthetic refund demonstration. Chat responses expose request/trace
+correlation and safe provider-attempt metadata when available; the playground
+uses the returned trace ID for retrieval. Evaluation actions require
+`ENABLE_EVAL_HOOKS=true` and a trusted evaluation team. Usage requires active
+accounting and available Redis ledger records; request totals and provider
+invoices are not available, and costs are modeled from validated usage. Provider
+health is not probed, and declared capabilities are not live certification.
+Deterministic local integration tests cover authenticated model scoping,
+prompt-version visibility, chat/trace correlation, tenant isolation and usage
+summaries. They do not certify live providers or remote persistence.
 
 For a local container deployment, configure a private `.env` with a protected
 `API_KEY_PEPPER` and at least one operator-verified provider/model declaration.
@@ -410,6 +417,10 @@ Run the reproducible in-process synthetic demo from the repository root:
 Verified output reported `first: executed`, `replay: replayed`,
 `prompt: refund-agent:v1`, and `trace_prompt_verified: true`. This controlled
 synthetic-provider demo does not certify live provider compatibility or
-production readiness. The Redis-enabled full-suite run on the current dirty
-workspace reported 2,435 passed and two dashboard-route failures (exit code 1);
-the dashboard checks are outside Stage 9 and remain for the Stage 10 work.
+production readiness. The current default full-suite run reported 2,367 passed,
+81 skipped and one existing Starlette deprecation warning; Redis-gated tests
+were not enabled. Ruff lint, dependency checks, changed-file formatting,
+JavaScript syntax, Compose configuration, local Docker health and whitespace
+checks passed. Whole-repository Ruff formatting still reports two untouched
+files; see the Stage 10 deployment and backlog documents for remaining
+deployment and verification limits.

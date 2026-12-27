@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -33,6 +35,7 @@ from services.evaluation.persistence import (
     PersistedEvaluationRun,
 )
 from services.gateway.auth.models import AuthenticatedTeam
+from services.gateway.observability.correlation import RequestId, TraceId
 
 
 def _digest(value: str = "snapshot") -> RevisionDigest:
@@ -50,6 +53,8 @@ def _result(
     settled: int | None = None,
     pending: int | None = None,
     revision: str | None = None,
+    request_id: RequestId | None = None,
+    trace_id: TraceId | None = None,
 ) -> EvaluationCaseResult:
     evidence = None
     if revision is not None:
@@ -57,6 +62,8 @@ def _result(
             captured_revision=revision,
             captured_digest=_digest(revision),
             cache_outcome="miss",
+            request_id=request_id,
+            trace_id=trace_id,
         )
     return EvaluationCaseResult(
         run_id=run_id,
@@ -88,6 +95,8 @@ def _run(
     case_count: int = 2,
     statuses: tuple[EvaluationOutcome, ...] | None = None,
     revisions: tuple[str, ...] | None = None,
+    request_id: RequestId | None = None,
+    trace_id: TraceId | None = None,
 ) -> PersistedEvaluationRun:
     run_id = run_id or RunId.new()
     statuses = statuses or (EvaluationOutcome.PASSED,) * case_count
@@ -102,6 +111,8 @@ def _run(
                 settled=10,
                 pending=0,
                 revision=revisions[index - 1],
+                request_id=request_id,
+                trace_id=trace_id,
             ),
             "complete",
         )
@@ -139,6 +150,54 @@ def test_schema_initialization_duplicate_protection_and_bounded_list(tmp_path: P
     assert bounded.value.reason == "invalid_record"
     store.close()
     assert store._connection is None
+
+
+def test_trace_references_round_trip_and_legacy_schema_migrates(tmp_path: Path) -> None:
+    database = tmp_path / "evaluation-trace-refs.sqlite"
+    store = EvaluationPersistenceStore(database)
+    store.initialize()
+    request_id = RequestId.new()
+    trace_id = TraceId.new()
+    run = _run(case_count=1, request_id=request_id, trace_id=trace_id)
+    store.save_run("team-1", run)
+    loaded = store.get_run("team-1", run.run_id)
+    assert loaded.cases[0].result.evidence is not None
+    assert loaded.cases[0].result.evidence.request_id == request_id
+    assert loaded.cases[0].result.evidence.trace_id == trace_id
+    store.close()
+
+    legacy_database = tmp_path / "evaluation-v2.sqlite"
+    with sqlite3.connect(legacy_database) as connection:
+        connection.execute(
+            "CREATE TABLE evaluation_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO evaluation_schema_meta(key, value) VALUES ('schema_version', '2')"
+        )
+        connection.execute(
+            "CREATE TABLE evaluation_cases (run_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO evaluation_cases(run_id, tenant_id) VALUES ('existing-run', 'team-1')"
+        )
+    migrated = EvaluationPersistenceStore(legacy_database)
+    migrated.initialize()
+    assert migrated._connection is not None
+    columns = {
+        row["name"] for row in migrated._connection.execute("PRAGMA table_info(evaluation_cases)")
+    }
+    version = migrated._connection.execute(
+        "SELECT value FROM evaluation_schema_meta WHERE key='schema_version'"
+    ).fetchone()["value"]
+    assert {"request_id", "trace_id"} <= columns
+    assert version == str(SCHEMA_VERSION)
+    assert (
+        migrated._connection.execute(
+            "SELECT tenant_id FROM evaluation_cases WHERE run_id='existing-run'"
+        ).fetchone()["tenant_id"]
+        == "team-1"
+    )
+    migrated.close()
 
 
 def test_round_trip_case_order_and_exact_large_financial_value(tmp_path: Path) -> None:
@@ -409,3 +468,25 @@ def test_atomic_rollback_and_parameterized_sql(tmp_path: Path) -> None:
         EvaluationPersistenceStore(tmp_path / "invalid.sqlite").list_runs(
             "team-1'); DROP TABLE evaluation_runs; --"
         )
+
+
+def test_concurrent_threaded_run_persistence_and_reads(tmp_path: Path) -> None:
+    store = EvaluationPersistenceStore(tmp_path / "evaluation-concurrent.sqlite")
+    store.initialize()
+    run_ids = tuple(RunId.new() for _ in range(8))
+    barrier = threading.Barrier(len(run_ids))
+
+    def persist_and_read(run_id: RunId) -> RunId:
+        barrier.wait()
+        store.save_run("team-concurrent", _run(run_id=run_id, case_count=1))
+        assert store.get_run("team-concurrent", run_id).run_id == run_id
+        assert run_id in store.list_runs("team-concurrent")
+        return run_id
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(run_ids)) as executor:
+            futures = [executor.submit(persist_and_read, run_id) for run_id in run_ids]
+            assert {future.result() for future in futures} == set(run_ids)
+        assert set(store.list_runs("team-concurrent")) == set(run_ids)
+    finally:
+        store.close()

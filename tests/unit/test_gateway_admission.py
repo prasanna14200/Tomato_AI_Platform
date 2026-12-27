@@ -437,8 +437,8 @@ async def test_insufficient_budget_fails_closed_through_http_mapping():
                 json={"model": "gemini-model", "messages": [{"role": "user", "content": "Hi"}]},
                 headers={"Authorization": f"Bearer {issued.reveal_for_delivery()}"},
             )
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "accounting_unavailable"
+    assert response.status_code == 402
+    assert response.json()["error"]["code"] == "budget_exceeded"
     assert accounting.calls == 1
     assert fake.calls == 1
     assert adapter.calls == []

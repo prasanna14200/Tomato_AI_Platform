@@ -47,8 +47,9 @@ def memory_rss_bytes() -> int | None:
         return None
 
 
-async def one_request(client: httpx.AsyncClient, url: str, headers: dict[str, str],
-                     model: str, prompt: str) -> tuple[bool, float]:
+async def one_request(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str], model: str, prompt: str
+) -> tuple[bool, float]:
     started = time.perf_counter()
     try:
         response = await client.post(
@@ -67,8 +68,9 @@ async def one_request(client: httpx.AsyncClient, url: str, headers: dict[str, st
         return False, elapsed
 
 
-async def run_level(url: str, key: str | None, model: str, concurrency: int,
-                    requests: int, cache_label: str) -> dict[str, object]:
+async def run_level(
+    url: str, key: str | None, model: str, concurrency: int, requests: int, cache_label: str
+) -> dict[str, object]:
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -118,14 +120,16 @@ async def main_async(args: argparse.Namespace) -> int:
     rows = []
     for cache_label in ("cache-miss", "cache-hit"):
         for concurrency in args.concurrency:
-            rows.append(await run_level(
-                args.url,
-                args.key,
-                args.model,
-                concurrency,
-                args.requests,
-                cache_label,
-            ))
+            rows.append(
+                await run_level(
+                    args.url,
+                    args.key,
+                    args.model,
+                    concurrency,
+                    args.requests,
+                    cache_label,
+                )
+            )
     print(json.dumps({"benchmark_type": "synthetic-http", "results": rows}, indent=2))
     return 0
 

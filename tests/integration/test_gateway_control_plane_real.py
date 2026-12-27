@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import uuid
+from collections.abc import Mapping
 from dataclasses import replace
 from decimal import Decimal
 
@@ -76,11 +77,13 @@ from services.gateway.guardrails.streaming_compatibility import (
     StreamingProtectionRequirement,
 )
 from services.gateway.main import create_app
+from services.gateway.observability.metrics import ProviderMetrics
 from services.gateway.observability.persistence import (
     TracePersistenceConfig,
     TracePersistenceError,
 )
 from services.gateway.observability.queue import BoundedTraceQueue
+from services.gateway.observability.retrieval import TraceRetrievalConfig
 from services.gateway.providers.base import ModelCapabilities, ProviderAdapter
 from services.gateway.providers.errors import ProviderTimeoutError
 from services.gateway.providers.registry import ProviderRegistry
@@ -263,6 +266,8 @@ async def _make_app(
     adapters: tuple[SyntheticGatewayAdapter, ...],
     *,
     budget_inr: str = "1.00",
+    budget_overrides: Mapping[str, str] | None = None,
+    additional_teams: tuple[Team, ...] = (),
     prompt_identity: PromptIdentity | None = None,
     prompt_definitions: tuple[PromptDefinition, ...] = (),
     execution_policy: ExecutionPolicy | None = None,
@@ -270,36 +275,49 @@ async def _make_app(
     guardrail_integration: GuardrailGatewayIntegration | None = None,
     trace_queue: BoundedTraceQueue | None = None,
     trace_persistence: TracePersistenceConfig | None = None,
+    trace_retrieval: TraceRetrievalConfig | None = None,
+    provider_metrics: ProviderMetrics | None = None,
     enable_eval_hooks: bool = False,
     evaluation_database_path: str = "evaluation.sqlite3",
 ):
     team = Team(team_id, "Synthetic control-plane team")
-    budget_policy = BudgetPolicySpec.from_inr(
-        team_id=team_id,
-        rpm=100,
-        budget_inr=budget_inr,
-        version="budget-v1",
-        accounting_required=True,
-    )
+    teams = (team, *additional_teams)
+    budget_policies = {
+        current.team_id: BudgetPolicySpec.from_inr(
+            team_id=current.team_id,
+            rpm=100,
+            budget_inr=(budget_overrides or {}).get(current.team_id, budget_inr),
+            version="budget-v1",
+            accounting_required=True,
+        )
+        for current in teams
+    }
+    budget_policy = budget_policies[team_id]
     targets = tuple(
         ResolvedTarget(adapter.name, next(iter(adapter.model_capabilities))) for adapter in adapters
     )
-    team_record = TeamConfigRecord(
-        team_id=team_id,
-        name=team.name,
-        active=True,
-        version="team-v1",
-        default_target=targets[0],
-        routing_policy=RoutingPolicy("cheapest"),
-        budget_policy=budget_policy,
-        model_access=model_access,
-        cache_permission=(
-            CachePermissionPolicy(team_id, True, "v1")
-            if guardrail_integration is not None and guardrail_integration.cache_enabled
-            else None
-        ),
-        prompt_binding=(PromptBinding(prompt_identity) if prompt_identity is not None else None),
+    team_records = tuple(
+        TeamConfigRecord(
+            team_id=current.team_id,
+            name=current.name,
+            active=True,
+            version="team-v1",
+            default_target=targets[0],
+            routing_policy=RoutingPolicy("cheapest"),
+            budget_policy=budget_policies[current.team_id],
+            model_access=model_access,
+            cache_permission=(
+                CachePermissionPolicy(current.team_id, True, "v1")
+                if guardrail_integration is not None and guardrail_integration.cache_enabled
+                else None
+            ),
+            prompt_binding=(
+                PromptBinding(prompt_identity) if prompt_identity is not None else None
+            ),
+        )
+        for current in teams
     )
+    team_record = team_records[0]
     provider_records = tuple(
         ProviderModelRecord(
             target=target,
@@ -316,7 +334,7 @@ async def _make_app(
     )
     snapshot = ControlPlaneSnapshot.from_records(
         version="snapshot-v1",
-        teams=[team_record],
+        teams=list(team_records),
         providers=list(provider_records),
     )
     repository = ControlPlaneRepository(snapshot)
@@ -324,7 +342,8 @@ async def _make_app(
     for definition in prompt_definitions:
         prompt_registry.register(definition)
     auth_repository = InMemoryAuthRepository()
-    await auth_repository.create_team(team)
+    for current in teams:
+        await auth_repository.create_team(current)
     providers = ProviderRegistry()
     for adapter in adapters:
         providers.register(adapter)
@@ -351,6 +370,8 @@ async def _make_app(
         guardrail_integration=guardrail_integration,
         trace_queue=trace_queue,
         trace_persistence=trace_persistence,
+        trace_retrieval=trace_retrieval,
+        provider_metrics=provider_metrics,
     )
     return app, team, team_record, provider_records, budget_policy, repository
 
@@ -458,8 +479,8 @@ async def test_real_gateway_budget_denial_prevents_provider_invocation_and_reser
                 )
 
         found = await service._read(team_id)
-        assert response.status_code == 503
-        assert response.json()["error"]["code"] == "accounting_unavailable"
+        assert response.status_code == 402
+        assert response.json()["error"]["code"] == "budget_exceeded"
         assert adapter.calls == []
         assert (
             refund_engine.refund_records(

@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import json
 import logging
 from typing import Annotated
 
@@ -414,6 +415,48 @@ async def create_chat_completion(
     if evaluation_collector is not None:
         complete_kwargs["on_attempt"] = record_attempt_result
     response = await service.complete(effective_request, team=team, **complete_kwargs)
+    execution_headers = {}
+    execution_evidence = state.get("_tomato_execution_evidence", {})
+    attempts = (
+        execution_evidence.get("attempts", ()) if isinstance(execution_evidence, dict) else ()
+    )
+    if isinstance(attempts, (list, tuple)) and attempts:
+        safe_attempts = [
+            {
+                "provider": item.provider,
+                "model": item.model,
+                "outcome": item.outcome,
+                "retry": item.retry,
+                "fallback": item.fallback,
+            }
+            for item in attempts[:32]
+            if all(
+                type(getattr(item, name, None)) is expected
+                for name, expected in (
+                    ("provider", str),
+                    ("model", str),
+                    ("outcome", str),
+                    ("retry", bool),
+                    ("fallback", bool),
+                )
+            )
+        ]
+        if safe_attempts:
+            execution_headers["X-Tomato-Route-Attempts"] = json.dumps(
+                safe_attempts,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+            successful = next(
+                (
+                    item["provider"]
+                    for item in reversed(safe_attempts)
+                    if item["outcome"] == "success"
+                ),
+                None,
+            )
+            if successful is not None:
+                execution_headers["X-Tomato-Provider"] = successful
     if evaluation_collector is not None:
         try:
             receipt = evaluation_collector.build_receipt(response=response)
@@ -449,6 +492,7 @@ async def create_chat_completion(
                 "Cache-Control": "no-store",
                 "X-Request-ID": receipt.evidence.request_id.value,
                 "X-Trace-ID": receipt.evidence.trace_id.value,
+                **execution_headers,
             },
         )
     headers = {}
@@ -460,6 +504,7 @@ async def create_chat_completion(
     if control_plane_context is not None and control_plane_context.prompt_identity is not None:
         headers["X-Prompt-ID"] = control_plane_context.prompt_identity.prompt_id
         headers["X-Prompt-Version"] = control_plane_context.prompt_identity.version
+    headers.update(execution_headers)
     return JSONResponse(
         status_code=200,
         content=response.model_dump(mode="json", by_alias=True, exclude_unset=True),

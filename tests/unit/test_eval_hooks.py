@@ -91,6 +91,7 @@ def setup(
     admin_api_key=ADMIN_KEY,
     accounting_enabled=False,
     model_profiles=None,
+    evaluation_database_path=":memory:",
 ):
     registry = ProviderRegistry()
     gemini = FakeAdapter("gemini", "gemini-model")
@@ -129,6 +130,7 @@ def setup(
             enable_redis_foundation=redis_enabled,
             enable_accounting_enforcement=accounting_enabled,
             redis_url=(SecretStr("redis://127.0.0.1:6379/0") if redis_enabled else None),
+            evaluation_database_path=str(evaluation_database_path),
         ),
         redis_client=redis_client,
         legacy_eval_compat=not routed,
@@ -195,9 +197,7 @@ async def test_environment_accounting_enforcement_wires_redis_budget_and_rpm():
     async with app.router.lifespan_context(app):
         assert app.state.accounting_enforcement_active is True
         assert type(app.state.resilience_executor._accounting) is BudgetAttemptAccounting
-        assert app.state.accounting_eligibility(
-            ResolvedTarget("gemini", "gemini-model")
-        ) is True
+        assert app.state.accounting_eligibility(ResolvedTarget("gemini", "gemini-model")) is True
         assert app.state.rate_limit_service is not None
         assert app.state.rpm_policy_resolver is None
         assert type(app.state.eval_policy_store) is EvaluationPolicyStore
@@ -215,8 +215,10 @@ def test_environment_accounting_rejects_missing_verified_price_profiles():
 
 
 @pytest.mark.asyncio
-async def test_authenticated_evaluation_run_api_creates_and_masks_foreign_runs():
-    app, _, _, _ = setup()
+async def test_authenticated_evaluation_run_api_creates_and_masks_foreign_runs(
+    tmp_path,
+):
+    app, _, _, _ = setup(evaluation_database_path=tmp_path / "evaluation.sqlite3")
     async with app.router.lifespan_context(app):
         async with await client_for(app) as client:
             provision = await client.post("/api/eval/team", json={})
@@ -252,6 +254,33 @@ async def test_authenticated_evaluation_run_api_creates_and_masks_foreign_runs()
                 headers={"Authorization": "Bearer " + "tomato_" + "0" * 43},
             )
             assert foreign.status_code in {401, 404}
+            own = None
+            for _ in range(100):
+                own = await client.get(
+                    f"/api/eval/runs/{run_id}",
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                if own.status_code == 200:
+                    break
+                assert own.status_code == 404
+                await asyncio.sleep(0.01)
+            assert own is not None and own.status_code == 200
+            result = own.json()
+            assert result["status"] == "completed"
+            assert result["summary"]["executed_cases"] == 1
+            case = result["cases"][0]
+            assert case["case_id"] == "api-case"
+            assert case["evaluator"] == {"id": "exact_text", "version": "v1"}
+            assert case["outcome"] == "infrastructure_error"
+            assert case["failure_category"] == "policy"
+            assert case["score_basis_points"] is None
+            evidence = case["evidence"]
+            assert evidence is not None
+            assert evidence["actual_successful_target"] is None
+            assert evidence["attempts"] is None
+            assert evidence["prompt"] is None
+            assert type(evidence["request_id"]) is str and len(evidence["request_id"]) == 32
+            assert type(evidence["trace_id"]) is str and len(evidence["trace_id"]) == 32
 
 
 @pytest.mark.asyncio

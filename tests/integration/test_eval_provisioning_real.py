@@ -602,8 +602,8 @@ async def test_real_redis_http_reconciliation_failure_blocks_replay_and_retains_
                     },
                     headers={"Authorization": f"Bearer {issued.reveal_for_delivery()}"},
                 )
-            assert response.status_code == 503
-            assert response.json()["error"]["code"] == "accounting_unavailable"
+            assert response.status_code == 402
+            assert response.json()["error"]["code"] == "budget_exceeded"
             assert len(adapter.calls) == 1
             state = await budget._read("team_a")
             assert state is not None

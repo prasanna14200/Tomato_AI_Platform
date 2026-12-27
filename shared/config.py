@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     eval_default_provider: str | None = None
     eval_default_model: str | None = None
     evaluation_database_path: str = "evaluation.sqlite3"
+    trace_database_path: str | None = None
+    control_plane_config_file: str | None = None
+    prompt_registry_file: str | None = None
+    evaluator_team_id: str | None = None
+    evaluator_api_key: SecretStr | None = None
+    deterministic_provider_mode: bool = False
+    deterministic_provider_failures: str | None = None
     routing_config_file: str | None = None
     embedding_model: str | None = None
 

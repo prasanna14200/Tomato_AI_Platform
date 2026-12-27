@@ -127,6 +127,25 @@ class GatewayControlPlane:
         validate_snapshot(snapshot)
         return snapshot
 
+    def dashboard_configuration(
+        self,
+        team: AuthenticatedTeam,
+    ) -> tuple[ControlPlaneSnapshot, ResolvedTeamConfig, PromptDefinition | None]:
+        """Resolve one authenticated team's non-sensitive active configuration."""
+        snapshot = self._team_resolver.capture_snapshot()
+        resolved = self._team_resolver.resolve_for_snapshot(team, snapshot)
+        try:
+            prompt = self._prompt_registry.resolve_for_team(
+                resolved,
+                team,
+                snapshot=snapshot,
+            )
+        except ControlPlaneError as error:
+            if resolved.prompt_binding is None or error.reason != "prompt_not_found":
+                raise
+            prompt = None
+        return snapshot, resolved, prompt
+
     async def resolve_request(
         self,
         team: AuthenticatedTeam,

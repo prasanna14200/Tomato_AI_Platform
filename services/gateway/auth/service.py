@@ -1,5 +1,6 @@
 """Internal issuance, authentication and revocation using trusted records."""
 
+import hashlib
 import hmac
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -10,7 +11,7 @@ from shared.config import Settings
 
 from .errors import AuthenticationError, AuthenticationUnavailableError, DuplicateRecordError
 from .keys import CredentialHasher, generate_credential, validate_credential
-from .models import APIKeyRecord, AuthenticatedTeam, IssuedAPIKey, validate_identifier
+from .models import APIKeyRecord, AuthenticatedTeam, IssuedAPIKey, Team, validate_identifier
 from .repository import AuthRepository
 
 _MAX_ISSUE_ATTEMPTS = 5
@@ -61,6 +62,61 @@ class AuthService:
                 raise AuthenticationUnavailableError from None
             return IssuedAPIKey(record=record, _credential=credential)
         raise AuthenticationUnavailableError
+
+    async def provision_credential(self, team: Team, credential: SecretStr) -> APIKeyRecord:
+        """Idempotently install a configured credential without persisting its plaintext."""
+        if type(team) is not Team or not isinstance(credential, SecretStr):
+            raise AuthenticationError
+        try:
+            team.__post_init__()
+            digest = self._hasher.digest(credential.get_secret_value())
+        except (AuthenticationError, TypeError, ValueError):
+            raise AuthenticationError from None
+
+        try:
+            current_team = await self._repository.get_team(team.team_id)
+            if current_team is None:
+                try:
+                    await self._repository.create_team(team)
+                except DuplicateRecordError:
+                    pass
+                current_team = await self._repository.get_team(team.team_id)
+            if current_team != team:
+                raise AuthenticationError
+
+            existing = await self._repository.get_key_by_digest(digest)
+            if existing is not None:
+                if existing.team_id != team.team_id or not existing.active:
+                    raise AuthenticationError
+                return existing
+
+            key_id = "bootstrap_" + hashlib.sha256(
+                digest.encode("ascii"), usedforsecurity=False
+            ).hexdigest()[:32]
+            record = APIKeyRecord(
+                key_id=key_id,
+                team_id=team.team_id,
+                digest=digest,
+                created_at=datetime.now(UTC),
+            )
+            await self._repository.store_key(record)
+            return record
+        except AuthenticationError:
+            raise
+        except DuplicateRecordError:
+            try:
+                existing = await self._repository.get_key_by_digest(digest)
+            except Exception:
+                raise AuthenticationUnavailableError from None
+            if (
+                existing is not None
+                and existing.team_id == team.team_id
+                and existing.active
+            ):
+                return existing
+            raise AuthenticationUnavailableError from None
+        except Exception:
+            raise AuthenticationUnavailableError from None
 
     async def authenticate(self, credential: str) -> AuthenticatedTeam:
         validate_credential(credential)

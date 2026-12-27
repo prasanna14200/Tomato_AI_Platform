@@ -154,3 +154,19 @@ async def test_missing_configuration_and_invalid_team_fail_closed():
         await service.issue_key("missing")
     with pytest.raises(AuthenticationError):
         await service.issue_key("bad team id")
+
+
+@pytest.mark.asyncio
+async def test_configured_credential_bootstrap_is_idempotent_and_never_returns_plaintext():
+    repository = InMemoryAuthRepository()
+    service = AuthService(repository, PEPPER)
+    credential = generate_credential()
+    team = Team("evaluator", "Restricted evaluator")
+
+    first = await service.provision_credential(team, credential)
+    repeated = await service.provision_credential(team, credential)
+
+    assert repeated == first
+    assert (await service.authenticate(credential.get_secret_value())).team_id == "evaluator"
+    assert credential.get_secret_value() not in repr(first)
+    assert first.digest != credential.get_secret_value()

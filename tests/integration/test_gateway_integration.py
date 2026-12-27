@@ -169,9 +169,7 @@ async def test_configured_gateway_full_mock_workflow():
                     "providers": ["gemini", "groq"]
                 }
                 first = await client.post("/api/eval/team", json={}, headers=ADMIN_HEADERS)
-                second = await client.post(
-                    "/api/eval/team", json={"rpm": 2}, headers=ADMIN_HEADERS
-                )
+                second = await client.post("/api/eval/team", json={"rpm": 2}, headers=ADMIN_HEADERS)
                 assert first.status_code == second.status_code == 200
                 assert first.headers["cache-control"] == "no-store"
                 keys = [first.json()["api_key"], second.json()["api_key"]]

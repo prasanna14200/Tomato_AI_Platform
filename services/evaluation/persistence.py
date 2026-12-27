@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -26,8 +27,9 @@ from services.evaluation.metrics import CaseConfiguration, EvaluationRunSummary
 from services.evaluation.validation import require_identity
 from services.gateway.chat.resolver import ResolvedTarget
 from services.gateway.guardrails.cache_identity import PromptIdentity
+from services.gateway.observability.correlation import RequestId, TraceId
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_RETRIEVE_RUNS = 1_000
 
 
@@ -396,6 +398,7 @@ class EvaluationPersistenceStore:
             raise EvaluationPersistenceError("invalid_record")
         self._path = Path(path)
         self._connection: sqlite3.Connection | None = None
+        self._lock = threading.RLock()
 
     def __enter__(self) -> EvaluationPersistenceStore:
         self.initialize()
@@ -416,6 +419,7 @@ class EvaluationPersistenceStore:
                     str(self._path),
                     timeout=5.0,
                     isolation_level=None,
+                    check_same_thread=False,
                 )
                 self._connection.row_factory = sqlite3.Row
                 self._connection.execute("PRAGMA foreign_keys = ON")
@@ -473,12 +477,20 @@ class EvaluationPersistenceStore:
                 "captured_revision TEXT,"
                 "captured_digest TEXT,"
                 "cache_outcome TEXT,"
+                "request_id TEXT,"
+                "trace_id TEXT,"
                 "usage_provenance TEXT,"
                 "PRIMARY KEY(run_id, case_id),"
                 "UNIQUE(run_id, case_order),"
                 "FOREIGN KEY(run_id) REFERENCES evaluation_runs(run_id) ON DELETE RESTRICT"
                 ")"
             )
+            case_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(evaluation_cases)")
+            }
+            for column in ("request_id", "trace_id"):
+                if column not in case_columns:
+                    connection.execute(f"ALTER TABLE evaluation_cases ADD COLUMN {column} TEXT")
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS evaluation_run_summaries ("
                 "run_id TEXT PRIMARY KEY,"
@@ -497,8 +509,13 @@ class EvaluationPersistenceStore:
                     "INSERT INTO evaluation_schema_meta(key, value) VALUES (?, ?)",
                     ("schema_version", str(SCHEMA_VERSION)),
                 )
-            elif existing["value"] in {"1", "2"}:
+            elif existing["value"] in {"1", "2", "3"}:
                 if existing["value"] != str(SCHEMA_VERSION):
+                    connection.execute(
+                        "UPDATE evaluation_run_summaries SET schema_version=? "
+                        "WHERE schema_version IN (?, ?)",
+                        (SCHEMA_VERSION, 1, 2),
+                    )
                     connection.execute(
                         "UPDATE evaluation_schema_meta SET value=? WHERE key=?",
                         (str(SCHEMA_VERSION), "schema_version"),
@@ -514,6 +531,15 @@ class EvaluationPersistenceStore:
             raise EvaluationPersistenceError("persistence_error") from error
 
     def save_run(
+        self,
+        team_id: str,
+        run: PersistedEvaluationRun,
+        summary: EvaluationRunSummary | None = None,
+    ) -> None:
+        with self._lock:
+            self._save_run(team_id, run, summary)
+
+    def _save_run(
         self,
         team_id: str,
         run: PersistedEvaluationRun,
@@ -589,6 +615,14 @@ class EvaluationPersistenceStore:
                     else None
                 )
                 cache = evidence.cache_outcome if evidence is not None else None
+                request_id = (
+                    evidence.request_id.value
+                    if evidence is not None and evidence.request_id
+                    else None
+                )
+                trace_id = (
+                    evidence.trace_id.value if evidence is not None and evidence.trace_id else None
+                )
                 usage = metrics.usage_provenance if metrics is not None else None
                 connection.execute(
                     "INSERT INTO evaluation_cases("
@@ -597,8 +631,9 @@ class EvaluationPersistenceStore:
                     "input_tokens,output_tokens,total_tokens,actual_attempt_count,retry_count,"
                     "fallback_count,settled_units,pending_units,financial_status,"
                     "requested_target,actual_target,prompt_id,prompt_version,"
-                    "captured_revision,captured_digest,cache_outcome,usage_provenance"
-                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "captured_revision,captured_digest,cache_outcome,request_id,trace_id,"
+                    "usage_provenance"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         run.run_id.value,
                         team_id,
@@ -630,6 +665,8 @@ class EvaluationPersistenceStore:
                         revision,
                         digest,
                         cache,
+                        request_id,
+                        trace_id,
                         usage,
                     ),
                 )
@@ -664,6 +701,10 @@ class EvaluationPersistenceStore:
             raise EvaluationPersistenceError("persistence_error") from error
 
     def get_run(self, team_id: str, run_id: RunId) -> PersistedEvaluationRun:
+        with self._lock:
+            return self._get_run(team_id, run_id)
+
+    def _get_run(self, team_id: str, run_id: RunId) -> PersistedEvaluationRun:
         try:
             require_identity(team_id)
             if type(run_id) is not RunId:
@@ -726,6 +767,16 @@ class EvaluationPersistenceStore:
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[RunId, ...]:
+        with self._lock:
+            return self._list_runs(team_id, limit=limit, offset=offset)
+
+    def _list_runs(
+        self,
+        team_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[RunId, ...]:
         try:
             require_identity(team_id)
             if type(limit) is not int or type(offset) is not int:
@@ -768,6 +819,8 @@ class EvaluationPersistenceStore:
                 "captured_revision",
                 "captured_digest",
                 "cache_outcome",
+                "request_id",
+                "trace_id",
             )
         ):
             evidence = EvaluationExecutionEvidence(
@@ -785,6 +838,8 @@ class EvaluationPersistenceStore:
                     if row["prompt_id"] is not None
                     else None
                 ),
+                request_id=RequestId(row["request_id"]) if row["request_id"] is not None else None,
+                trace_id=TraceId(row["trace_id"]) if row["trace_id"] is not None else None,
                 cache_outcome=row["cache_outcome"],
             )
         metrics = EvaluationMetrics(

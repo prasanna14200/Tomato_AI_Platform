@@ -279,10 +279,10 @@ async def rate_limit_unavailable_error_handler(
 async def execution_error_handler(request: Request, exc: Exception) -> Response:
     if isinstance(exc, ExecutionInsufficientBudgetError):
         return _error(
-            503,
-            message="Provider attempt accounting unavailable.",
-            type_="service_unavailable",
-            code="accounting_unavailable",
+            402,
+            message="The team budget is exhausted; no provider request was executed.",
+            type_="payment_required",
+            code="budget_exceeded",
             request=request,
         )
     if isinstance(exc, ExecutionAccountingError):

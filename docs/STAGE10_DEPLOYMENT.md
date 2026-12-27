@@ -6,6 +6,18 @@ Copy `.env.example` to `.env` and set a protected `API_KEY_PEPPER` of at least 3
 
 Run `docker compose -f compose.release.yml up --build -d`. In PowerShell, check `Invoke-RestMethod http://127.0.0.1:8000/health/live`, `Invoke-RestMethod http://127.0.0.1:8000/health/ready`, `Invoke-WebRequest http://127.0.0.1:8000/dashboard/`, and `docker compose -f compose.release.yml exec -T accounting-redis redis-cli PING`. The readiness response covers bootstrap only. A real chat request needs a trusted provisioned team key, registered provider, and a live provider check. `docker compose -f compose.release.yml down` stops the stack and keeps the Redis volume. The container runs one Uvicorn worker under a non-root user, with a 30-second graceful shutdown allowance. Set `TOMATO_HOST_PORT` in the shell to use another localhost port for isolated verification.
 
+### Fully configured deterministic dashboard runtime
+
+For a local integration run that exercises the actual routed FastAPI application, real loopback-only Redis, enforced accounting, control-plane policies, evaluation persistence, and tenant-scoped trace persistence, use a fresh private state directory outside the repository. This fixture uses synthetic provider adapters; it does not call Gemini or Groq:
+
+```powershell
+docker compose -f compose.redis.yml up -d
+$stateDir = Join-Path $env:TEMP "tomato-dashboard-runtime"
+python -m tests.integration.local_dashboard_runtime --state-dir $stateDir --host 127.0.0.1 --port 8765 --redis-url redis://127.0.0.1:6379/0
+```
+
+Open `http://127.0.0.1:8765/dashboard/`. The runtime prints the restricted fixture team ID and the private key-file path; read that file only locally and never paste or commit its contents. Runtime state, keys, trace SQLite and evaluation SQLite are stored under `$stateDir`; reuse that same directory for controlled restart-persistence checks. Authentication keys are process-local and must be reissued after restart. To request graceful shutdown, create `$stateDir\shutdown.flag`; remove that flag before restarting the process. The Redis Compose service publishes only to `127.0.0.1` and uses a private Docker volume. Stop it with `docker compose -f compose.redis.yml stop`; do not use `down -v` if its volume contains records that must be retained.
+
 Compose binds HTTP to localhost. For a remote demo, use a TLS reverse proxy with explicit access control and request limits. The operator-owned [Nginx example](../deploy/nginx.tomato.conf.example) proxies to localhost, redirects HTTP to HTTPS, and denies evaluation provisioning except from a configured organizer address. Replace all example values, obtain and renew a valid certificate, and run `nginx -t` before reloading it. The sample is not deployed or host-validated here. Do not publish Redis. The browser dashboard shares the gateway origin; no broad CORS policy is needed. HTTPS is necessary before entering a team key into a remote browser.
 
 ## Restricted organizer evaluation profile
@@ -21,9 +33,23 @@ The route configuration and provider capability flags remain operator inputs: th
 
 ## Render Free Web Service and Key Value
 
-Create only a Free Web Service and a Free Key Value in the same workspace and region. Deploy from the repository Dockerfile; Render does not run the local Compose stack. Set `APP_ENV=production`, `API_KEY_PEPPER`, `ADMIN_API_KEY`, the chosen provider's API key/model/capability variables, `ENABLE_REDIS_FOUNDATION=true`, `ENABLE_EVAL_HOOKS=true`, `ENABLE_ACCOUNTING_ENFORCEMENT=true`, `REDIS_URL`, `EVAL_DEFAULT_PROVIDER`, `EVAL_DEFAULT_MODEL`, and `ROUTING_CONFIG_FILE=/etc/secrets/routing-config.local.json`. Render supplies `PORT`; the Docker command and healthcheck honor it, defaulting to 8000 only for local use.
+No Render blueprint is present in the repository; configuration below is a manual operator checklist, not a deployment performed by this task. Create only a Free Web Service and a Free Key Value in the same workspace and region. Deploy from the repository Dockerfile; Render does not run the local Compose stack. Configure these exact environment variables:
 
-Upload `routing-config.local.json` as a Render runtime Secret File with that exact filename. The container user belongs to supplementary group 1000 so it can read `/etc/secrets/routing-config.local.json`. Use Key Value's internal connection URL and keep external access disabled. Free Key Value and the web filesystem are volatile; Redis budgets, evaluation SQLite data, team keys, and policies are not durable. Do not claim persistent accounting or evaluation history on this tier.
+- `APP_ENV=production`
+- `API_KEY_PEPPER` (at least 32 UTF-8 bytes; keep secret)
+- `ADMIN_API_KEY` (restricted to trusted provisioning; never put it in browser code)
+- At least one complete provider set: `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_MODEL_CAPABILITIES_JSON`, or `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_MODEL_CAPABILITIES_JSON`. Each capability JSON must contain exactly eight booleans: `text_chat`, `streaming`, `function_tools`, `streamed_tool_calls`, `json_object_output`, `json_schema_output`, `token_usage_reporting`, and `streaming_usage_reporting`. `text_chat` must be true. These are operator declarations, not evidence of live compatibility.
+- `ENABLE_REDIS_FOUNDATION=true`, `REDIS_URL` (the Key Value internal URL; keep external access disabled), and a deployment-unique `REDIS_ACCOUNTING_NAMESPACE`
+- `ENABLE_EVAL_HOOKS=true` and `ENABLE_ACCOUNTING_ENFORCEMENT=true` only when all provisioning, policy and pricing prerequisites below have been met
+- `EVAL_DEFAULT_PROVIDER` and `EVAL_DEFAULT_MODEL`, exactly matching a fully configured provider and concrete model
+- `ROUTING_CONFIG_FILE=/etc/secrets/routing-config.local.json`
+- `PORT` is supplied by Render; do not hard-code a different container port. The Docker command and healthcheck honor it and default to 8000 for local use.
+
+The current settings expose `EVALUATION_DATABASE_PATH` (default `evaluation.sqlite3`); point it to a writable path only if intentionally configuring the runtime, and treat the Render filesystem as ephemeral. There is no environment variable or ordinary Docker-entrypoint wiring for trace persistence/retrieval: the local fixture injects `BoundedTraceQueue`, `TracePersistenceConfig`, and `TraceRetrievalConfig` directly. `ROUTING_CONFIG_FILE` configures routing and model-price profiles only; it does not construct `GatewayControlPlane`, a prompt registry, or team policies. No current environment variable loads those control-plane records. The local fixture injects them explicitly. Do not claim hosted trace retrieval or configured prompt/team control-plane support until that application wiring and storage have been implemented and verified.
+
+Accordingly, the complete deterministic browser fixture is a local integration harness, not a profile that can currently be reproduced by the ordinary Docker/Render entry point using environment variables alone. The Docker checks below verify the shipped entry point, Redis startup dependency, health, permissions and auth boundary; the routed/accounted/control-plane/evaluation/trace browser proof comes from the fixture. Closing this deployment gap requires deliberate application wiring and a storage/tenant persistence design, not additional unrecognized Render variables.
+
+Upload `routing-config.local.json` as a Render runtime Secret File with that exact filename. The container user belongs to supplementary group 1000 so it can read `/etc/secrets/routing-config.local.json`. The file must register each allowed configured provider/model, include positive operator-verified INR input/output prices and provenance, and contain a routing policy consistent with the registered providers and evaluation defaults. The checked-in example intentionally has no prices and is not ready for enforcement. Use Key Value's internal connection URL and keep external access disabled. Free Key Value and the web filesystem are volatile; Redis budgets, evaluation SQLite data, team keys, and policies are not durable. Do not claim persistent accounting or evaluation history on this tier.
 
 `ENABLE_ACCOUNTING_ENFORCEMENT=true` enables the existing rolling per-key RPM admission and `BudgetAttemptAccounting`; evaluation teams receive the RPM policy from their provisioning request and budget state from Redis. Startup requires Redis, a policy source, and positive, provenance-backed INR prices for each configured model. The routing example intentionally has no prices, so it must be completed before the flag is enabled. `ADMIN_API_KEY` is mandatory for safe provisioning; do not rely on Render Free IP allowlists, which are unavailable for web services. Provider-backed smoke tests must be explicitly run with provider credentials; none are implied by local tests.
 
@@ -53,12 +79,11 @@ No existing eligible cloud account was identified or used. On OCI, verify the ac
 
 ## Integration before release
 
-1. Exercise the existing authenticated, tenant-scoped Stage 8 evaluation run API and dashboard with a provisioned team and verified provider; the dashboard currently shows the API response, not fabricated scores.
-2. Complete Stage 9 refund gateway/API and dashboard integration before enabling a refund demonstration.
+1. The Stage 8 evaluation API is available only when evaluation hooks are enabled and a provider is registered. Dashboard evaluation controls stay disabled when discovery is missing, unavailable, or empty. Exercise the run API with a provisioned team and verified provider; the dashboard shows the real API response, not fabricated scores.
+2. The dashboard's `/api/refunds/demo` action requires the caller's team bearer key. It uses a fixed synthetic order, a deterministic in-process provider, an in-memory refund engine, and a same-key replay. It verifies the prompt identity in both tenant-scoped traces. The route is deliberately omitted from OpenAPI, accepts no caller-selected order/amount/tenant, and never contacts a payment rail or external provider. Its state and temporary trace database are discarded after each request.
 3. Provide a durable team/key repository and operational key provisioning, plus approved ingress for any enabled evaluation provisioning route.
 4. Verify provider models and capability declarations with live authorized requests; record actual provider readiness separately from bootstrap health.
-5. Decide trace persistence, retention, backups, and tenant access, then configure the opt-in worker and reader.
-   The current chat HTTP response does not expose its internal trace ID, so the console needs an authorized trace-ID discovery path or an approved response contract before trace lookup can follow a playground request automatically.
-6. Test the full integrated system and deployment after those stages land.
+5. The chat response exposes request and trace IDs plus provider/route-attempt metadata when available, and the dashboard uses the returned trace ID for tenant-scoped retrieval. The local deterministic integration test verifies this correlation and cross-tenant denial. The ordinary container entry point still does not configure durable trace persistence; configure and validate the trace worker/reader, retention, backups, and access controls before relying on traces after restart.
+6. Test the full integrated system and redeploy before claiming the Render dashboard includes these changes.
 
 The [engineering backlog](STAGE10_ENGINEERING_BACKLOG.md) records priority, dependencies, risk and acceptance criteria for all deferred work.
