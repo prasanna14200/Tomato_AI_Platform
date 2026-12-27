@@ -42,7 +42,7 @@ from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.providers.transport import build_payload
 
 if TYPE_CHECKING:
-    from services.gateway.accounting.budget import ProviderAttemptAccounting
+    from services.gateway.accounting.budget import BudgetLedgerIdentity, ProviderAttemptAccounting
     from services.gateway.accounting.pricing import PricingSnapshot
     from services.gateway.observability.queue import BoundedTraceQueue
 
@@ -907,6 +907,36 @@ class ResilienceExecutor:
                     return None
         return None
 
+    def _validate_budget_identity(
+        self,
+        team: AuthenticatedTeam | None,
+        identity: BudgetLedgerIdentity | None,
+        required: bool,
+    ) -> BudgetLedgerIdentity | None:
+        if type(required) is not bool:
+            raise ValueError("budget requirement must be boolean")
+        if identity is None:
+            if required:
+                raise ExecutionAccountingError
+            return None
+        from services.gateway.accounting.budget import BudgetLedgerIdentity
+
+        if (
+            type(identity) is not BudgetLedgerIdentity
+            or type(team) is not AuthenticatedTeam
+            or not self._accounting_enforcement_active
+            or self._accounting is None
+        ):
+            raise ExecutionAccountingError
+        try:
+            identity.__post_init__()
+            team.__post_init__()
+        except (AttributeError, TypeError, ValueError):
+            raise ExecutionAccountingError from None
+        if identity.team_id != team.team_id:
+            raise ExecutionAccountingError
+        return identity
+
     async def _admit(
         self,
         target: ResolvedTarget,
@@ -919,6 +949,7 @@ class ResilienceExecutor:
         plan: RankedPlan,
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
+        budget_identity: BudgetLedgerIdentity | None,
     ) -> tuple[CircuitPermit, object | None] | None:
         allowed = await self._timed(deadline, lambda: authorize(target, sequence))
         if type(allowed) is not bool:
@@ -958,9 +989,23 @@ class ResilienceExecutor:
                 if pricing is None:
                     raise ExecutionAccountingError
                 try:
+                    authorize_accounting = self._accounting.authorize
+
+                    async def authorization_call():
+                        if budget_identity is None:
+                            return await authorize_accounting(team, request, target, pricing)
+                        return await authorize_accounting(
+                            team,
+                            request,
+                            target,
+                            pricing,
+                            expected_limit_units=budget_identity.limit_units,
+                            expected_generation=budget_identity.generation,
+                        )
+
                     accounting = await self._timed(
                         deadline,
-                        lambda: self._accounting.authorize(team, request, target, pricing),
+                        authorization_call,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1165,6 +1210,8 @@ class ResilienceExecutor:
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
         team: AuthenticatedTeam | None = None,
+        budget_identity: object | None = None,
+        budget_required: bool = False,
         chaos: ChaosDirective | None = None,
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
         on_attempt: Callable[[AttemptRecord], None] | None = None,
@@ -1183,6 +1230,7 @@ class ResilienceExecutor:
             raise ValueError("chaos evidence observer must be callable")
         if on_attempt is not None and not callable(on_attempt):
             raise ValueError("attempt observer must be callable")
+        budget_identity = self._validate_budget_identity(team, budget_identity, budget_required)
 
         def record(item: AttemptRecord) -> None:
             records.append(item)
@@ -1238,6 +1286,7 @@ class ResilienceExecutor:
                     plan=plan,
                     committed=committed,
                     replay_permitted=replay_permitted,
+                    budget_identity=budget_identity,
                 )
                 if admission is None:
                     break
@@ -1484,6 +1533,8 @@ class ResilienceExecutor:
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
         team: AuthenticatedTeam | None = None,
+        budget_identity: object | None = None,
+        budget_required: bool = False,
         chaos: ChaosDirective | None = None,
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
     ) -> ExecutionStream:
@@ -1499,6 +1550,7 @@ class ResilienceExecutor:
             raise ValueError("replay_permitted must be boolean or callback")
         if on_synthetic is not None and not callable(on_synthetic):
             raise ValueError("chaos evidence observer must be callable")
+        budget_identity = self._validate_budget_identity(team, budget_identity, budget_required)
         if self._accounting is not None and type(team) is not AuthenticatedTeam:
             raise ExecutionAccountingError
         return ExecutionStream(
@@ -1513,6 +1565,7 @@ class ResilienceExecutor:
                 chaos,
                 on_synthetic,
                 team,
+                budget_identity,
             ),
             include_synthetic=True,
         )
@@ -1529,6 +1582,7 @@ class ResilienceExecutor:
         chaos: ChaosDirective | None,
         on_synthetic: Callable[[ChaosEvidence], None] | None,
         team: AuthenticatedTeam | None,
+        budget_identity: BudgetLedgerIdentity | None,
     ) -> AsyncIterator[ChatCompletionChunk]:
         deadline = self._deadline()
         chaos = self._validated_chaos(chaos)
@@ -1582,6 +1636,7 @@ class ResilienceExecutor:
                     plan=plan,
                     committed=committed,
                     replay_permitted=replay_permitted,
+                    budget_identity=budget_identity,
                 )
                 if admission is None:
                     break

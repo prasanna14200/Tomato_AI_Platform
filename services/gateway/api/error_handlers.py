@@ -13,6 +13,7 @@ from services.gateway.accounting.rate_limit import (
 )
 from services.gateway.api.chaos import ChaosAuthorizationError
 from services.gateway.api.schemas import ErrorDetail, ErrorResponse
+from services.gateway.chat.control_plane import ControlPlaneRequestError
 from services.gateway.chat.errors import (
     ChatConfigurationError,
     ChatRequestError,
@@ -177,6 +178,17 @@ async def chat_validation_error_handler(request: Request, exc: RequestValidation
     )
 
 
+async def control_plane_request_error_handler(
+    _request: Request, _exc: ControlPlaneRequestError
+) -> JSONResponse:
+    return _error(
+        400,
+        message="Invalid chat completion request.",
+        type_="invalid_request_error",
+        code="invalid_request",
+    )
+
+
 async def unexpected_error_handler(_request: Request, _exc: Exception) -> JSONResponse:
     return _error(
         500,
@@ -273,6 +285,10 @@ async def execution_error_handler(_request: Request, exc: Exception) -> JSONResp
 
 
 def install_chat_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(
+        ControlPlaneRequestError,
+        control_plane_request_error_handler,
+    )
     app.add_exception_handler(ChatRequestError, chat_request_error_handler)
     app.add_exception_handler(
         GuardrailBlockedInputError,

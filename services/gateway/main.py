@@ -14,6 +14,8 @@ import httpx
 from fastapi import FastAPI, Request
 from starlette.types import Receive, Scope, Send
 
+from services.control_plane.prompt_registry import PromptRegistry
+from services.control_plane.repository import ControlPlaneRepository
 from services.gateway.accounting.budget import (
     BudgetReservationService,
     ProviderAttemptAccounting,
@@ -32,6 +34,7 @@ from services.gateway.auth.dependencies import install_auth_error_handler
 from services.gateway.auth.errors import AuthenticationUnavailableError
 from services.gateway.auth.repository import AuthRepository, InMemoryAuthRepository
 from services.gateway.auth.service import AuthService
+from services.gateway.chat.control_plane import GatewayControlPlane
 from services.gateway.chat.resolver import ModelResolver, ResolvedTarget
 from services.gateway.chat.service import ChatService
 from services.gateway.guardrails.integration import GuardrailGatewayIntegration
@@ -235,6 +238,8 @@ def create_app(
     provider_metrics: ProviderMetrics | None = None,
     decision_metrics: DecisionMetrics | None = None,
     trace_retrieval: TraceRetrievalConfig | None = None,
+    control_plane_repository: ControlPlaneRepository | None = None,
+    prompt_registry: PromptRegistry | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -244,6 +249,13 @@ def create_app(
     if http_client is not None and client_factory is not None:
         raise ValueError("provide either http_client or client_factory")
     configuration = settings if settings is not None else Settings()
+    if (control_plane_repository is None) != (prompt_registry is None):
+        raise ValueError("control-plane repository and prompt registry must be configured together")
+    control_plane = (
+        GatewayControlPlane(control_plane_repository, prompt_registry)
+        if control_plane_repository is not None and prompt_registry is not None
+        else None
+    )
     if redis_client is not None and not configuration.enable_redis_foundation:
         raise ValueError("Redis client requires enabled foundation")
     redis_options = (
@@ -360,6 +372,8 @@ def create_app(
     if chat_service is not None:
         if not isinstance(chat_service, ChatService):
             raise ValueError("chat service must be a trusted ChatService")
+        if control_plane is not None:
+            raise ValueError("control-plane integration requires application-owned ChatService")
         if guardrail_integration is not None and (
             getattr(chat_service, "_guardrail_integration", None) is not guardrail_integration
         ):
@@ -402,6 +416,14 @@ def create_app(
         claimed_trace_queue = False
         claimed_persistence_store = False
         try:
+            control_plane_snapshot = (
+                control_plane.validate_startup() if control_plane is not None else None
+            )
+            has_budget_policy = control_plane_snapshot is not None and any(
+                team.budget_policy is not None for team in control_plane_snapshot.teams.values()
+            )
+            if has_budget_policy and (not accounting_enforcement_active or redis_options is None):
+                raise ValueError("control-plane budget policies require active Redis accounting")
             if trace_queue is not None:
                 trace_queue.claim_application(trace_owner_token)
                 claimed_trace_queue = True
@@ -503,7 +525,7 @@ def create_app(
                 accounting_enforcement_active
             ):
                 raise ValueError("accounting enforcement composition is inconsistent")
-            strict_routing = any(
+            strict_routing = control_plane is not None or any(
                 item is not None
                 for item in (
                     routing_policies,
@@ -525,6 +547,7 @@ def create_app(
                 executor=executor,
                 auth_repository=repository,
                 strict_routing=strict_routing,
+                control_plane=control_plane,
                 guardrail_integration=guardrail_integration,
                 decision_metrics=decision_metrics,
                 trace_queue=request_trace_queue,
@@ -536,6 +559,7 @@ def create_app(
             application.state.model_resolver = resolver
             application.state.chat_service = service
             application.state.guardrail_integration = guardrail_integration
+            application.state.gateway_control_plane = control_plane
             application.state.trace_queue = trace_queue
             application.state.routing_repository = policies
             application.state.candidate_discovery = discovery
@@ -667,6 +691,7 @@ def create_app(
             application.state.chat_service = None
             application.state.auth_service = None
             application.state.guardrail_integration = None
+            application.state.gateway_control_plane = None
             application.state.trace_queue = None
             application.state.trace_store = None
             application.state.trace_persistence_worker = None

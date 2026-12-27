@@ -69,7 +69,7 @@ return 1
 """.strip()
 
 _RESERVE = """
-if #KEYS ~= 1 or #ARGV ~= 13 then return 2 end
+if #KEYS ~= 1 or (#ARGV ~= 13 and #ARGV ~= 15) then return 2 end
 local function natural(s, maximum)
   return s and #s >= 1 and #s <= maximum and string.match(s, '^%d+$')
     and (#s == 1 or string.sub(s, 1, 1) ~= '0')
@@ -97,7 +97,15 @@ if #ARGV[1] < 1 or #ARGV[1] > 64
    or #ARGV[12] ~= 34 or not string.match(ARGV[12], '^o:[0-9a-f]+$')
    or ARGV[11] == ARGV[12]
    or #ARGV[13] < 1 or #ARGV[13] > 4096 then return 2 end
+if #ARGV == 15 then
+  if (ARGV[14] == '') ~= (ARGV[15] == '') then return 2 end
+  if ARGV[14] ~= '' and (not natural(ARGV[14], 60)
+     or #ARGV[15] ~= 32 or not string.match(ARGV[15], '^[0-9a-f]+$')) then return 2 end
+end
 if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then return 2 end
+if #ARGV == 15 and ARGV[14] ~= ''
+   and (redis.call('HGET', KEYS[1], 'limit') ~= ARGV[14]
+     or redis.call('HGET', KEYS[1], 'generation') ~= ARGV[15]) then return 3 end
 local names = {'team','generation','limit','settled','held','version','count'}
 for i = 1, 7 do
   if redis.call('HGET', KEYS[1], names[i]) ~= ARGV[i] then return 0 end
@@ -250,6 +258,25 @@ class TeamBudgetState:
     @property
     def available_units(self) -> int:
         return self.limit_units - self.settled_units - self.held_units
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetLedgerIdentity:
+    """Captured immutable identity of one provisioned team ledger."""
+
+    team_id: str
+    limit_units: int
+    generation: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        try:
+            validate_identifier(self.team_id)
+        except (TypeError, ValueError):
+            raise BudgetContractError from None
+        if type(self.team_id) is not str:
+            raise BudgetContractError from None
+        _number(self.limit_units, MAX_CUMULATIVE_UNITS)
+        _identity(self.generation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -516,6 +543,7 @@ Status = Literal[
     "VERSION_EXHAUSTED",
     "BOUNDS",
     "UNAVAILABLE",
+    "LIMIT_MISMATCH",
     "AMBIGUOUS",
 ]
 
@@ -883,6 +911,9 @@ class ProviderAttemptAccounting(Protocol):
         request: ChatCompletionRequest,
         target: ResolvedTarget,
         pricing: PricingSnapshot,
+        *,
+        expected_limit_units: int | None = None,
+        expected_generation: str | None = None,
     ) -> AttemptAccountingDecision: ...
 
     async def settle(
@@ -912,7 +943,18 @@ class BudgetAttemptAccounting:
         request: ChatCompletionRequest,
         target: ResolvedTarget,
         pricing: PricingSnapshot,
+        *,
+        expected_limit_units: int | None = None,
+        expected_generation: str | None = None,
     ) -> AttemptAccountingDecision:
+        if (expected_limit_units is None) != (expected_generation is None):
+            return AttemptAccountingDecision("DENIED")
+        if expected_limit_units is not None:
+            try:
+                _number(expected_limit_units, MAX_CUMULATIVE_UNITS)
+                _identity(expected_generation)
+            except (BudgetContractError, TypeError, ValueError):
+                return AttemptAccountingDecision("DENIED")
         if (
             type(team) is not AuthenticatedTeam
             or type(request) is not ChatCompletionRequest
@@ -931,7 +973,14 @@ class BudgetAttemptAccounting:
             pricing,
         )
         try:
-            reserved = await self._service.reserve(reservation)
+            if expected_limit_units is None:
+                reserved = await self._service.reserve(reservation)
+            else:
+                reserved = await self._service.reserve(
+                    reservation,
+                    expected_limit_units=expected_limit_units,
+                    expected_generation=expected_generation,
+                )
         except (
             BudgetContractError,
             RedisConnectivityError,
@@ -941,6 +990,8 @@ class BudgetAttemptAccounting:
             return AttemptAccountingDecision("UNAVAILABLE")
         if reserved.status == "AMBIGUOUS":
             return AttemptAccountingDecision("AMBIGUOUS")
+        if reserved.status == "LIMIT_MISMATCH":
+            return AttemptAccountingDecision("DENIED")
         if reserved.status != "ADMITTED" or reserved.record is None:
             if reserved.status in {"UNAVAILABLE", "MISSING"}:
                 return AttemptAccountingDecision("UNAVAILABLE")
@@ -1045,6 +1096,12 @@ class BudgetAttemptAccounting:
 def _reply(raw: object) -> object:
     if type(raw) is not int or raw not in (0, 1, 2):
         raise ValueError("invalid budget script reply")
+    return raw
+
+
+def _reserve_reply(raw: object) -> object:
+    if type(raw) is not int or raw not in (0, 1, 2, 3):
+        raise ValueError("invalid budget reservation script reply")
     return raw
 
 
@@ -1271,6 +1328,25 @@ class BudgetReservationService:
             raise BudgetContractError from None
         return _state(raw[1], team_id)
 
+    async def reconcile_limit(
+        self, team_id: str, expected_limit_units: int
+    ) -> BudgetLedgerIdentity:
+        """Read and pin the provisioned ledger limit and generation without mutation."""
+        try:
+            validate_identifier(team_id)
+            if type(team_id) is not str:
+                raise BudgetContractError
+            _number(expected_limit_units, MAX_CUMULATIVE_UNITS)
+        except (BudgetContractError, TypeError, ValueError):
+            raise BudgetContractError from None
+        found = await self._read(team_id)
+        if found is None:
+            raise BudgetContractError from None
+        state, _ = found
+        if state.team_id != team_id or state.limit_units != expected_limit_units:
+            raise BudgetContractError from None
+        return BudgetLedgerIdentity(state.team_id, state.limit_units, state.generation)
+
     async def initialize(
         self, team_id: str, limit_units: int, *, provisioning_authorized: bool
     ) -> TeamBudgetState:
@@ -1328,8 +1404,22 @@ class BudgetReservationService:
             raise BudgetContractError from None
         return state
 
-    async def reserve(self, request: ReservationRequest) -> ReservationDecision:
+    async def reserve(
+        self,
+        request: ReservationRequest,
+        *,
+        expected_limit_units: int | None = None,
+        expected_generation: str | None = None,
+    ) -> ReservationDecision:
         request = _snapshot_request(request)
+        if (expected_limit_units is None) != (expected_generation is None):
+            raise BudgetContractError from None
+        if expected_limit_units is not None:
+            try:
+                _number(expected_limit_units, MAX_CUMULATIVE_UNITS)
+                _identity(expected_generation)
+            except (BudgetContractError, TypeError, ValueError):
+                raise BudgetContractError from None
         key = self._keys.team_accounting(request.team_id)
         pinned_generation: str | None = None
         for _ in range(MAX_CAS_ATTEMPTS):
@@ -1342,6 +1432,10 @@ class BudgetReservationService:
             if found is None:
                 return ReservationDecision("MISSING")
             state, data = found
+            if expected_limit_units is not None and (
+                state.limit_units != expected_limit_units or state.generation != expected_generation
+            ):
+                return ReservationDecision("LIMIT_MISMATCH", state)
             if pinned_generation is None:
                 pinned_generation = state.generation
             elif state.generation != pinned_generation:
@@ -1388,14 +1482,18 @@ class BudgetReservationService:
                 operation_field,
                 record,
             )
+            if expected_limit_units is not None:
+                args += (str(expected_limit_units), expected_generation)
             try:
                 result = await self._foundation.execute_script(
-                    TrustedScript("budget_reserve_v1", _RESERVE, _reply), (key,), args
+                    TrustedScript("budget_reserve_v1", _RESERVE, _reserve_reply), (key,), args
                 )
             except (RedisConnectivityError, RedisOperationTimeout, RedisInvalidResponse):
                 return ReservationDecision("AMBIGUOUS")
             if result == 2:
                 return ReservationDecision("CORRUPTED")
+            if result == 3:
+                return ReservationDecision("LIMIT_MISMATCH")
             if result == 0:
                 continue
             try:

@@ -29,6 +29,9 @@ MAX_ELAPSED_MS = 86_400_000  # Provisional 24-hour software bound, not a measure
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z\Z")
 _PROVIDER = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+_REVISION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_REVISION_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_PROMPT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _ATTEMPT_OUTCOMES = frozenset(
     {
         "started",
@@ -334,6 +337,35 @@ class RoutingDecisionEvent(TraceEventV1):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, init=False)
+class ControlPlaneResolutionEvent(TraceEventV1):
+    """One tenant-scoped record of the exact control-plane revision and prompt binding."""
+
+    EVENT_TYPE: ClassVar[str] = "control_plane_resolution"
+    snapshot_version: str
+    snapshot_digest: str
+    prompt_id: str | None = None
+    prompt_version: str | None = None
+
+    def __post_init__(self) -> None:
+        TraceEventV1.__post_init__(self)
+        _team(self.team_id, required=True)
+        _check(
+            type(self.snapshot_version) is str
+            and _REVISION.fullmatch(self.snapshot_version) is not None
+            and type(self.snapshot_digest) is str
+            and _REVISION_DIGEST.fullmatch(self.snapshot_digest) is not None
+        )
+        _check((self.prompt_id is None) == (self.prompt_version is None))
+        if self.prompt_id is not None:
+            _check(
+                type(self.prompt_id) is str
+                and _PROMPT_PART.fullmatch(self.prompt_id) is not None
+                and type(self.prompt_version) is str
+                and _PROMPT_PART.fullmatch(self.prompt_version) is not None
+            )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, init=False)
 class ActualAttemptEvent(TraceEventV1):
     EVENT_TYPE: ClassVar[str] = "actual_attempt"
     SCOPE: ClassVar[str] = "attempt"
@@ -511,6 +543,7 @@ _EVENT_TYPES = {
         GuardrailDecisionEvent,
         CacheDecisionEvent,
         RoutingDecisionEvent,
+        ControlPlaneResolutionEvent,
         ActualAttemptEvent,
         SyntheticDecisionEvent,
         CircuitDecisionEvent,

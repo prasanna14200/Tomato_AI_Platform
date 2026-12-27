@@ -16,6 +16,11 @@ from services.gateway.api.schemas import (
 )
 from services.gateway.auth.models import AuthenticatedTeam
 from services.gateway.auth.repository import AuthRepository
+from services.gateway.chat.control_plane import (
+    ControlPlaneRequestContext,
+    ControlPlaneRequestError,
+    GatewayControlPlane,
+)
 from services.gateway.guardrails.cache_eligibility import (
     CacheEligibilityError,
     evaluate_cache_request,
@@ -75,6 +80,7 @@ class ChatService:
         executor: ResilienceExecutor | None = None,
         auth_repository: AuthRepository | None = None,
         strict_routing: bool = False,
+        control_plane: GatewayControlPlane | None = None,
         guardrail_integration: GuardrailGatewayIntegration | None = None,
         decision_metrics: DecisionMetrics | None = None,
         trace_queue: BoundedTraceQueue | None = None,
@@ -86,6 +92,9 @@ class ChatService:
         self._executor = executor
         self._auth_repository = auth_repository
         self._strict_routing = strict_routing
+        if control_plane is not None and type(control_plane) is not GatewayControlPlane:
+            raise ValueError("invalid control-plane integration")
+        self._control_plane = control_plane
         self._guardrail_integration = guardrail_integration
         if decision_metrics is not None and type(decision_metrics) is not DecisionMetrics:
             raise ValueError("invalid decision metrics")
@@ -234,8 +243,29 @@ class ChatService:
         return effective, guardrail_decision, pii_result, output_policy, guardrail_policy
 
     async def _plan(
-        self, request: ChatCompletionRequest, team: AuthenticatedTeam
+        self,
+        request: ChatCompletionRequest,
+        team: AuthenticatedTeam,
+        control_plane_context: ControlPlaneRequestContext | None = None,
     ) -> tuple[ChatCompletionRequest, RankedPlan] | None:
+        if control_plane_context is not None:
+            if self._control_plane is None:
+                raise ChatConfigurationError
+            try:
+                return self._control_plane.plan(
+                    request,
+                    control_plane_context,
+                    self._registry,
+                    accounting_required=bool(
+                        getattr(self._executor, "_accounting_enforcement_active", False)
+                    ),
+                )
+            except asyncio.CancelledError:
+                raise
+            except ControlPlaneRequestError:
+                raise
+            except BaseException:
+                raise ChatConfigurationError from None
         if not self._strict_routing:
             return None
         policy = await self._policies.get(team.team_id)
@@ -297,8 +327,20 @@ class ChatService:
         except Exception:
             _logger.error("Routing trace submission failed; internal_error")
 
-    def _authorize_attempt(self, team: AuthenticatedTeam, plan: RankedPlan):
+    def _authorize_attempt(
+        self,
+        team: AuthenticatedTeam,
+        plan: RankedPlan,
+        control_plane_context: ControlPlaneRequestContext | None = None,
+    ):
         allowed = {item.target for item in plan.candidates}
+        if control_plane_context is not None:
+
+            async def authorize_pinned(target: ResolvedTarget, _sequence: int) -> bool:
+                record = await self._auth_repository.get_team(team.team_id)
+                return record is not None and record.active and target in allowed
+
+            return authorize_pinned
         expected = plan.discovery_plan.policy
 
         async def authorize(target: ResolvedTarget, _sequence: int) -> bool:
@@ -344,13 +386,19 @@ class ChatService:
         self,
         effective: ChatCompletionRequest,
         team: AuthenticatedTeam,
+        control_plane_context: ControlPlaneRequestContext | None = None,
     ) -> tuple[object | None, object | None]:
         integration = self._guardrail_integration
         if integration is None or not integration.cache_enabled:
             return None, None
         try:
             reuse = await integration.cache_reuse_resolver.resolve(team.team_id, effective)
-            prompt = await integration.prompt_identity_resolver.resolve(team.team_id, effective)
+            prompt = (
+                control_plane_context.prompt_identity
+                if control_plane_context is not None
+                and control_plane_context.prompt_identity is not None
+                else await integration.prompt_identity_resolver.resolve(team.team_id, effective)
+            )
         except asyncio.CancelledError:
             raise
         except BaseException:
@@ -509,6 +557,7 @@ class ChatService:
         request: ChatCompletionRequest,
         *,
         team: AuthenticatedTeam,
+        control_plane_context: ControlPlaneRequestContext | None = None,
         chaos: ChaosDirective | None = None,
         committed: Callable[[], bool] | None = None,
         replay_permitted: bool | Callable[[], bool] = True,
@@ -518,6 +567,7 @@ class ChatService:
     ) -> ChatCompletionResponse:
         if request.stream:
             raise ChatRequestError
+        self._validate_control_plane_context(team, control_plane_context)
 
         (
             effective,
@@ -527,7 +577,7 @@ class ChatService:
             guardrail_policy,
         ) = await self._prepare_effective_request(request, team)
         await self._evaluate_streaming(effective, team)
-        prepared = await self._plan(effective, team)
+        prepared = await self._plan(effective, team, control_plane_context)
         if prepared is not None:
             self._emit_routing(prepared[1])
 
@@ -535,7 +585,11 @@ class ChatService:
         eligibility = None
         cache_lookup_attempted = False
         if prepared is not None and pii_result is not None:
-            reuse, prompt = await self._cache_context(effective, team)
+            reuse, prompt = await self._cache_context(
+                effective,
+                team,
+                control_plane_context,
+            )
             if reuse is not None and prompt is not None:
                 _, plan = prepared
                 if plan.candidates:
@@ -573,10 +627,20 @@ class ChatService:
             result = await self._executor.complete(
                 execution_request,
                 plan,
-                authorize=self._authorize_attempt(team, plan),
+                authorize=self._authorize_attempt(team, plan, control_plane_context),
                 committed=committed or (lambda: False),
                 replay_permitted=replay_permitted,
                 team=team,
+                budget_identity=(
+                    control_plane_context.budget_identity
+                    if control_plane_context is not None
+                    else None
+                ),
+                budget_required=(
+                    control_plane_context.requires_budget_authorization
+                    if control_plane_context is not None
+                    else False
+                ),
                 chaos=chaos,
                 on_synthetic=on_synthetic,
                 on_attempt=on_attempt,
@@ -668,6 +732,7 @@ class ChatService:
         request: ChatCompletionRequest,
         *,
         team: AuthenticatedTeam,
+        control_plane_context: ControlPlaneRequestContext | None = None,
         chaos: ChaosDirective | None = None,
         committed: Callable[[], bool] | None = None,
         replay_permitted: bool | Callable[[], bool] = True,
@@ -675,6 +740,7 @@ class ChatService:
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
     ) -> AsyncIterator[ChatCompletionChunk]:
         """Yield through the existing owned HTTP response and close upstream."""
+        self._validate_control_plane_context(team, control_plane_context)
         (
             effective,
             _guardrail_decision,
@@ -686,7 +752,7 @@ class ChatService:
             self._cache_bypass()
         self._guardrail_bypass("output_pii")
         await self._evaluate_streaming(effective, team)
-        prepared = await self._plan(effective, team)
+        prepared = await self._plan(effective, team, control_plane_context)
         if prepared is not None:
             self._emit_routing(prepared[1])
         if prepared is not None:
@@ -694,10 +760,20 @@ class ChatService:
             upstream = self._executor.stream(
                 execution_request,
                 plan,
-                authorize=self._authorize_attempt(team, plan),
+                authorize=self._authorize_attempt(team, plan, control_plane_context),
                 committed=committed or (lambda: False),
                 replay_permitted=replay_permitted,
                 team=team,
+                budget_identity=(
+                    control_plane_context.budget_identity
+                    if control_plane_context is not None
+                    else None
+                ),
+                budget_required=(
+                    control_plane_context.requires_budget_authorization
+                    if control_plane_context is not None
+                    else False
+                ),
                 chaos=chaos,
                 on_synthetic=on_synthetic,
             )
@@ -725,3 +801,22 @@ class ChatService:
         finally:
             if prepared is not None and on_execution is not None:
                 on_execution(upstream.attempts, upstream.synthetic_failures)
+
+    def _validate_control_plane_context(
+        self,
+        team: AuthenticatedTeam,
+        context: ControlPlaneRequestContext | None,
+    ) -> None:
+        if self._control_plane is None:
+            if context is not None:
+                raise ChatConfigurationError
+            return
+        if type(context) is not ControlPlaneRequestContext:
+            raise ChatConfigurationError
+        try:
+            context.__post_init__()
+            team.__post_init__()
+        except (AttributeError, TypeError, ValueError):
+            raise ChatConfigurationError from None
+        if context.resolved_team.team_id != team.team_id:
+            raise ChatConfigurationError

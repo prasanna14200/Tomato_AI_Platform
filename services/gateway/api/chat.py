@@ -18,10 +18,19 @@ from services.gateway.api.schemas import ChatCompletionRequest, ChatCompletionRe
 from services.gateway.api.streaming import STREAM_STATE_KEY, prepare_stream
 from services.gateway.auth.dependencies import get_authenticated_team
 from services.gateway.auth.models import AuthenticatedTeam
+from services.gateway.chat.control_plane import (
+    ControlPlaneBudgetError,
+    ControlPlaneRequestContext,
+    ControlPlaneRequestError,
+)
 from services.gateway.chat.dependencies import get_chat_service
 from services.gateway.chat.errors import ChatConfigurationError
 from services.gateway.chat.service import ChatService
-from services.gateway.observability.events import RPMAdmissionEvent, SyntheticDecisionEvent
+from services.gateway.observability.events import (
+    ControlPlaneResolutionEvent,
+    RPMAdmissionEvent,
+    SyntheticDecisionEvent,
+)
 from services.gateway.observability.submission import submit_request_event
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.executor import ExecutionAccountingError
@@ -33,6 +42,7 @@ async def _admit_authenticated_request(
     application_state,
     team: AuthenticatedTeam,
     scope,
+    control_plane_context: ControlPlaneRequestContext | None = None,
 ) -> None:
     if not getattr(application_state, "accounting_enforcement_active", False):
         return
@@ -41,7 +51,14 @@ async def _admit_authenticated_request(
     if type(service) is not RateLimitService:
         raise RateLimitUnavailableError
     policy = None
-    if callable(resolver):
+    budget_policy = (
+        control_plane_context.resolved_team.budget_policy
+        if control_plane_context is not None
+        else None
+    )
+    if budget_policy is not None:
+        policy = budget_policy.rate_policy
+    elif callable(resolver):
         result = resolver(team)
         if inspect.isawaitable(result):
             result = await result
@@ -104,7 +121,51 @@ async def create_chat_completion(
     if getattr(application_state, "accounting_enforcement_active", False):
         if not isinstance(service, ChatService) or not service._strict_routing:
             raise ExecutionAccountingError
-    await _admit_authenticated_request(application_state, team, http_request.scope)
+    control_plane_context = None
+    effective_request = request
+    control_plane = getattr(application_state, "gateway_control_plane", None)
+    if control_plane is not None:
+        try:
+            effective_request, control_plane_context = await control_plane.resolve_request(
+                team,
+                request,
+                budget_service=getattr(application_state, "budget_reservation_service", None),
+            )
+        except ControlPlaneRequestError:
+            raise
+        except ControlPlaneBudgetError:
+            raise ExecutionAccountingError from None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise ChatConfigurationError from None
+        submit_request_event(
+            http_request.scope,
+            ControlPlaneResolutionEvent,
+            snapshot_version=control_plane_context.snapshot_version,
+            snapshot_digest=control_plane_context.snapshot_digest.value,
+            prompt_id=(
+                control_plane_context.prompt_identity.prompt_id
+                if control_plane_context.prompt_identity is not None
+                else None
+            ),
+            prompt_version=(
+                control_plane_context.prompt_identity.version
+                if control_plane_context.prompt_identity is not None
+                else None
+            ),
+        )
+        if control_plane_context.requires_budget_authorization and not getattr(
+            application_state, "accounting_enforcement_active", False
+        ):
+            raise ExecutionAccountingError
+
+    await _admit_authenticated_request(
+        application_state,
+        team,
+        http_request.scope,
+        control_plane_context,
+    )
     execution_kwargs = None
     if isinstance(service, ChatService) and service._strict_routing:
         state["_tomato_execution_evidence"] = {"attempts": [], "synthetic": []}
@@ -123,6 +184,7 @@ async def create_chat_completion(
             )
 
         execution_kwargs = {
+            "control_plane_context": control_plane_context,
             "chaos": chaos,
             "committed": lambda: http_request.scope["_tomato_response_committed"],
             "replay_permitted": (
@@ -138,7 +200,7 @@ async def create_chat_completion(
     if request.stream:
         response = await prepare_stream(
             service,
-            request,
+            effective_request,
             team=team,
             http_request=http_request,
             execution_kwargs=execution_kwargs,
@@ -152,7 +214,7 @@ async def create_chat_completion(
     complete_kwargs = dict(execution_kwargs or {})
     if execution_kwargs is not None:
         complete_kwargs["on_attempt"] = state["_tomato_execution_evidence"]["attempts"].append
-    response = await service.complete(request, team=team, **complete_kwargs)
+    response = await service.complete(effective_request, team=team, **complete_kwargs)
     return JSONResponse(
         status_code=200,
         content=response.model_dump(mode="json", by_alias=True, exclude_unset=True),
