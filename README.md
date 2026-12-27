@@ -335,3 +335,22 @@ Stage 3.8 adds a resilience executor over an authorized ranked plan. It checks c
 Stage 3.9 adds a request-local chaos directive. The exact organizer header `X-Tomato-Chaos: fail-provider=gemini` can be parsed only for a registered provider and requires enabled evaluation configuration plus an authenticated team present in the trusted evaluation policy store. The executor skips that provider without making a provider call or changing shared circuit health, then may use an already authorized alternative. Synthetic evidence stays separate from real attempt records; explicit model requests never gain a substitute. Stage 3.10 connects the trusted header and identity boundary to HTTP execution.
 
 Production PostgreSQL authentication and routing-policy persistence, distributed revocation and circuit state, real model metadata, health filtering, normal-team policy provisioning, default-on budget/RPM and guardrail enforcement, durable observability, workers, frontend, and deployment remain future work. Stage 4.10 implements opt-in accounting integration and Stage 5.10 implements opt-in guardrail and cache integration; neither is universally active. The complete M1 and M2 milestones require live provider and deployed verification.
+
+## Stage 8 evaluation execution and persistence
+
+The evaluation platform reuses the accepted Stage 8.4 HTTP execution receipts,
+Stage 8.5 scoring and summary contracts, and a dedicated SQLite evaluation
+database. It does not execute tools, persist raw prompts or responses, or make
+live provider calls in its synthetic gate.
+
+Authenticated evaluation runs are available only through `ENABLE_EVAL_HOOKS=true`
+at `POST /api/eval/runs`, `GET /api/eval/runs/{run_id}`, and
+`POST /api/eval/runs/{run_id}/cancel`. Team identity comes only from the
+authenticated bearer key. Run ownership is process-local and bounded; retrieval
+and cancellation are tenant-scoped. Cancellation stops locally owned tasks and
+does not claim cancellation or zero liability at a remote provider.
+
+The evaluation SQLite store is separate from trace persistence. It stores
+bounded case and summary metadata, exact decimal-string accounting values above
+SQLite integer bounds, and mixed/homogeneous configuration evidence. Raw
+prompts, assistant output, tool arguments and credentials are excluded.

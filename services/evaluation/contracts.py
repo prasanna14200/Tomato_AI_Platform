@@ -498,6 +498,7 @@ class EvaluationMetrics:
     fallback_count: int | None = None
     settled_expenditure_units: int | None = None
     pending_liability_units: int | None = None
+    usage_provenance: Literal["provider_response", "cache_response", "unknown"] | None = None
 
     def __post_init__(self) -> None:
         for value, maximum in (
@@ -518,6 +519,16 @@ class EvaluationMetrics:
             and self.output_tokens is not None
             and self.total_tokens is not None
             and self.total_tokens != self.input_tokens + self.output_tokens
+        ):
+            raise EvaluationContractError("invalid_metrics")
+        if self.usage_provenance is not None and (
+            type(self.usage_provenance) is not str
+            or self.usage_provenance
+            not in {
+                "provider_response",
+                "cache_response",
+                "unknown",
+            }
         ):
             raise EvaluationContractError("invalid_metrics")
         if self.actual_attempt_count is not None and any(

@@ -318,3 +318,16 @@ Evaluation provisioning checks that its generated routing-policy slot is empty b
 
 Public chaos authorization requires evaluation hooks, authenticated team identity and trusted evaluation policy membership. A synthetic provider skip is request-local and never updates actual attempt counts or circuit state. Evaluation provisioning can install a trusted routing policy before credential issue and compensates by disabling the team and removing local state if issuance or delivery fails. These stores have no atomic transaction across them. Bootstrap readiness remains a bootstrap-only statement. Mock provider tests and a local loopback Uvicorn test do not establish live provider or deployment behavior; see `docs/M2_ACCEPTANCE.md`.
 
+## Stage 8 evaluation architecture
+
+Stage 8.4 runner output is converted by the Stage 8.5 adapter into scored case
+results and a run summary. Stage 8.6 persistence stores that summary and
+tenant-owned case evidence in dedicated SQLite tables. Run identity and case
+order are deterministic and raw scoring output is not retained.
+
+Authenticated evaluation run routes execute only through the existing gateway
+chat HTTP path. They do not call provider adapters or ChatService directly.
+Active tasks are process-local and bounded. Cancellation affects local owned
+tasks only; remote receipt and liability evidence remain uncertain unless the
+existing accounting records confirm otherwise.
+

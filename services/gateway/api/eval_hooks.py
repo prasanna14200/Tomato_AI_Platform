@@ -1,27 +1,45 @@
 """Restricted, environment-gated organizer evaluation hooks."""
 
 import asyncio
+import json
 import logging
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from typing import Annotated, Literal
 from uuid import uuid4
 
 import anyio
-from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+import httpx
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.types import Receive, Scope, Send
 
+from services.evaluation.contracts import EvaluationRunConfig, RunId
+from services.evaluation.datasets import load_dataset_bytes, load_dataset_file
+from services.evaluation.integration import adapt_run_result
+from services.evaluation.persistence import (
+    EvaluationPersistenceError,
+    EvaluationPersistenceStore,
+    PersistedEvaluationCase,
+    PersistedEvaluationRun,
+)
+from services.evaluation.runner import (
+    EvaluationRunCancelled,
+    EvaluationRunner,
+)
 from services.gateway.accounting.budget import BudgetContractError, BudgetReservationService
+from services.gateway.auth.dependencies import get_authenticated_team
 from services.gateway.auth.errors import AuthenticationUnavailableError, DuplicateRecordError
-from services.gateway.auth.models import IssuedAPIKey, Team, validate_identifier
+from services.gateway.auth.models import AuthenticatedTeam, IssuedAPIKey, Team, validate_identifier
 from services.gateway.auth.repository import AuthRepository
 from services.gateway.auth.service import AuthService
 from services.gateway.chat.errors import ChatConfigurationError
 from services.gateway.chat.resolver import ModelResolver, ResolvedTarget
+from services.gateway.guardrails.cache_identity import PromptIdentity
 from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.routing.models import RoutingPolicy
 from services.gateway.routing.repository import RoutingPolicyRepository
@@ -126,6 +144,99 @@ class EvaluationPolicyStore:
 
     def remove(self, team_id: str) -> None:
         self._policies.pop(team_id, None)
+
+
+class EvaluationRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    dataset: dict[str, object] | None = None
+    dataset_path: str | None = Field(default=None, max_length=4096)
+    requested_target: dict[str, str] | None = None
+    requested_prompt: dict[str, str] | None = None
+    concurrency: int = Field(default=1, ge=1, le=2)
+    case_deadline_seconds: int = Field(default=60, ge=1, le=300)
+    run_deadline_seconds: int = Field(default=1800, ge=1, le=3600)
+    cache_mode: Literal["unknown", "normal", "evaluation_bypass"] = "unknown"
+
+    @field_validator("dataset")
+    @classmethod
+    def validate_dataset(cls, value: dict[str, object] | None) -> dict[str, object] | None:
+        if value is not None and len(value) > 16_384:
+            raise ValueError("dataset payload is too large")
+        return value
+
+    @field_validator("requested_target")
+    @classmethod
+    def validate_target(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is not None and set(value) != {"provider", "model"}:
+            raise ValueError("invalid target")
+        return value
+
+    @field_validator("requested_prompt")
+    @classmethod
+    def validate_prompt(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is not None and set(value) != {"prompt_id", "version"}:
+            raise ValueError("invalid prompt")
+        return value
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationActiveRun:
+    team_id: str
+    task: asyncio.Task
+
+
+class EvaluationRunRegistry:
+    """Bounded process-local ownership for active evaluation tasks."""
+
+    def __init__(self, limit: int = 64) -> None:
+        if type(limit) is not int or not 1 <= limit <= 64:
+            raise ValueError("invalid active run limit")
+        self._limit = limit
+        self._runs: dict[str, EvaluationActiveRun] = {}
+
+    def register(self, run_id: str, team_id: str, task: asyncio.Task) -> bool:
+        if run_id in self._runs:
+            return False
+        if len(self._runs) >= self._limit:
+            return False
+        self._runs[run_id] = EvaluationActiveRun(team_id, task)
+        return True
+
+    def get(self, team_id: str, run_id: str) -> asyncio.Task | None:
+        record = self._runs.get(run_id)
+        if record is None or record.team_id != team_id:
+            return None
+        return record.task
+
+    def remove(self, team_id: str, run_id: str) -> bool:
+        record = self._runs.get(run_id)
+        if record is None or record.team_id != team_id:
+            return False
+        del self._runs[run_id]
+        return True
+
+    async def cancel(self, team_id: str, run_id: str) -> bool:
+        task = self.get(team_id, run_id)
+        if task is None:
+            return False
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, EvaluationRunCancelled):
+                pass
+        self.remove(team_id, run_id)
+        return True
+
+    async def shutdown(self) -> None:
+        tasks = tuple(record.task for record in tuple(self._runs.values()))
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._runs.clear()
 
 
 async def _compensate_incomplete_team(
@@ -290,3 +401,266 @@ async def list_evaluation_providers(http_request: Request) -> dict[str, list[str
     if not isinstance(registry, ProviderRegistry):
         raise ChatConfigurationError
     return {"providers": list(registry.names())}
+
+
+class EvaluationRunResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    status: str
+
+
+def _safe_evaluation_error(status: int, code: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status,
+        content={
+            "error": {
+                "message": "Evaluation run operation unavailable.",
+                "type": "invalid_request_error" if status == 404 else "service_unavailable",
+                "code": code,
+            }
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def _execute_evaluation_run(
+    app,
+    team_id: str,
+    config: EvaluationRunConfig,
+    dataset,
+    credential: SecretStr,
+    store: EvaluationPersistenceStore,
+    registry: EvaluationRunRegistry,
+) -> None:
+    runner = EvaluationRunner(
+        config,
+        dataset,
+        gateway_origin="http://127.0.0.1:8080",
+        credential=credential,
+        allow_insecure_local_origin=True,
+        transport=httpx.ASGITransport(app=app),
+    )
+    try:
+        run_result = await runner.run()
+    except EvaluationRunCancelled as cancellation:
+        run_result = cancellation.partial_result
+    try:
+        results, summary = adapt_run_result(config, dataset, run_result)
+        persisted_cases = []
+        for order, (case_result, case_execution) in enumerate(
+            zip(results, run_result.cases, strict=True),
+            1,
+        ):
+            receipt = case_execution.record.receipt
+            financial_status = receipt.financial.status if receipt is not None else "unknown"
+            persisted_cases.append(PersistedEvaluationCase(order, case_result, financial_status))
+        persisted = PersistedEvaluationRun(
+            config.run_id,
+            dataset.dataset_id,
+            dataset.version,
+            dataset.digest,
+            run_result.status,
+            config.cache_mode,
+            tuple(persisted_cases),
+            team_id,
+            summary,
+        )
+        await asyncio.to_thread(store.save_run, team_id, persisted, summary)
+    except asyncio.CancelledError:
+        return
+    except BaseException:
+        _logger.error("Evaluation run persistence failed; internal_error")
+    finally:
+        registry.remove(team_id, config.run_id.value)
+
+
+@router.post("/api/eval/runs", response_model=EvaluationRunResponse)
+async def create_evaluation_run(
+    payload: EvaluationRunRequest,
+    http_request: Request,
+    team: Annotated[AuthenticatedTeam, Depends(get_authenticated_team)],
+) -> Response:
+    state = http_request.app.state
+    eval_store = getattr(state, "eval_policy_store", None)
+    if (
+        not getattr(state, "enable_eval_hooks", False)
+        or not isinstance(eval_store, EvaluationPolicyStore)
+        or eval_store.get(team.team_id) is None
+    ):
+        return _safe_evaluation_error(403, "evaluation_forbidden")
+    store = getattr(state, "evaluation_store", None)
+    registry = getattr(state, "evaluation_runs", None)
+    if not isinstance(store, EvaluationPersistenceStore) or not isinstance(
+        registry, EvaluationRunRegistry
+    ):
+        return _safe_evaluation_error(503, "evaluation_unavailable")
+    if (payload.dataset is None) == (payload.dataset_path is None):
+        return _safe_evaluation_error(400, "invalid_evaluation_run")
+    try:
+        dataset = (
+            load_dataset_bytes(
+                json.dumps(
+                    payload.dataset,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("utf-8")
+            )
+            if payload.dataset is not None
+            else load_dataset_file(payload.dataset_path)
+        )
+    except BaseException:
+        return _safe_evaluation_error(400, "invalid_evaluation_dataset")
+    requested_target = None
+    if payload.requested_target is not None:
+        try:
+            requested_target = ResolvedTarget(
+                payload.requested_target["provider"],
+                payload.requested_target["model"],
+            )
+        except (KeyError, ValueError, TypeError):
+            return _safe_evaluation_error(400, "invalid_evaluation_run")
+    requested_prompt = None
+    if payload.requested_prompt is not None:
+        try:
+            requested_prompt = PromptIdentity(
+                payload.requested_prompt["prompt_id"],
+                payload.requested_prompt["version"],
+            )
+        except (KeyError, ValueError, TypeError):
+            return _safe_evaluation_error(400, "invalid_evaluation_run")
+    authorization = http_request.headers.getlist("authorization")
+    if len(authorization) != 1:
+        return _safe_evaluation_error(401, "evaluation_forbidden")
+    parts = authorization[0].strip().split(" ")
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+        return _safe_evaluation_error(401, "evaluation_forbidden")
+    run_id = RunId.new()
+    try:
+        config = EvaluationRunConfig(
+            run_id,
+            team,
+            dataset.dataset_id,
+            dataset.version,
+            dataset.digest,
+            requested_target=requested_target,
+            requested_prompt=requested_prompt,
+            concurrency=payload.concurrency,
+            case_deadline_seconds=payload.case_deadline_seconds,
+            run_deadline_seconds=payload.run_deadline_seconds,
+            cache_mode=payload.cache_mode,
+        )
+    except BaseException:
+        return _safe_evaluation_error(400, "invalid_evaluation_run")
+    task = asyncio.create_task(
+        _execute_evaluation_run(
+            http_request.app,
+            team.team_id,
+            config,
+            dataset,
+            SecretStr(parts[1]),
+            store,
+            registry,
+        ),
+        name=f"evaluation-run-{run_id.value}",
+    )
+    if not registry.register(run_id.value, team.team_id, task):
+        task.cancel()
+        return _safe_evaluation_error(503, "evaluation_capacity")
+    return JSONResponse(
+        status_code=202,
+        content={"run_id": run_id.value, "status": "running"},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/api/eval/runs/{run_id}")
+async def get_evaluation_run(
+    run_id: str,
+    http_request: Request,
+    team: Annotated[AuthenticatedTeam, Depends(get_authenticated_team)],
+) -> Response:
+    store = getattr(http_request.app.state, "evaluation_store", None)
+    if not isinstance(store, EvaluationPersistenceStore):
+        return _safe_evaluation_error(503, "evaluation_unavailable")
+    try:
+        trusted_run_id = RunId(run_id)
+        persisted = await asyncio.to_thread(store.get_run, team.team_id, trusted_run_id)
+    except EvaluationPersistenceError as error:
+        if error.reason == "not_found":
+            return _safe_evaluation_error(404, "evaluation_run_not_found")
+        return _safe_evaluation_error(503, "evaluation_unavailable")
+    except BaseException:
+        return _safe_evaluation_error(404, "evaluation_run_not_found")
+    summary = persisted.summary
+    content: dict[str, object] = {
+        "run_id": persisted.run_id.value,
+        "dataset_id": persisted.dataset_id.value,
+        "dataset_version": persisted.dataset_version.value,
+        "status": persisted.status,
+        "case_count": len(persisted.cases),
+    }
+    if summary is not None:
+        content["summary"] = {
+            "scheduled_cases": summary.scheduled_cases,
+            "executed_cases": summary.executed_cases,
+            "passed_cases": summary.passed_cases,
+            "failed_cases": summary.failed_cases,
+            "infrastructure_errors": summary.infrastructure_errors,
+            "evaluation_errors": summary.evaluation_errors,
+            "cancelled_cases": summary.cancelled_cases,
+            "not_executed_cases": summary.not_executed_cases,
+            "pass_rate_basis_points": summary.pass_rate_basis_points,
+            "p50_request_latency_ms": summary.p50_request_latency_ms,
+            "p95_request_latency_ms": summary.p95_request_latency_ms,
+            "financial_evidence_complete": summary.financial_evidence_complete,
+            "confirmed_settled_expenditure_units": summary.confirmed_settled_expenditure_units,
+            "settled_expenditure_units": summary.settled_expenditure_units,
+            "confirmed_pending_liability_units": summary.confirmed_pending_liability_units,
+            "pending_liability_units": summary.pending_liability_units,
+            "mixed_configuration_revisions": summary.mixed_configuration_revisions,
+            "homogeneous_benchmark": summary.homogeneous_benchmark,
+        }
+    return JSONResponse(
+        status_code=200,
+        content=content,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/api/eval/runs/{run_id}/cancel")
+async def cancel_evaluation_run(
+    run_id: str,
+    http_request: Request,
+    team: Annotated[AuthenticatedTeam, Depends(get_authenticated_team)],
+) -> Response:
+    registry = getattr(http_request.app.state, "evaluation_runs", None)
+    store = getattr(http_request.app.state, "evaluation_store", None)
+    if not isinstance(registry, EvaluationRunRegistry) or not isinstance(
+        store, EvaluationPersistenceStore
+    ):
+        return _safe_evaluation_error(503, "evaluation_unavailable")
+    try:
+        trusted_run_id = RunId(run_id)
+    except BaseException:
+        return _safe_evaluation_error(404, "evaluation_run_not_found")
+    active = registry.get(team.team_id, trusted_run_id.value)
+    if active is None:
+        try:
+            persisted = await asyncio.to_thread(store.get_run, team.team_id, trusted_run_id)
+        except BaseException:
+            return _safe_evaluation_error(404, "evaluation_run_not_found")
+        if persisted.status == "cancelled":
+            return JSONResponse(
+                status_code=200,
+                content={"run_id": run_id, "status": "cancelled"},
+                headers={"Cache-Control": "no-store"},
+            )
+        return _safe_evaluation_error(409, "evaluation_run_not_active")
+    await registry.cancel(team.team_id, trusted_run_id.value)
+    return JSONResponse(
+        status_code=200,
+        content={"run_id": run_id, "status": "cancelled"},
+        headers={"Cache-Control": "no-store"},
+    )

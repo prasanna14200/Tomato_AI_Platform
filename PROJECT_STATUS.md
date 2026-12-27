@@ -1,5 +1,17 @@
 # Project status
 
+## Stage 8 final verification
+
+- Main HEAD remains `d31c3177f46eceacb21491742582a4f0fc19214e`.
+- Stage 8.4 execution, Stage 8.5 scoring, Stage 8.6 persistence/comparison,
+  Stage 8.7 authenticated run API and Stage 8.8 synthetic gate are integrated.
+- The mandatory Redis-enabled full suite passed **2413 tests** with no failures
+  or skips and one existing `StarletteDeprecationWarning` in 131.65 seconds.
+- `pip check`, Ruff format, Ruff lint, Redis PING and `git diff --check` pass.
+- No live provider call or live-provider compatibility claim is included.
+- The final full-suite result is acceptance evidence for the implementation
+  available in this main workspace; commit and push remain operator actions.
+
 ## Stage 7.8 final verification (ready for independent review)
 
 - Added focused authenticated HTTP checks for unknown/inactive configured
@@ -846,4 +858,15 @@ Independent Codex reruns and current source inspection are blocked by the comman
 - Organizer rules concerning AI-assisted development.
 
 No proposed free-tier limit, quota, or price is treated as a verified current fact.
+
+## Stage 8 evaluation integration
+
+- Stage 8.4 execution receipts, Stage 8.5 scoring and summaries, Stage 8.6
+  dedicated SQLite persistence and comparison contracts are integrated in the
+  main workspace. Stage 8.7 adds authenticated run creation, owned retrieval
+  and local cancellation behind `ENABLE_EVAL_HOOKS=true`.
+- Cancellation terminates only local runner tasks and does not claim provider or
+  financial cancellation. Redis remains the accounting authority.
+- The synthetic CI gate uses fixed datasets and mock adapters only. Live
+  provider execution and production-scale persistence remain unverified.
 

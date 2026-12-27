@@ -16,6 +16,7 @@ from starlette.types import Receive, Scope, Send
 
 from services.control_plane.prompt_registry import PromptRegistry
 from services.control_plane.repository import ControlPlaneRepository
+from services.evaluation.persistence import EvaluationPersistenceStore
 from services.gateway.accounting.budget import (
     BudgetReservationService,
     ProviderAttemptAccounting,
@@ -26,7 +27,7 @@ from services.gateway.api.error_handlers import (
     install_chat_error_handlers,
     unexpected_error_handler,
 )
-from services.gateway.api.eval_hooks import EvaluationPolicyStore
+from services.gateway.api.eval_hooks import EvaluationPolicyStore, EvaluationRunRegistry
 from services.gateway.api.eval_hooks import router as eval_router
 from services.gateway.api.streaming import STREAM_STATE_KEY
 from services.gateway.api.traces import router as traces_router
@@ -413,6 +414,8 @@ def create_app(
         persistence_store = None
         persistence_worker = None
         trace_reader = None
+        evaluation_store = None
+        evaluation_runs = None
         claimed_trace_queue = False
         claimed_persistence_store = False
         try:
@@ -572,6 +575,13 @@ def create_app(
             application.state.legacy_eval_compat = legacy_eval_compat
             if configuration.enable_eval_hooks:
                 application.state.eval_policy_store = EvaluationPolicyStore()
+                evaluation_store = EvaluationPersistenceStore(
+                    configuration.evaluation_database_path
+                )
+                evaluation_store.initialize()
+                application.state.evaluation_store = evaluation_store
+                evaluation_runs = EvaluationRunRegistry()
+                application.state.evaluation_runs = evaluation_runs
                 configured_target = eval_default_target
                 if (
                     configured_target is None
@@ -663,6 +673,16 @@ def create_app(
             yield
         finally:
             reader_cancellation = None
+            if evaluation_runs is not None:
+                try:
+                    await evaluation_runs.shutdown()
+                except Exception:
+                    _logger.error("Evaluation run shutdown failed; internal_error")
+            if evaluation_store is not None:
+                try:
+                    evaluation_store.close()
+                except Exception:
+                    _logger.error("Evaluation persistence shutdown failed; internal_error")
             if trace_reader is not None:
                 try:
                     if not await trace_reader.close_async():
@@ -699,6 +719,8 @@ def create_app(
             application.state.trace_request_events = False
             application.state.provider_metrics = None
             application.state.decision_metrics = None
+            application.state.evaluation_store = None
+            application.state.evaluation_runs = None
             application.state.redis_foundation = None
             if trace_queue is not None and claimed_trace_queue:
                 trace_queue.close()

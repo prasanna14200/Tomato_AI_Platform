@@ -244,6 +244,12 @@ def aggregate_run(
     )
 
     def observed(r: EvaluationCaseResult, field: str) -> int | None:
+        if (
+            field in {"input_tokens", "output_tokens", "total_tokens"}
+            and r.metrics is not None
+            and r.metrics.usage_provenance == "unknown"
+        ):
+            return None
         if field in {"actual_attempt_count", "retry_count", "fallback_count"}:
             attempts = r.evidence.attempts if r.evidence is not None else None
             if attempts is not None:
@@ -262,6 +268,7 @@ def aggregate_run(
 
     usage_observations = sum(
         r.metrics is not None
+        and r.metrics.usage_provenance != "unknown"
         and all(
             getattr(r.metrics, field) is not None
             for field in ("input_tokens", "output_tokens", "total_tokens")

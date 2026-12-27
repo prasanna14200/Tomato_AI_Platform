@@ -709,3 +709,15 @@ Final review also reproduced invalid direct `RedisOptions` construction, malform
 - Evaluation provisioning may install a trusted routing policy before credential issue and removes it during bounded compensation. The key response remains the point of delivery; local stores have no atomic cross-repository transaction or durable recovery. The configured default target must be registered. `/health/ready` continues to report bootstrap readiness only.
 - Safe error mapping adds 503 for no eligible attempt or missing routing configuration, 504 for the overall deadline, 403 for execution authorization failure and chaos denial, and 400 for malformed chaos. Existing normalized provider mappings remain. Provider credentials, prompts, response bodies, raw exception messages and internal attempt objects do not enter public error envelopes. Cancellation remains cancellation.
 
+## Stage 8 evaluation persistence and API
+
+- Evaluation execution remains behind `ENABLE_EVAL_HOOKS=true` and existing
+  team-key authentication. Run APIs accept no tenant authority from payloads.
+- Run, dataset, case and summary data use a dedicated SQLite database separate
+  from the trace database. Accounting values are exact decimal strings.
+- The Stage 8.5 summary is authoritative. Cache, token, latency, provider
+  attempt and financial fields are not recomputed with competing formulas in
+  persistence or API code.
+- Active runs are process-local and bounded. Cancellation cancels local
+  runner tasks only. It does not claim remote provider or ledger cancellation.
+

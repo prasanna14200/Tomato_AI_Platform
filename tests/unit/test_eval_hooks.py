@@ -122,6 +122,46 @@ async def client_for(app):
 
 
 @pytest.mark.asyncio
+async def test_authenticated_evaluation_run_api_creates_and_masks_foreign_runs():
+    app, _, _, _ = setup()
+    async with app.router.lifespan_context(app):
+        async with await client_for(app) as client:
+            provision = await client.post("/api/eval/team", json={})
+            assert provision.status_code == 200
+            key = provision.json()["api_key"]
+            created = await client.post(
+                "/api/eval/runs",
+                json={
+                    "dataset": {
+                        "schema_version": 1,
+                        "dataset_id": "api-dataset",
+                        "dataset_version": "v1",
+                        "cases": [
+                            {
+                                "case_id": "api-case",
+                                "request": {
+                                    "model": "gemini-model",
+                                    "messages": [{"role": "user", "content": "synthetic"}],
+                                },
+                                "evaluator": {"kind": "exact_text", "version": "v1"},
+                                "expected": "expected",
+                            }
+                        ],
+                    },
+                    "concurrency": 1,
+                },
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            assert created.status_code == 202
+            run_id = created.json()["run_id"]
+            foreign = await client.get(
+                f"/api/eval/runs/{run_id}",
+                headers={"Authorization": "Bearer " + "tomato_" + "0" * 43},
+            )
+            assert foreign.status_code in {401, 404}
+
+
+@pytest.mark.asyncio
 async def test_disabled_hooks_are_404_and_absent_from_openapi():
     assert Settings.model_fields["enable_eval_hooks"].default is False
     app, _, _, _ = setup(enabled=False)

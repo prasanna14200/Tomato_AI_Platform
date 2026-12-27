@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     enable_eval_hooks: bool = False
     eval_default_provider: str | None = None
     eval_default_model: str | None = None
+    evaluation_database_path: str = "evaluation.sqlite3"
     routing_config_file: str | None = None
     embedding_model: str | None = None
 
