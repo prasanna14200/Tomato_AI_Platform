@@ -396,7 +396,7 @@ def test_direct_document_rejects_cycles_excess_depth_nodes_and_bad_types() -> No
     import subprocess
     import sys
 
-    # Run cycle check in an isolated short-timeout subprocess so unguarded code cannot hang pytest.
+    # The bound includes cold imports and Windows process startup, not just cycle validation.
     cycle_probe = subprocess.run(
         [
             sys.executable,
@@ -410,7 +410,7 @@ def test_direct_document_rejects_cycles_excess_depth_nodes_and_bad_types() -> No
         ],
         capture_output=True,
         text=True,
-        timeout=3,
+        timeout=10,
     )
     assert cycle_probe.returncode != 0
     assert "ControlPlaneError" in cycle_probe.stderr
