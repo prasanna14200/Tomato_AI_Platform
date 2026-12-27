@@ -5,11 +5,66 @@ and a bounded queue. Stage 6.5 adds opt-in SQLite persistence and a worker;
 Stage 6.6 adds opt-in provider metrics and minimal provider event production.
 Stage 6.7 adds bounded provider token and modeled-expenditure telemetry.
 Stage 6.8 adds opt-in cache and guardrail decision metrics.
-No default runtime producer, public metrics endpoint or retrieval API exists.
+Stage 6.9 adds opt-in authenticated tenant-scoped trace retrieval. No default
+runtime producer or public metrics endpoint exists.
 Stages 1–5 are accepted source-development checkpoints, not production evidence.
 The original hackathon problem statement and an authoritative Stage 6 substage
 roadmap were not found in this checkout. The sequence below is a project proposal,
 not an organizer requirement.
+
+## Stage 6.9 trace retrieval and tenant isolation
+
+`create_app(trace_retrieval=TraceRetrievalConfig(database_path=...))` enables
+`GET /v1/traces/{trace_id}`. Without that explicit configuration, authenticated
+requests receive a fixed 503 disabled response. The route uses the existing
+bearer-key authentication dependency. Any active team key may retrieve only
+that team's trace events; no separate administrator role exists. Missing or
+invalid credentials receive the existing 401 response. A canonical lowercase
+UUID4 trace ID is required. Invalid parameters receive 400; foreign and
+unknown traces share the same 404 body and status. Missing storage, read
+timeout or SQLite failure produces a fixed 503; corrupted evidence and capacity
+exhaustion have distinct fixed 503 codes. Responses set `Cache-Control: no-store`.
+
+The response has `trace_id`, `events`, `next_cursor` and `has_more`. Each event
+is the existing validated canonical version 1 JSON object. Default page size
+is 10 and maximum requested size is 50. The default response cap is 64 KiB;
+a page can contain fewer than requested events to respect that cap. The SQL
+query filters by the authenticated team ID and requested trace ID, orders by
+`(timestamp_utc, event_id)`, and fetches at most requested size plus one.
+`event_id` resolves equal timestamps. The continuation cursor encodes the
+tenant, trace and last ordered key; it is validated and is not authorization.
+It is not a signed capability. A final page has `has_more=false` and no cursor.
+New events with later keys may appear between pages; earlier-key arrivals may
+be missed. Pagination is not snapshot-consistent.
+
+The repository uses parameterized SQL and a composite
+`(team_id, trace_id, timestamp_utc, event_id)` index. Writer startup adds this
+index to existing version 1 databases without deleting events or changing the
+schema version. Read-only retrieval of a legacy database without a writer may
+use an older team index and time out on large data. Reads open `mode=ro`
+connections on a bounded executor; a missing database is not created. No
+SQLite read runs on the gateway event loop. The default is two concurrent read
+jobs, zero queued jobs, a 50 ms SQLite busy timeout, a two-second read timeout
+and a two-second shutdown deadline. A timed-out or canceled waiter retains its
+slot until the underlying thread finishes; SQLite threads cannot be forcibly
+terminated. Each query materializes at most 51 rows. SQL returns the original
+BLOB length and at most 2049 payload bytes per row, so oversized corrupted
+records are rejected before full Python materialization; valid events remain
+bounded by the 2048-byte canonical event limit. SQL also bounds each selected
+indexed metadata field before Python materialization. The index itself remains
+operator-controlled SQLite state and is not a source of authorization.
+
+Every retrieved row is revalidated against the versioned event parser and
+canonical serialization. Event ID, request ID, trace ID, team ID, type,
+attempt ID, timestamp, schema version and SHA-256 digest must match indexed
+metadata. Untagged events are excluded by the tenant SQL filter. Conflicting,
+malformed, unsupported or oversized rows fail closed with a sanitized
+corruption response; raw database content and paths are never returned.
+Tenant isolation relies on the trusted Stage 6.5 writer and authenticated team
+identity, not possession of a trace ID or cursor. This is a local, best-effort
+trace store, not a distributed or financial ledger. Retention and operator
+access policy remain deployment work. Stage 6.10 may extend trace production
+and event outcome distinctions; this stage adds no sensitive event fields.
 
 ## Stage 6.8 cache and guardrail decision metrics
 
@@ -276,7 +331,8 @@ second category for the same attempt is rejected as duplicate; estimated,
 validated, reserved, settled and uncertain transitions remain deferred to a
 future lifecycle integration. Telemetry category totals are not provider billing.
 
-No public metrics endpoint or trace retrieval is enabled. Trace queue or
+At the Stage 6.7 checkpoint, no public metrics endpoint or trace retrieval was
+enabled. Trace queue or
 serialization failure cannot change provider execution or Redis accounting.
 The standalone Stage 6.7 telemetry remains opt-in and application-owned.
 
@@ -619,9 +675,9 @@ settlement or a final trace event. An ambiguous Redis mutation is not resolved
 by telemetry. The independent worker can continue its bounded work after the
 request ends, but its own cancellation and shutdown remain lifespan-owned.
 
-Trace storage and retrieval must enforce authenticated team scoping at the query
+Trace storage and retrieval enforce authenticated team scoping at the query
 boundary, not through a client-supplied team ID alone. Internal operators need a
-separate explicit authorization path. No public retrieval API is proposed here.
+separate explicit authorization path; Stage 6.9 exposes only tenant-owned reads.
 IDs should be opaque and unguessable but are correlation aids, not authorization
 tokens. Storage encryption, backup, retention and deletion requirements remain
 deployment decisions. Metric labels should be limited to fixed enums and a
@@ -681,9 +737,10 @@ live-provider evidence. Stage 6.1 is this architecture checkpoint only.
 | 6.6 Provider metrics | Trusted attempt/circuit/retry/fallback timing and denominator tests. | Static provider set; no performance claim. |
 | 6.7 Usage and expenditure | Validated usage and confirmed ledger outcome projection; unknown and cached semantics tests. | Ledger remains authoritative. |
 | 6.8 Cache and guardrail metrics | Fixed decision outcomes at protected boundaries and isolation tests. | No raw PII or cache keys. |
-| 6.9 Trace retrieval | Authenticated tenant filter, bounded pagination and retention tests. | Operator access and production storage policy unresolved. |
+| 6.9 Trace retrieval | Authenticated tenant filter, bounded pagination and corrupted-evidence tests. | Operator access and production retention policy unresolved. |
 | 6.10 Gateway integration | End-to-end JSON/SSE, cancellation, queue loss, worker failure, accounting independence and local Redis regression. | Live provider and deployment acceptance separate. |
 
 Before 6.2, obtain or confirm the original organizer statement, select retention
 and storage limits, and approve the exact event allowlist. None of the proposed
-contracts is a claim of completed Stage 6 functionality.
+contracts by itself establishes completion; implemented checkpoints are noted
+above with their actual scope.

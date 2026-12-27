@@ -1,5 +1,29 @@
 # Project status
 
+## Stage 6.9 authenticated trace retrieval (ready for independent review)
+- Added opt-in `GET /v1/traces/{trace_id}` using the existing bearer-key
+  dependency. Team identity comes from authentication; SQL filters by indexed
+  `team_id` and `trace_id`. Foreign and unknown traces share one 404 envelope.
+- Added bounded read-only SQLite execution against the existing trace database,
+  canonical event and indexed-metadata validation, deterministic keyset pages,
+  bounded response bytes, cancellation-safe read ownership and an additive
+  `(team_id, trace_id, timestamp_utc, event_id)` index.
+- A failing-first regression reproduced full oversized BLOB materialization
+  before validation. The query now fetches only the original payload length and
+  a 2049-byte prefix, rejecting oversized evidence without loading its full
+  bytes into a Python row.
+- A second failing-first regression reproduced unbounded indexed text
+  materialization. SQL now bounds each selected metadata field before Python
+  receives it; incompatible rows fail closed as corrupted evidence.
+- No public metrics endpoint, cross-team administrator access, new trace-event
+  fields or Redis financial changes are included. Focused retrieval,
+  persistence, authentication, observability and gateway tests passed 204/204.
+  Established real-Redis selectors passed 31/31; cache and guardrail selectors
+  passed 19/19. The complete Redis-enabled suite passed 1599 tests with one
+  existing `StarletteDeprecationWarning`. Redis `PING`, `pip check`, Ruff format
+  (253 files), Ruff lint, fresh import-order checks and `git diff --check`
+  passed.
+
 ## Stage 6.8 cache and guardrail telemetry (independent source review complete)
 - Added opt-in, application-owned `DecisionMetrics` at actual cache lookup/write
   and input/output/streaming guardrail evaluation boundaries. Cache eligibility

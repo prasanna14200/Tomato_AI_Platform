@@ -1,5 +1,36 @@
 # Architecture decisions
 
+## Stage 6.9 tenant-scoped trace retrieval
+
+- `GET /v1/traces/{trace_id}` uses the existing authenticated team-key
+  dependency. All active team keys may read only their own trace events; the
+  repository SQL filters by trusted team ID and trace ID before materializing
+  rows. Trace ID, cursor, headers and query parameters are never authorization.
+  Foreign and unknown traces receive the same 404 envelope. Unowned events
+  are excluded. No administrative cross-team permission model is introduced.
+- Reuse the Stage 6.5 SQLite file and version 1 canonical event parser. A
+  separate bounded read-only executor opens per-read `mode=ro` connections;
+  it cannot create a missing database. Existing writer startup adds a compatible
+  composite tenant/trace/order index without changing schema version or data.
+  Indexed metadata, digest and payload must agree or retrieval fails with a
+  fixed corruption response. SQL selects only the stored BLOB length and at
+  most 2049 payload bytes before Python materialization; oversized records
+  fail closed. Selected indexed text fields are likewise bounded in SQL before
+  Python receives them. Database paths and raw payloads are never returned.
+- Default pages contain up to 10 events; maximum requested page size is 50.
+  Each query fetches at most 51 rows, each bounded by the 2048-byte event
+  contract. Responses are capped at 64 KiB by default and may return fewer
+  than requested events with a continuation cursor. Ordering is by UTC event
+  timestamp and unique event ID. Cursor scope includes team and trace; it is
+  not a credential or snapshot marker. New later-key events may appear on
+  subsequent pages; earlier-key arrivals may be missed.
+- Default read execution permits two concurrent jobs and no queued jobs,
+  with a 50 ms SQLite busy timeout, two-second request timeout and two-second
+  shutdown deadline. A canceled or timed-out waiter retains capacity until
+  its SQLite thread finishes. A blocked SQLite thread cannot be forcibly
+  terminated. Retrieval failures are isolated from chat, persistence, cache,
+  guardrails, provider execution and Redis accounting.
+
 ## Stage 6.8 cache and guardrail telemetry
 
 - Observe actual cache `get`/`put` calls and actual topic, PII and streaming

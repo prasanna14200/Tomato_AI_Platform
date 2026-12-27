@@ -213,6 +213,8 @@ CREATE INDEX IF NOT EXISTS idx_trace_events_request
     ON trace_events(request_id);
 CREATE INDEX IF NOT EXISTS idx_trace_events_team
     ON trace_events(team_id);
+CREATE INDEX IF NOT EXISTS idx_trace_events_team_trace_order
+    ON trace_events(team_id, trace_id, timestamp_utc, event_id);
 CREATE INDEX IF NOT EXISTS idx_trace_events_timestamp
     ON trace_events(timestamp_utc);
 """

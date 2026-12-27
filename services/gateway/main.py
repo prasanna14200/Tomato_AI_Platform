@@ -7,6 +7,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import fields
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
@@ -25,6 +26,7 @@ from services.gateway.api.error_handlers import (
 from services.gateway.api.eval_hooks import EvaluationPolicyStore
 from services.gateway.api.eval_hooks import router as eval_router
 from services.gateway.api.streaming import STREAM_STATE_KEY
+from services.gateway.api.traces import router as traces_router
 from services.gateway.auth.dependencies import install_auth_error_handler
 from services.gateway.auth.errors import AuthenticationUnavailableError
 from services.gateway.auth.repository import AuthRepository, InMemoryAuthRepository
@@ -47,6 +49,7 @@ from services.gateway.observability.persistence import (
     TracePersistenceWorker,
 )
 from services.gateway.observability.queue import BoundedTraceQueue
+from services.gateway.observability.retrieval import SQLiteTraceReader, TraceRetrievalConfig
 from services.gateway.providers.base import ModelCapabilities
 from services.gateway.providers.gemini import GeminiAdapter
 from services.gateway.providers.groq import GroqAdapter
@@ -182,6 +185,7 @@ def create_app(
     trace_persistence_worker: TracePersistenceWorker | None = None,
     provider_metrics: ProviderMetrics | None = None,
     decision_metrics: DecisionMetrics | None = None,
+    trace_retrieval: TraceRetrievalConfig | None = None,
 ) -> FastAPI:
     """Build routes now; create reusable resources only inside lifespan startup.
 
@@ -257,6 +261,20 @@ def create_app(
         raise ValueError("provider metrics must be a trusted ProviderMetrics")
     if decision_metrics is not None and type(decision_metrics) is not DecisionMetrics:
         raise ValueError("decision metrics must be a trusted DecisionMetrics")
+    if trace_retrieval is not None:
+        if type(trace_retrieval) is not TraceRetrievalConfig:
+            raise ValueError("trace retrieval must be a trusted TraceRetrievalConfig")
+        trace_retrieval.__post_init__()
+        writer_config = (
+            trace_persistence
+            or (trace_store.config if trace_store is not None else None)
+            or (trace_persistence_worker.config if trace_persistence_worker is not None else None)
+        )
+        if writer_config is not None and (
+            Path(trace_retrieval.database_path).resolve()
+            != Path(writer_config.database_path).resolve()
+        ):
+            raise ValueError("trace retrieval and persistence paths disagree")
     if (
         decision_metrics is not None
         and decision_metrics.trace_queue is not None
@@ -322,6 +340,7 @@ def create_app(
         redis_foundation = None
         persistence_store = None
         persistence_worker = None
+        trace_reader = None
         claimed_trace_queue = False
         claimed_persistence_store = False
         try:
@@ -553,8 +572,20 @@ def create_app(
                 persistence_worker.start()
             application.state.trace_store = persistence_store
             application.state.trace_persistence_worker = persistence_worker
+            if trace_retrieval is not None:
+                trace_reader = SQLiteTraceReader(trace_retrieval)
+            application.state.trace_reader = trace_reader
             yield
         finally:
+            reader_cancellation = None
+            if trace_reader is not None:
+                try:
+                    if not await trace_reader.close_async():
+                        _logger.error("Trace retrieval shutdown deadline exhausted; internal_error")
+                except asyncio.CancelledError as error:
+                    reader_cancellation = error
+                except Exception:
+                    _logger.error("Trace retrieval shutdown failed; internal_error")
             if persistence_worker is not None and claimed_persistence_store:
                 prior_failure = sys.exc_info()[0] is not None
                 try:
@@ -578,6 +609,7 @@ def create_app(
             application.state.trace_queue = None
             application.state.trace_store = None
             application.state.trace_persistence_worker = None
+            application.state.trace_reader = None
             application.state.provider_metrics = None
             application.state.decision_metrics = None
             application.state.redis_foundation = None
@@ -598,11 +630,14 @@ def create_app(
             finally:
                 if owns_client and client is not None:
                     await client.aclose()
+            if reader_cancellation is not None and not failure_active:
+                raise reader_cancellation
 
     application = GatewayApplication(title="Tomato AI Gateway", lifespan=lifespan)
     install_auth_error_handler(application)
     install_chat_error_handlers(application)
     application.include_router(chat_router)
+    application.include_router(traces_router)
     if configuration.enable_eval_hooks:
         application.include_router(eval_router)
 
