@@ -17,6 +17,33 @@ financial decisions. Version-1 event fields remain fixed; the cache and
 guardrail outcome vocabulary grows additively. Trace persistence remains best
 effort, with no complete-ledger or exactly-once guarantee.
 
+## Stage 7 control-plane request boundary
+
+The current control-plane integration is explicitly composed into the gateway;
+it is not a remote control-plane service. An immutable validated snapshot is
+held by an application-scoped repository. Authentication runs before tenant
+resolution, and one request captures one snapshot for team configuration,
+provider eligibility, prompt binding, and budget policy. Later activation is
+visible to subsequent requests; it does not mutate a captured request context.
+Snapshot compare-and-swap is atomic only within one repository instance and
+process. There is no distributed activation protocol or cross-component
+transaction.
+
+The prompt registry resolves the exact `PromptIdentity` in a team's pinned
+`PromptBinding`; it does not infer the newest version. The
+`PromptVersionManager` is a separate bounded, process-local lifecycle
+administrative facility. Its active pointer does not rewrite a binding or
+activate a repository snapshot. The public `history` property spans tenants and
+is for trusted internal administration only. Never make it tenant-facing
+without a separately approved authorization contract.
+
+Budget policy is captured with the request and reconciled against the
+team-owned Redis ledger. The exact immutable identity is passed to reservation
+authorization, where Redis checks the expected limit and generation atomically.
+This does not make snapshot activation, prompt lifecycle, provider execution,
+cache, trace persistence, and Redis one atomic operation. Cache and trace
+failures remain independent of mandatory financial authorization.
+
 ## Boundaries and communication
 
 - Gateway handles team auth, routing, provider adapters, budgets, rate limits, cache, guardrails, prompt resolution, and telemetry. It reads cached policy/configuration, so requests do not require synchronous control-plane HTTP calls.

@@ -13,6 +13,29 @@ endpoint or live-provider certification.
 The [Stage 6.10 acceptance matrix](docs/M6_OBSERVABILITY_ACCEPTANCE.md) records
 source and regression evidence for all 60 requested scenarios.
 
+## Control-plane integration (Stage 7)
+
+The gateway can be explicitly composed with an immutable, validated control-plane
+snapshot and an application-scoped prompt registry. Authentication supplies the
+team identity; each request captures one snapshot and uses its exact team
+configuration, provider/model policy, pinned prompt binding, and captured budget
+ledger identity. Snapshot activation affects later requests, not requests already
+in flight. This is an in-process composition boundary, not a remote control-plane
+service or a distributed policy propagation mechanism.
+
+Prompt bindings select an exact globally unique prompt ID/version pair. Prompt
+lifecycle activation is a separate process-local administrative facility: it
+does not rewrite team bindings, snapshots, or repository configuration. Its
+cross-tenant `history` view is trusted internal data and must not be exposed
+through tenant-facing APIs. Redis remains the atomic financial authorization
+boundary; configuration reconciliation is not a reservation or cross-component
+transaction. See [control-plane architecture](docs/CONTROL_PLANE_ARCHITECTURE.md)
+and [operations guidance](docs/CONTROL_PLANE_OPERATIONS.md) for trust boundaries,
+capacity limits, content-based (non-generation-fenced) snapshot CAS, separate
+ledger provisioning, and other operational constraints. Managed prompts do
+not prevent prompt injection, synthetic adapters do not certify live providers,
+and opt-in observability does not promise durable delivery.
+
 ## Local setup (Python 3.11)
 
 ```powershell

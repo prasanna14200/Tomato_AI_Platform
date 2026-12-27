@@ -664,6 +664,46 @@ Final review also reproduced invalid direct `RedisOptions` construction, malform
 - `create_app` accepts trusted in-process routing policy and model-profile mappings. These inputs are operator configuration, never client request fields. No production metrics are invented. When routing configuration is absent, the earlier static team-default resolver remains for compatibility. When routed mode is active, a missing team policy fails with 503 rather than widening provider access. Policy and profile state, breaker state and authorization records are per process and in memory.
 - Candidate discovery enforces the team's provider restriction and request capabilities. Registered explicit models are pinned to their exact eligible provider/model target and bypass metric ranking; their `RankedCandidate.score` is a neutral ordering placeholder, not an estimated metric. `auto` and unknown model IDs use the authenticated team's ranked strategy. The unknown ID is normalized only in an internal request copy before the Stage 3.8 executor's trusted `auto` contract; the caller's request remains unchanged. Missing strategy metadata excludes auto candidates; an empty ranked plan produces a safe 503.
 - The executor's trusted authorization callback rereads team active state and the exact routing policy before each actual invocation, including retry and fallback, and checks target membership in the original plan. It does not reserve money, enforce rpm or budget, or guarantee immediate cross-process revocation. Policy changes invalidate the current plan rather than silently widening it. Actual attempt and synthetic evidence is request-local and excluded from OpenAI JSON/SSE payloads. Successful and failed JSON execution and finalized streams retain safe attempt snapshots internally; a trusted observer's ordinary failure is isolated behind a fixed diagnostic. Stage 4 accounting and Stage 7 tracing require durable, request-correlated evidence and reconciliation for ambiguous provider failures.
+
+## Stage 7 control-plane boundaries
+
+- Compose the gateway with one validated immutable snapshot and one prompt
+  registry per application. Authentication establishes the tenant before
+  resolving configuration. Every request pins one snapshot and exact prompt
+  binding; activation applies to later requests and does not mutate in-flight
+  request context.
+- Preserve `PromptIdentity` as the globally unique prompt-ID/version key used
+  by the registry and existing cache identity. Prompt-family ownership is
+  enforced separately by the registry/lifecycle rules. Do not reinterpret an
+  identity collision as a tenant namespace or change cache keys without an
+  approved migration.
+- Keep prompt lifecycle state process-local and separate from the active
+  configuration snapshot. Adoption is explicit, activation is never implicit,
+  and lifecycle rollback changes only the manager's active reference. The
+  cross-tenant `history` property is an internal administrative view, not a
+  tenant read API.
+- Treat `PromptLifecycleAuthority` as an in-process capability, not external
+  authentication. The exact object must be distributed only through trusted
+  application wiring. Reusing that object across managers intentionally
+  authorizes the configured capability at each manager; manager-specific
+  isolation is not promised when the same object is shared.
+- Keep registry, snapshot repository, lifecycle manager, Redis accounting,
+  cache, and trace persistence as independent owners. No shared transaction,
+  distributed lock, durability, or exactly-once guarantee is implied.
+- Snapshot CAS is content-based version/digest comparison, not monotonic
+  generation fencing; historical ABA reuse remains possible. Ledger
+  provisioning/replacement is out of band. The generation check prevents a
+  reservation from using an identity captured before a later replacement, but
+  cannot establish preservation of historical liabilities when replacement
+  occurred before request capture.
+- Prompt lifecycle defaults cap families at 1,024, adopted versions at 10,000,
+  and retained history entries at 10,000. History is not evicted. At capacity,
+  state-changing activation and rollback fail closed; this can block emergency
+  rollback and requires an explicit operator retention/exhaustion decision
+  before changing the policy.
+- Managed prompt content is not a prompt-injection defense; synthetic adapter
+  tests do not certify live provider compatibility or production scale.
+  Best-effort observability does not guarantee durable delivery.
 - The gateway marks downstream commitment immediately before attempting `http.response.start`; the executor also prevents switching after it has yielded its first chunk, even before HTTP headers. The existing owned stream handles prefetch, closure and cancellation. An error after response start uses a safe SSE error event without `[DONE]`; it cannot change the HTTP status or start a second response. No provider chunks are mixed across attempts.
 - `X-Tomato-Chaos` is read from raw ASGI headers after team authentication. It requires enabled evaluation hooks and trusted evaluation policy membership. A malformed or unknown directive maps to 400, a disabled or unauthorized directive to 403, and missing team credentials to 401. A synthetic skip makes no provider invocation, consumes no attempt, and does not change the shared circuit breaker. Enabled, unauthenticated evaluation provisioning must be restricted at deployment ingress.
 - Evaluation provisioning may install a trusted routing policy before credential issue and removes it during bounded compensation. The key response remains the point of delivery; local stores have no atomic cross-repository transaction or durable recovery. The configured default target must be registered. `/health/ready` continues to report bootstrap readiness only.

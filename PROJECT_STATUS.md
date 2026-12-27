@@ -1,5 +1,24 @@
 # Project status
 
+## Stage 7.8 final verification (ready for independent review)
+
+- Added focused authenticated HTTP checks for unknown/inactive configured
+  teams and exact global prompt delivery, plus a real-Redis two-tenant gateway
+  scenario covering in-flight snapshot pinning, later snapshot activation,
+  eligible fallback, exact prompt versions, budget identity ownership,
+  cache-hit provider suppression, and tenant-scoped trace retrieval.
+- The focused additions pass **4 tests** with actual Redis enabled; the
+  control-plane/gateway selector group passes **358 tests**.
+- The complete Redis-enabled suite passes **1,978 tests, zero failures, and
+  zero skips**, with one existing `StarletteDeprecationWarning`. `pip check`,
+  Ruff format (285 files), Ruff lint, both fresh-process import orders, Redis
+  PING, and `git diff --check` pass.
+- The two new test files and four updated documents pass UTF-8, no-BOM,
+  no-NUL, trailing-whitespace, and credential-marker checks. No production
+  source was modified. Stage 7.8 is ready for independent review; operator
+  acceptance remains separate. Stage 7 is not closed pending operator
+  approval.
+
 ## Stage 6.10 end-to-end observability integration (ready for independent review)
 
 - Explicit SQLite trace-persistence composition now emits bounded request ingress,
