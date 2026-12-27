@@ -15,6 +15,14 @@ from .contracts import (
     validate_snapshot,
 )
 from .errors import ControlPlaneError
+from .loader import (
+    CONFIG_SCHEMA_VERSION,
+    load_control_plane_bytes,
+    load_control_plane_document,
+    load_control_plane_file,
+)
+from .repository import ActivationOutcome, ControlPlaneRepository
+from .team_resolver import ResolvedTeamConfig, TeamConfigResolver
 from .validation import (
     BUDGET_UNITS_PER_MINOR,
     DEFAULT_MAX_CONFIG_BYTES,
@@ -40,9 +48,12 @@ from .validation import (
 )
 
 __all__ = [
+    "ActivationOutcome",
     "BUDGET_UNITS_PER_MINOR",
     "BudgetPolicySpec",
+    "CONFIG_SCHEMA_VERSION",
     "ControlPlaneError",
+    "ControlPlaneRepository",
     "ControlPlaneSnapshot",
     "DEFAULT_MAX_CONFIG_BYTES",
     "DEFAULT_MAX_JSON_DEPTH",
@@ -64,12 +75,17 @@ __all__ = [
     "ModelAccessPolicy",
     "PromptBinding",
     "ProviderModelRecord",
+    "ResolvedTeamConfig",
     "RevisionDigest",
     "SNAPSHOT_DIGEST_DOMAIN",
     "SNAPSHOT_SCHEMA_VERSION",
     "TeamConfigRecord",
+    "TeamConfigResolver",
     "canonical_decimal_string",
     "canonical_json_bytes",
+    "load_control_plane_bytes",
+    "load_control_plane_document",
+    "load_control_plane_file",
     "parse_inr_to_minor",
     "parse_strict_json_bytes",
     "parse_strict_json_file",

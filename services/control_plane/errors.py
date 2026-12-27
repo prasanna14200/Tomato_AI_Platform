@@ -27,6 +27,15 @@ _ERROR_MESSAGES: dict[str, str] = {
     "configuration_too_large": "Configuration file exceeds maximum byte bound.",
     "duplicate_json_key": "Configuration JSON contains duplicate object keys.",
     "nesting_depth_exceeded": "Configuration JSON exceeds maximum nesting depth.",
+    "unsupported_schema_version": "Unsupported control plane schema version.",
+    "unknown_configuration_field": "Configuration contains an unknown field.",
+    "missing_required_field": "Configuration is missing a required field.",
+    "invalid_credential_field": "Credentials are not permitted in control plane configuration.",
+    "snapshot_not_initialized": "Control plane snapshot is not initialized.",
+    "revision_conflict": "Control plane revision conflict.",
+    "stale_revision": "Control plane activation expected a different active revision.",
+    "team_not_found": "Team configuration was not found.",
+    "team_inactive": "Team configuration is inactive.",
 }
 
 
