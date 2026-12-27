@@ -27,6 +27,8 @@ from agents.refund.contracts import (
     validate_context_order,
     validate_request_order,
 )
+from agents.refund.eligibility import evaluate_refund_eligibility
+from agents.refund.fixtures import build_synthetic_order_fixtures
 from agents.refund.money import (
     CURRENCY_INR,
     MAX_PAISE,
@@ -34,6 +36,19 @@ from agents.refund.money import (
     Money,
     RefundContractError,
     money_from_inr_decimal,
+)
+from agents.refund.repository import (
+    MAX_ORDER_SNAPSHOTS,
+    OrderRepositoryError,
+    SyntheticOrderRepository,
+)
+from agents.refund.tools import (
+    OrderSummary,
+    RefundToolResult,
+    ToolCode,
+    ToolStatus,
+    check_refund_eligibility_tool,
+    lookup_order_tool,
 )
 
 __all__ = [
@@ -44,11 +59,14 @@ __all__ = [
     "IDEMPOTENCY_KEY_MAX_LENGTH",
     "IDEMPOTENCY_KEY_MAX_UTF8_BYTES",
     "IdempotencyKey",
+    "MAX_ORDER_SNAPSHOTS",
     "MAX_PAISE",
     "Money",
     "OrderId",
+    "OrderRepositoryError",
     "OrderSnapshot",
     "OrderState",
+    "OrderSummary",
     "PAISE_PER_INR",
     "PARTY_IDENTITY_MAX_LENGTH",
     "PARTY_IDENTITY_MAX_UTF8_BYTES",
@@ -58,9 +76,17 @@ __all__ = [
     "RefundRecord",
     "RefundRequest",
     "RefundState",
+    "RefundToolResult",
+    "SyntheticOrderRepository",
     "SyntheticRefundCase",
     "TenantId",
+    "ToolCode",
+    "ToolStatus",
     "TrustedContext",
+    "build_synthetic_order_fixtures",
+    "check_refund_eligibility_tool",
+    "evaluate_refund_eligibility",
+    "lookup_order_tool",
     "money_from_inr_decimal",
     "validate_context_order",
     "validate_request_order",
