@@ -36,6 +36,9 @@ _ERROR_MESSAGES: dict[str, str] = {
     "stale_revision": "Control plane activation expected a different active revision.",
     "team_not_found": "Team configuration was not found.",
     "team_inactive": "Team configuration is inactive.",
+    "invalid_provider_policy": "Invalid provider policy decision.",
+    "unsupported_routing_strategy": "Unsupported routing strategy.",
+    "invalid_requested_target": "Requested provider target is invalid.",
 }
 
 

@@ -21,7 +21,17 @@ from .loader import (
     load_control_plane_document,
     load_control_plane_file,
 )
+from .provider_policy import (
+    ProviderPolicyResolver,
+    ResolvedProviderPolicy,
+    resolve_provider_policy,
+)
 from .repository import ActivationOutcome, ControlPlaneRepository
+from .routing_policy import (
+    ResolvedRoutingPolicy,
+    RoutingPolicyResolver,
+    resolve_routing_policy,
+)
 from .team_resolver import ResolvedTeamConfig, TeamConfigResolver
 from .validation import (
     BUDGET_UNITS_PER_MINOR,
@@ -48,6 +58,10 @@ from .validation import (
 )
 
 __all__ = [
+    "ProviderPolicyResolver",
+    "ResolvedProviderPolicy",
+    "ResolvedRoutingPolicy",
+    "RoutingPolicyResolver",
     "ActivationOutcome",
     "BUDGET_UNITS_PER_MINOR",
     "BudgetPolicySpec",
@@ -83,6 +97,8 @@ __all__ = [
     "TeamConfigResolver",
     "canonical_decimal_string",
     "canonical_json_bytes",
+    "resolve_provider_policy",
+    "resolve_routing_policy",
     "load_control_plane_bytes",
     "load_control_plane_document",
     "load_control_plane_file",
