@@ -21,6 +21,18 @@ from .loader import (
     load_control_plane_document,
     load_control_plane_file,
 )
+from .prompt_registry import (
+    DEFAULT_PROMPT_REGISTRY_CAPACITY,
+    MAX_PROMPT_CONTENT_CHARS,
+    MAX_PROMPT_METADATA_ENTRIES,
+    MAX_PROMPT_METADATA_KEY_CHARS,
+    MAX_PROMPT_METADATA_VALUE_CHARS,
+    MAX_PROMPT_REGISTRY_BYTES,
+    MAX_PROMPT_REGISTRY_CAPACITY,
+    PromptDefinition,
+    PromptRegistrationOutcome,
+    PromptRegistry,
+)
 from .provider_policy import (
     ProviderPolicyResolver,
     ResolvedProviderPolicy,
@@ -58,6 +70,16 @@ from .validation import (
 )
 
 __all__ = [
+    "DEFAULT_PROMPT_REGISTRY_CAPACITY",
+    "MAX_PROMPT_CONTENT_CHARS",
+    "MAX_PROMPT_METADATA_ENTRIES",
+    "MAX_PROMPT_METADATA_KEY_CHARS",
+    "MAX_PROMPT_METADATA_VALUE_CHARS",
+    "MAX_PROMPT_REGISTRY_BYTES",
+    "MAX_PROMPT_REGISTRY_CAPACITY",
+    "PromptDefinition",
+    "PromptRegistry",
+    "PromptRegistrationOutcome",
     "ProviderPolicyResolver",
     "ResolvedProviderPolicy",
     "ResolvedRoutingPolicy",
