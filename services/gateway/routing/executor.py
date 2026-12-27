@@ -42,6 +42,7 @@ from services.gateway.providers.registry import ProviderRegistry
 from services.gateway.providers.transport import build_payload
 
 if TYPE_CHECKING:
+    from services.evaluation.receipts import AccountingObservation
     from services.gateway.accounting.budget import BudgetLedgerIdentity, ProviderAttemptAccounting
     from services.gateway.accounting.pricing import PricingSnapshot
     from services.gateway.observability.queue import BoundedTraceQueue
@@ -63,6 +64,14 @@ _EXECUTION_RESULT_SEAL = object()
 _REQUEST_EVIDENCE_DOMAIN = b"tomato:execution-request:v1\x00"
 _RESPONSE_EVIDENCE_DOMAIN = b"tomato:execution-response:v1\x00"
 MAX_CANDIDATES = 256
+
+
+def _accounting_observation_type():
+    from services.evaluation.receipts import AccountingObservation
+
+    return AccountingObservation
+
+
 _OUTCOMES = frozenset(
     {
         "success",
@@ -950,6 +959,7 @@ class ResilienceExecutor:
         committed: Callable[[], bool],
         replay_permitted: bool | Callable[[], bool],
         budget_identity: BudgetLedgerIdentity | None,
+        on_accounting_observation: Callable[[AccountingObservation], None] | None = None,
     ) -> tuple[CircuitPermit, object | None] | None:
         allowed = await self._timed(deadline, lambda: authorize(target, sequence))
         if type(allowed) is not bool:
@@ -1008,11 +1018,35 @@ class ResilienceExecutor:
                         authorization_call,
                     )
                 except asyncio.CancelledError:
+                    self._observe_accounting(
+                        on_accounting_observation,
+                        lambda: _accounting_observation_type()(
+                            "authorization", "UNAVAILABLE", sequence, target
+                        ),
+                    )
                     raise
                 except ExecutionDeadlineError:
+                    self._observe_accounting(
+                        on_accounting_observation,
+                        lambda: _accounting_observation_type()(
+                            "authorization", "UNAVAILABLE", sequence, target
+                        ),
+                    )
                     raise
                 except BaseException:
+                    self._observe_accounting(
+                        on_accounting_observation,
+                        lambda: _accounting_observation_type()(
+                            "authorization", "UNAVAILABLE", sequence, target
+                        ),
+                    )
                     raise ExecutionAccountingError from None
+                self._observe_accounting(
+                    on_accounting_observation,
+                    lambda: _accounting_observation_type().from_authorization(
+                        sequence, target, accounting
+                    ),
+                )
                 status = getattr(accounting, "status", None)
                 if status == "INSUFFICIENT":
                     self._trace_accounting("denied", team=team)
@@ -1035,6 +1069,9 @@ class ResilienceExecutor:
                 "cancellation"
                 if isinstance(error, asyncio.CancelledError)
                 else "accounting_failure",
+                sequence=sequence,
+                target=target,
+                on_accounting_observation=on_accounting_observation,
             )
             await self._settle(admission.permit, "abandon", primary=error)
             if cleanup_cancelled and not isinstance(error, asyncio.CancelledError):
@@ -1047,6 +1084,7 @@ class ResilienceExecutor:
         accounting_authorization: object | None,
         usage: object | None,
         actual_attempt: ActualAttemptEvidence | None = None,
+        on_accounting_observation: Callable[[AccountingObservation], None] | None = None,
     ) -> None:
         if accounting_authorization is None:
             return
@@ -1069,10 +1107,46 @@ class ResilienceExecutor:
         except asyncio.CancelledError:
             raise
         except BaseException:
+            self._observe_accounting(
+                on_accounting_observation,
+                lambda: (
+                    _accounting_observation_type().from_unknown(
+                        actual_attempt.sequence,
+                        actual_attempt.target,
+                        actual_attempt,
+                        accounting_authorization,
+                    )
+                    if actual_attempt is not None
+                    else None
+                ),
+            )
             raise ExecutionAccountingError from None
         status = getattr(decision, "status", None)
         if status not in accepted:
+            self._observe_accounting(
+                on_accounting_observation,
+                lambda: (
+                    _accounting_observation_type().from_reconciliation(
+                        actual_attempt.sequence,
+                        actual_attempt.target,
+                        actual_attempt,
+                        decision,
+                    )
+                    if actual_attempt is not None
+                    else None
+                ),
+            )
             raise ExecutionAccountingError
+        if actual_attempt is not None:
+            self._observe_accounting(
+                on_accounting_observation,
+                lambda: _accounting_observation_type().from_reconciliation(
+                    actual_attempt.sequence,
+                    actual_attempt.target,
+                    actual_attempt,
+                    decision,
+                ),
+            )
         if status == "SETTLED" and actual_attempt is not None:
             try:
                 from services.gateway.accounting.budget import ReservationRecord
@@ -1103,22 +1177,94 @@ class ResilienceExecutor:
         accounting_authorization: object | None,
         reason: str,
         actual_attempt: ActualAttemptEvidence | None = None,
+        *,
+        sequence: int | None = None,
+        target: ResolvedTarget | None = None,
+        on_accounting_observation: Callable[[AccountingObservation], None] | None = None,
     ) -> tuple[bool, bool]:
         if accounting_authorization is None or self._accounting is None:
             return False, True
+        reservation = getattr(accounting_authorization, "record", None)
+        observed_sequence = actual_attempt.sequence if actual_attempt is not None else sequence
+        observed_target = (
+            actual_attempt.target
+            if actual_attempt is not None
+            else target
+            if target is not None
+            else getattr(getattr(reservation, "request", None), "pricing", None)
+        )
+        if not isinstance(observed_target, ResolvedTarget):
+            observed_target = getattr(observed_target, "target", None)
+        can_observe = (
+            on_accounting_observation is not None
+            and type(observed_sequence) is int
+            and type(observed_target) is ResolvedTarget
+        )
         try:
             decision = await self._cleanup(
                 lambda: self._accounting.uncertain(accounting_authorization, reason)
             )
         except asyncio.CancelledError:
+            self._observe_accounting(
+                on_accounting_observation,
+                lambda: (
+                    _accounting_observation_type().from_unknown(
+                        observed_sequence,
+                        observed_target,
+                        actual_attempt,
+                        accounting_authorization,
+                    )
+                    if can_observe
+                    else None
+                ),
+            )
             return True, False
         except BaseException:
+            self._observe_accounting(
+                on_accounting_observation,
+                lambda: (
+                    _accounting_observation_type().from_unknown(
+                        observed_sequence,
+                        observed_target,
+                        actual_attempt,
+                        accounting_authorization,
+                    )
+                    if can_observe
+                    else None
+                ),
+            )
             _logger.error("Attempt reconciliation remained uncertain; internal_error")
             return False, False
         status = getattr(decision, "status", None)
         if status not in {"UNCERTAIN", "EXISTING"}:
+            self._observe_accounting(
+                on_accounting_observation,
+                lambda: (
+                    _accounting_observation_type().from_reconciliation(
+                        observed_sequence,
+                        observed_target,
+                        actual_attempt,
+                        decision,
+                    )
+                    if can_observe
+                    else None
+                ),
+            )
             _logger.error("Attempt reconciliation remained uncertain; internal_error")
             return False, False
+        self._observe_accounting(
+            on_accounting_observation,
+            lambda: (
+                _accounting_observation_type().from_reconciliation(
+                    observed_sequence,
+                    observed_target,
+                    actual_attempt,
+                    decision,
+                )
+                if can_observe
+                else None
+            ),
+        )
         if status == "UNCERTAIN" and actual_attempt is not None:
             try:
                 from services.gateway.accounting.budget import ReservationRecord
@@ -1131,6 +1277,20 @@ class ResilienceExecutor:
             except Exception:
                 _logger.error("Accounting trace submission failed; internal_error")
         return False, True
+
+    @staticmethod
+    def _observe_accounting(
+        observer: Callable[[AccountingObservation], None] | None,
+        observation_factory: Callable[[], AccountingObservation | None],
+    ) -> None:
+        if observer is None:
+            return
+        try:
+            observation = observation_factory()
+            if observation is not None:
+                observer(observation)
+        except Exception:
+            _logger.error("Evaluation accounting observation failed; evidence incomplete")
 
     async def _retry_wait(
         self,
@@ -1169,6 +1329,9 @@ class ResilienceExecutor:
         replay_permitted: bool | Callable[[], bool],
         last_error: ProviderError | None,
         accounting_authorization: object | None,
+        target: ResolvedTarget,
+        sequence: int,
+        on_accounting_observation: Callable[[AccountingObservation], None] | None = None,
     ) -> None:
         if not prior_attempt:
             return
@@ -1185,6 +1348,9 @@ class ResilienceExecutor:
             cleanup_cancelled, _ = await self._reconcile_uncertain(
                 accounting_authorization,
                 reason,
+                sequence=sequence,
+                target=target,
+                on_accounting_observation=on_accounting_observation,
             )
             await self._settle(permit, "abandon", primary=error)
             if cleanup_cancelled and not isinstance(error, asyncio.CancelledError):
@@ -1192,7 +1358,11 @@ class ResilienceExecutor:
             raise
         if blocked:
             cleanup_cancelled, _ = await self._reconcile_uncertain(
-                accounting_authorization, "accounting_failure"
+                accounting_authorization,
+                "accounting_failure",
+                sequence=sequence,
+                target=target,
+                on_accounting_observation=on_accounting_observation,
             )
             await self._settle(permit, "abandon", primary=last_error)
             if cleanup_cancelled:
@@ -1215,6 +1385,8 @@ class ResilienceExecutor:
         chaos: ChaosDirective | None = None,
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
         on_attempt: Callable[[AttemptRecord], None] | None = None,
+        on_actual_attempt: Callable[[ActualAttemptEvidence], None] | None = None,
+        on_accounting_observation: Callable[[AccountingObservation], None] | None = None,
     ) -> ExecutionResult:
         """Execute sequential ranked completions with bounded retry and fallback."""
         if (
@@ -1230,6 +1402,10 @@ class ResilienceExecutor:
             raise ValueError("chaos evidence observer must be callable")
         if on_attempt is not None and not callable(on_attempt):
             raise ValueError("attempt observer must be callable")
+        if on_actual_attempt is not None and not callable(on_actual_attempt):
+            raise ValueError("actual attempt observer must be callable")
+        if on_accounting_observation is not None and not callable(on_accounting_observation):
+            raise ValueError("accounting observer must be callable")
         budget_identity = self._validate_budget_identity(team, budget_identity, budget_required)
 
         def record(item: AttemptRecord) -> None:
@@ -1287,6 +1463,7 @@ class ResilienceExecutor:
                     committed=committed,
                     replay_permitted=replay_permitted,
                     budget_identity=budget_identity,
+                    on_accounting_observation=on_accounting_observation,
                 )
                 if admission is None:
                     break
@@ -1298,6 +1475,9 @@ class ResilienceExecutor:
                     replay_permitted=replay_permitted,
                     last_error=last_error,
                     accounting_authorization=accounting_authorization,
+                    target=target,
+                    sequence=sequence,
+                    on_accounting_observation=on_accounting_observation,
                 )
                 initiated = False
                 actual_attempt: ActualAttemptEvidence | None = None
@@ -1346,6 +1526,13 @@ class ResilienceExecutor:
                             cost=authorization.record.request.amount,
                         )
                     metric_token = self._metric_begin(actual_attempt)
+                    if on_actual_attempt is not None:
+                        try:
+                            on_actual_attempt(actual_attempt)
+                        except Exception:
+                            _logger.error(
+                                "Evaluation attempt observation failed; evidence incomplete"
+                            )
                     try:
                         result = await adapter.complete(provider_request, model=target.model)
                         if type(result) is not ChatCompletionResponse:
@@ -1398,6 +1585,7 @@ class ResilienceExecutor:
                         accounting_authorization,
                         reason,
                         actual_attempt,
+                        on_accounting_observation=on_accounting_observation,
                     )
                     await self._settle(permit, "failure", classification, primary=error)
                     if cleanup_cancelled:
@@ -1442,6 +1630,9 @@ class ResilienceExecutor:
                         if isinstance(error, ExecutionDeadlineError)
                         else "accounting_failure",
                         actual_attempt,
+                        sequence=sequence,
+                        target=target,
+                        on_accounting_observation=on_accounting_observation,
                     )
                     await self._settle(permit, "abandon", primary=error)
                     if cleanup_cancelled and not isinstance(error, asyncio.CancelledError):
@@ -1467,18 +1658,23 @@ class ResilienceExecutor:
                             accounting_authorization,
                             response.usage,
                             actual_attempt,
+                            on_accounting_observation,
                         )
                     except asyncio.CancelledError as cancellation:
                         await self._reconcile_uncertain(
                             accounting_authorization,
                             "cancellation",
                             actual_attempt,
+                            on_accounting_observation=on_accounting_observation,
                         )
                         await self._settle(permit, "abandon", primary=cancellation)
                         raise
                     except BaseException as accounting_error:
                         cleanup_cancelled, _ = await self._reconcile_uncertain(
-                            accounting_authorization, "accounting_failure", actual_attempt
+                            accounting_authorization,
+                            "accounting_failure",
+                            actual_attempt,
+                            on_accounting_observation=on_accounting_observation,
                         )
                         await self._settle(permit, "abandon", primary=accounting_error)
                         if cleanup_cancelled:
@@ -1648,6 +1844,8 @@ class ResilienceExecutor:
                     replay_permitted=replay_permitted,
                     last_error=last_error,
                     accounting_authorization=accounting_authorization,
+                    target=target,
+                    sequence=sequence,
                 )
                 chunks = None
                 handed_off = False

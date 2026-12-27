@@ -9,6 +9,10 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from services.evaluation.receipts import (
+    AccountingObservation,
+    AuthorizedEvaluationRequest,
+)
 from services.gateway.api.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
@@ -23,18 +27,21 @@ from services.gateway.chat.control_plane import (
 )
 from services.gateway.guardrails.cache_eligibility import (
     CacheEligibilityError,
+    CacheReuseAssessment,
+    evaluate_cache_bypass,
     evaluate_cache_request,
     evaluate_cache_response,
     reprotect_cache_candidate,
     store_cache_population,
 )
-from services.gateway.guardrails.cache_storage import CacheReadOutcome
+from services.gateway.guardrails.cache_storage import CacheReadOutcome, CacheWriteOutcome
 from services.gateway.guardrails.input import evaluate_input_guardrails
 from services.gateway.guardrails.integration import GuardrailGatewayIntegration
 from services.gateway.guardrails.output import protect_response
 from services.gateway.guardrails.pii import StaticPIIProtectionPolicyResolver, protect_request
 from services.gateway.guardrails.policy import StaticGuardrailPolicyResolver
 from services.gateway.guardrails.streaming_compatibility import evaluate_streaming_compatibility
+from services.gateway.observability.attempts import ActualAttemptEvidence
 from services.gateway.observability.correlation import current_correlation
 from services.gateway.observability.decision_metrics import DecisionMetrics
 from services.gateway.providers.registry import ProviderRegistry
@@ -448,6 +455,7 @@ class ChatService:
         team: AuthenticatedTeam,
         eligibility: object,
         reuse: object,
+        on_cache_observation: Callable[[str, str], None] | None = None,
     ) -> ChatCompletionResponse | None:
         integration = self._guardrail_integration
         if integration is None or not integration.cache_enabled or eligibility is None:
@@ -465,7 +473,13 @@ class ChatService:
         except asyncio.CancelledError:
             raise
         except BaseException:
+            self._record_evaluation_cache(on_cache_observation, "lookup", "unknown")
             return None
+        self._record_evaluation_cache(
+            on_cache_observation,
+            "lookup",
+            read.status if type(read) is CacheReadOutcome else "unknown",
+        )
         if type(read) is not CacheReadOutcome or read.status != "hit" or read.entry is None:
             return None
         try:
@@ -509,9 +523,11 @@ class ChatService:
         guardrail_policy: object,
         reuse: object,
         prompt: object,
+        on_cache_observation: Callable[[str, str], None] | None = None,
     ) -> None:
         integration = self._guardrail_integration
         if integration is None or not integration.cache_enabled or pii_result.status != "clean":
+            self._record_evaluation_cache(on_cache_observation, "population", "not_attempted")
             return
         eligibility = await self._cache_eligibility(
             team=team,
@@ -526,6 +542,7 @@ class ChatService:
             prompt=prompt,
         )
         if eligibility is None:
+            self._record_evaluation_cache(on_cache_observation, "population", "not_attempted")
             return
         try:
             population = await evaluate_cache_response(
@@ -535,7 +552,7 @@ class ChatService:
                 execution=result,
                 resolver=integration.cache_permission_resolver,
             )
-            await store_cache_population(
+            outcome = await store_cache_population(
                 cache=integration.cache,
                 team=team,
                 population=population,
@@ -547,10 +564,29 @@ class ChatService:
                     else None
                 ),
             )
+            self._record_evaluation_cache(
+                on_cache_observation,
+                "population",
+                outcome.status if type(outcome) is CacheWriteOutcome else "unknown",
+            )
         except asyncio.CancelledError:
             raise
         except BaseException:
+            self._record_evaluation_cache(on_cache_observation, "population", "unknown")
             _logger.error("Cache population failed; cache bypass")
+
+    @staticmethod
+    def _record_evaluation_cache(
+        observer: Callable[[str, str], None] | None,
+        operation: str,
+        outcome: str,
+    ) -> None:
+        if observer is None:
+            return
+        try:
+            observer(operation, outcome)
+        except Exception:
+            _logger.error("Evaluation cache observation failed; evidence incomplete")
 
     async def complete(
         self,
@@ -564,9 +600,19 @@ class ChatService:
         on_execution: ExecutionObserver | None = None,
         on_synthetic: Callable[[ChaosEvidence], None] | None = None,
         on_attempt: Callable[[AttemptRecord], None] | None = None,
+        evaluation_request: AuthorizedEvaluationRequest | None = None,
+        on_actual_attempt: Callable[[ActualAttemptEvidence], None] | None = None,
+        on_accounting_observation: Callable[[AccountingObservation], None] | None = None,
+        on_cache_observation: Callable[[str, str], None] | None = None,
     ) -> ChatCompletionResponse:
         if request.stream:
             raise ChatRequestError
+        if evaluation_request is not None and (
+            type(evaluation_request) is not AuthorizedEvaluationRequest
+            or not evaluation_request.is_valid_for(team)
+            or not self._strict_routing
+        ):
+            raise ChatConfigurationError
         self._validate_control_plane_context(team, control_plane_context)
 
         (
@@ -577,6 +623,12 @@ class ChatService:
             guardrail_policy,
         ) = await self._prepare_effective_request(request, team)
         await self._evaluate_streaming(effective, team)
+        if (
+            evaluation_request is not None
+            and evaluation_request.metadata.requested_target is not None
+            and effective.model != evaluation_request.metadata.requested_target.model
+        ):
+            raise ChatConfigurationError
         prepared = await self._plan(effective, team, control_plane_context)
         if prepared is not None:
             self._emit_routing(prepared[1])
@@ -584,7 +636,35 @@ class ChatService:
         reuse = prompt = None
         eligibility = None
         cache_lookup_attempted = False
-        if prepared is not None and pii_result is not None:
+        if evaluation_request is not None:
+            self._record_evaluation_cache(on_cache_observation, "lookup", "not_attempted")
+            self._record_evaluation_cache(on_cache_observation, "population", "not_attempted")
+        evaluation_bypass = (
+            evaluation_request is not None
+            and evaluation_request.metadata.cache_mode == "evaluation_bypass"
+        )
+        if evaluation_bypass:
+            reuse_for_bypass = CacheReuseAssessment(
+                team.team_id,
+                "evaluation",
+                "tomato-evaluation",
+                "v1",
+            )
+            bypass = evaluate_cache_bypass(
+                team=team,
+                request=effective,
+                reuse=reuse_for_bypass,
+            )
+            if (
+                not bypass.bypass_lookup
+                or not bypass.bypass_population
+                or not bypass.matches(team, effective, reuse_for_bypass)
+            ):
+                raise ChatConfigurationError
+            self._record_evaluation_cache(on_cache_observation, "lookup", "bypass")
+            self._record_evaluation_cache(on_cache_observation, "population", "bypass")
+            self._cache_bypass()
+        if not evaluation_bypass and prepared is not None and pii_result is not None:
             reuse, prompt = await self._cache_context(
                 effective,
                 team,
@@ -611,6 +691,9 @@ class ChatService:
                             team=team,
                             eligibility=eligibility,
                             reuse=reuse,
+                            on_cache_observation=on_cache_observation
+                            if evaluation_request is not None
+                            else None,
                         )
                         if cached is not None:
                             return cached
@@ -644,6 +727,8 @@ class ChatService:
                 chaos=chaos,
                 on_synthetic=on_synthetic,
                 on_attempt=on_attempt,
+                on_actual_attempt=on_actual_attempt,
+                on_accounting_observation=on_accounting_observation,
             )
             if on_execution is not None:
                 on_execution(result.attempts, result.synthetic_failures)
@@ -675,7 +760,7 @@ class ChatService:
                 if protected.status not in {"clean", "masked"}:
                     raise GuardrailPolicyFailureError
                 response = protected.protected_response
-                if protected.status == "clean":
+                if protected.status == "clean" and not evaluation_bypass:
                     last = result.attempts[-1]
                     actual_target = ResolvedTarget(last.provider, last.model)
                     await self._populate_cache(
@@ -690,6 +775,9 @@ class ChatService:
                         guardrail_policy=guardrail_policy,
                         reuse=reuse,
                         prompt=prompt,
+                        on_cache_observation=on_cache_observation
+                        if evaluation_request is not None
+                        else None,
                     )
             else:
                 response = result.response
